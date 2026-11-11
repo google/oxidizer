@@ -1,0 +1,58 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Oxidizable scan scope. One glob per line, matched against the path of a
+# translation unit relative to //src with fnmatch (`*` also matches `/`).
+# A line starting with + includes, a line starting with - excludes; the last
+# matching line wins. Lines starting with # are comments.
+#
+# Android-specific C++ and core cross-platform subsystems (excluding
+# third_party/, V8, Skia, out/, tools/, and tests/fakes/mocks/fuzzers).
++android_webview/*.cc
++base/*.cc
++cc/*.cc
++chrome/*.cc
++content/*.cc
++crypto/*.cc
++device/*.cc
++extensions/*.cc
++gin/*.cc
++google_apis/*.cc
++gpu/*.cc
++ipc/*.cc
++media/*.cc
++mojo/*.cc
++net/*.cc
++pdf/*.cc
++printing/*.cc
++remoting/*.cc
++rlz/*.cc
++sandbox/*.cc
++services/*.cc
++sql/*.cc
++storage/*.cc
++ui/*.cc
++url/*.cc
++components/*.cc
++dbus/*.cc
++third_party/blink/*.cc
+-*/*test*.cc
+-*/*unittest*.cc
+-*/*browsertest*.cc
+-*/*fuzzer*.cc
+-*/*mock*.cc
+-*/*fake*.cc
+-*/*for_testing*.cc
+-content/shell/*
+-chrome/test/*
