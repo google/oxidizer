@@ -20,66 +20,66 @@
 
 use super::containers_views_and_mojo_ffi::{*, oxid_runtime::*};
 
-pub fn __oxidized_containers_views_and_mojo_oxidizable_testdata__ConsumeOwnedContainers<'s>(mut fm: CppOwned<CppType_base__flat_map_int__int>, mut fs: CppOwned<CppType_base__internal__flat_tree_int__std__identity__std__less_void___std__vector_int>, mut cd: CppOwned<CppType_base__circular_deque_int>, mut iv: CppOwned<CppType_absl__InlinedVector_int__4>, mut fhm: CppOwned<CppType_absl__flat_hash_map_int__int>) {
+pub fn __oxidized_containers_views_and_mojo_oxidizable_testdata__ConsumeOwnedContainers<'s>(mut fm: CppOwned<CppType_base__flat_map_lt_int_c__int_gt_hfc195c22>, mut fs: CppOwned<CppType_base__internal__flat_tree_lt_int_c__std__identity_c__std__less_lt_void_gt__c__std__vector_lt_int_gt__gt_h7561875a>, mut cd: CppOwned<CppType_base__circular_deque_lt_int_gt_h2be8be52>, mut iv: CppOwned<CppType_absl__InlinedVector_lt_int_c__4_gt_h7e444c8e>, mut fhm: CppOwned<CppType_absl__flat_hash_map_lt_int_c__int_gt_hece09097>) {
 }
 
-pub fn __oxidized_containers_views_and_mojo_oxidizable_testdata__AcceptPostOwnedPlainContainers<'s>(mut __oxid_local_slot_0: CppLocalSlot<'s, CppType_base__flat_map_int__int>, mut __oxid_local_slot_1: CppLocalSlot<'s, CppType_base__internal__flat_tree_int__std__identity__std__less_void___std__vector_int>, mut __oxid_local_slot_2: CppLocalSlot<'s, CppType_base__circular_deque_int>, mut __oxid_local_slot_3: CppLocalSlot<'s, CppType_absl__InlinedVector_int__4>, mut __oxid_local_slot_4: CppLocalSlot<'s, CppType_absl__flat_hash_map_int__int>) {
-    // @cpp:32
-    let (_drop_guard_fm_0, mut fm): (CppSlotDropGuard<'_, CppType_base__flat_map_int__int>, CppScopedRecord<'_, CppType_base__flat_map_int__int>) = super::containers_views_and_mojo_ffi::call___oxid_thunk_containers_views_and_mojo_1_0(__oxid_local_slot_0.borrow_slot());
-    // @cpp:33
-    let (_drop_guard_fs_1, mut fs): (CppSlotDropGuard<'_, CppType_base__internal__flat_tree_int__std__identity__std__less_void___std__vector_int>, CppScopedRecord<'_, CppType_base__internal__flat_tree_int__std__identity__std__less_void___std__vector_int>) = super::containers_views_and_mojo_ffi::call___oxid_thunk_containers_views_and_mojo_1_1(__oxid_local_slot_1.borrow_slot());
-    // @cpp:34
-    let (_drop_guard_cd_2, mut cd): (CppSlotDropGuard<'_, CppType_base__circular_deque_int>, CppScopedRecord<'_, CppType_base__circular_deque_int>) = super::containers_views_and_mojo_ffi::call___oxid_thunk_containers_views_and_mojo_1_2(__oxid_local_slot_2.borrow_slot());
-    // @cpp:35
-    let (_drop_guard_iv_3, mut iv): (CppSlotDropGuard<'_, CppType_absl__InlinedVector_int__4>, CppScopedRecord<'_, CppType_absl__InlinedVector_int__4>) = super::containers_views_and_mojo_ffi::call___oxid_thunk_containers_views_and_mojo_1_3(__oxid_local_slot_3.borrow_slot());
-    // @cpp:36
-    let (_drop_guard_fhm_4, mut fhm): (CppSlotDropGuard<'_, CppType_absl__flat_hash_map_int__int>, CppScopedRecord<'_, CppType_absl__flat_hash_map_int__int>) = super::containers_views_and_mojo_ffi::call___oxid_thunk_containers_views_and_mojo_1_4(__oxid_local_slot_4.borrow_slot());
-    // @cpp:37
+pub fn __oxidized_containers_views_and_mojo_oxidizable_testdata__AcceptPostOwnedPlainContainers<'s>(mut __oxid_local_slot_0: CppLocalSlot<'s, CppType_base__flat_map_lt_int_c__int_gt_hfc195c22>, mut __oxid_local_slot_1: CppLocalSlot<'s, CppType_base__internal__flat_tree_lt_int_c__std__identity_c__std__less_lt_void_gt__c__std__vector_lt_int_gt__gt_h7561875a>, mut __oxid_local_slot_2: CppLocalSlot<'s, CppType_base__circular_deque_lt_int_gt_h2be8be52>, mut __oxid_local_slot_3: CppLocalSlot<'s, CppType_absl__InlinedVector_lt_int_c__4_gt_h7e444c8e>, mut __oxid_local_slot_4: CppLocalSlot<'s, CppType_absl__flat_hash_map_lt_int_c__int_gt_hece09097>) {
+    // @cpp:42
+    let (_drop_guard_fm_0, mut fm): (CppSlotDropGuard<'_, CppType_base__flat_map_lt_int_c__int_gt_hfc195c22>, CppScopedRecord<'_, CppType_base__flat_map_lt_int_c__int_gt_hfc195c22>) = super::containers_views_and_mojo_ffi::call___oxid_thunk_containers_views_and_mojo_1_0(__oxid_local_slot_0.borrow_slot());
+    // @cpp:43
+    let (_drop_guard_fs_1, mut fs): (CppSlotDropGuard<'_, CppType_base__internal__flat_tree_lt_int_c__std__identity_c__std__less_lt_void_gt__c__std__vector_lt_int_gt__gt_h7561875a>, CppScopedRecord<'_, CppType_base__internal__flat_tree_lt_int_c__std__identity_c__std__less_lt_void_gt__c__std__vector_lt_int_gt__gt_h7561875a>) = super::containers_views_and_mojo_ffi::call___oxid_thunk_containers_views_and_mojo_1_1(__oxid_local_slot_1.borrow_slot());
+    // @cpp:44
+    let (_drop_guard_cd_2, mut cd): (CppSlotDropGuard<'_, CppType_base__circular_deque_lt_int_gt_h2be8be52>, CppScopedRecord<'_, CppType_base__circular_deque_lt_int_gt_h2be8be52>) = super::containers_views_and_mojo_ffi::call___oxid_thunk_containers_views_and_mojo_1_2(__oxid_local_slot_2.borrow_slot());
+    // @cpp:45
+    let (_drop_guard_iv_3, mut iv): (CppSlotDropGuard<'_, CppType_absl__InlinedVector_lt_int_c__4_gt_h7e444c8e>, CppScopedRecord<'_, CppType_absl__InlinedVector_lt_int_c__4_gt_h7e444c8e>) = super::containers_views_and_mojo_ffi::call___oxid_thunk_containers_views_and_mojo_1_3(__oxid_local_slot_3.borrow_slot());
+    // @cpp:46
+    let (_drop_guard_fhm_4, mut fhm): (CppSlotDropGuard<'_, CppType_absl__flat_hash_map_lt_int_c__int_gt_hece09097>, CppScopedRecord<'_, CppType_absl__flat_hash_map_lt_int_c__int_gt_hece09097>) = super::containers_views_and_mojo_ffi::call___oxid_thunk_containers_views_and_mojo_1_4(__oxid_local_slot_4.borrow_slot());
+    // @cpp:47
     super::containers_views_and_mojo_ffi::call___oxid_thunk_containers_views_and_mojo_1_6(require_declared_send_static(super::containers_views_and_mojo_ffi::call___oxid_thunk_containers_views_and_mojo_1_5(fm.into_owned(), fs.into_owned(), cd.into_owned(), iv.into_owned(), fhm.into_owned())));
 }
 
-pub fn __oxidized_containers_views_and_mojo_oxidizable_testdata__ConsumeRawPtrVector<'s>(mut iv: CppScopedRecord<'s, CppType_absl__InlinedVector_int____4>) {
+pub fn __oxidized_containers_views_and_mojo_oxidizable_testdata__ConsumeRawPtrVector<'s>(mut iv: CppScopedRecord<'s, CppType_absl__InlinedVector_lt_int__ptr__c__4_gt_h26690533>) {
 }
 
-pub fn __oxidized_containers_views_and_mojo_oxidizable_testdata__RejectPostInlinedVectorOfRawPtr<'s>(mut p: CppMut<'s, CppType_int>, mut __oxid_local_slot_0: CppLocalSlot<'s, CppType_absl__InlinedVector_int____4>) {
-    // @cpp:46
-    let (_drop_guard_iv_0, mut iv): (CppSlotDropGuard<'_, CppType_absl__InlinedVector_int____4>, CppScopedRecord<'_, CppType_absl__InlinedVector_int____4>) = super::containers_views_and_mojo_ffi::call___oxid_thunk_containers_views_and_mojo_3_0(__oxid_local_slot_0.borrow_slot());
-    // @cpp:47
+pub fn __oxidized_containers_views_and_mojo_oxidizable_testdata__RejectPostInlinedVectorOfRawPtr<'s>(mut p: CppMut<'s, CppType_int>, mut __oxid_local_slot_0: CppLocalSlot<'s, CppType_absl__InlinedVector_lt_int__ptr__c__4_gt_h26690533>) {
+    // @cpp:56
+    let (_drop_guard_iv_0, mut iv): (CppSlotDropGuard<'_, CppType_absl__InlinedVector_lt_int__ptr__c__4_gt_h26690533>, CppScopedRecord<'_, CppType_absl__InlinedVector_lt_int__ptr__c__4_gt_h26690533>) = super::containers_views_and_mojo_ffi::call___oxid_thunk_containers_views_and_mojo_3_0(__oxid_local_slot_0.borrow_slot());
+    // @cpp:57
     super::containers_views_and_mojo_ffi::call___oxid_thunk_containers_views_and_mojo_3_1(iv.as_mut(), p.reborrow());
-    // @cpp:48
+    // @cpp:58
     super::containers_views_and_mojo_ffi::call___oxid_thunk_containers_views_and_mojo_3_3(require_declared_send_static(super::containers_views_and_mojo_ffi::call___oxid_thunk_containers_views_and_mojo_3_2(iv.as_mut())));
 }
 
-pub fn __oxidized_containers_views_and_mojo_oxidizable_testdata__RejectReturnDanglingAbslSpan<'s>(mut __oxid_local_slot_0: CppLocalSlot<'s, CppType_std__vector_int>, mut __oxid_local_slot_1: CppLocalSlot<'s, CppType_absl__Span_const_int>, __oxid_out: CppUninitSlot<'s, CppType_absl__Span_const_int>) {
-    // @cpp:53
-    let (_drop_guard_local_0, mut local): (CppSlotDropGuard<'_, CppType_std__vector_int>, CppScopedRecord<'_, CppType_std__vector_int>) = super::containers_views_and_mojo_ffi::call___oxid_thunk_containers_views_and_mojo_4_0(__oxid_local_slot_0.borrow_slot());
-    // @cpp:54
-    let (_drop_guard_view_1, mut view): (CppSlotDropGuard<'_, CppType_absl__Span_const_int>, CppScopedRecord<'_, CppType_absl__Span_const_int>) = super::containers_views_and_mojo_ffi::call___oxid_thunk_containers_views_and_mojo_4_1(local.as_ref(), __oxid_local_slot_1.borrow_slot());
-    // @cpp:55
+pub fn __oxidized_containers_views_and_mojo_oxidizable_testdata__RejectReturnDanglingAbslSpan<'s>(mut __oxid_local_slot_0: CppLocalSlot<'s, CppType_std__vector_lt_int_gt_h986fc48a>, mut __oxid_local_slot_1: CppLocalSlot<'s, CppType_absl__Span_lt_const_int_gt_h480970a4>, __oxid_out: CppUninitSlot<'s, CppType_absl__Span_lt_const_int_gt_h480970a4>) {
+    // @cpp:63
+    let (_drop_guard_local_0, mut local): (CppSlotDropGuard<'_, CppType_std__vector_lt_int_gt_h986fc48a>, CppScopedRecord<'_, CppType_std__vector_lt_int_gt_h986fc48a>) = super::containers_views_and_mojo_ffi::call___oxid_thunk_containers_views_and_mojo_4_0(__oxid_local_slot_0.borrow_slot());
+    // @cpp:64
+    let (_drop_guard_view_1, mut view): (CppSlotDropGuard<'_, CppType_absl__Span_lt_const_int_gt_h480970a4>, CppScopedRecord<'_, CppType_absl__Span_lt_const_int_gt_h480970a4>) = super::containers_views_and_mojo_ffi::call___oxid_thunk_containers_views_and_mojo_4_1(local.as_ref(), __oxid_local_slot_1.borrow_slot());
+    // @cpp:65
     super::containers_views_and_mojo_ffi::call___oxid_thunk_containers_views_and_mojo_4_2(view.view_ref(), __oxid_out);
     return;
 }
 
-pub fn __oxidized_containers_views_and_mojo_oxidizable_testdata__RejectInvalidatedAbslSpan<'s>(mut __oxid_local_slot_0: CppLocalSlot<'s, CppType_std__vector_int>, mut __oxid_local_slot_1: CppLocalSlot<'s, CppType_absl__Span_const_int>) -> i32 {
-    // @cpp:59
-    let (_drop_guard_local_0, mut local): (CppSlotDropGuard<'_, CppType_std__vector_int>, CppScopedRecord<'_, CppType_std__vector_int>) = super::containers_views_and_mojo_ffi::call___oxid_thunk_containers_views_and_mojo_5_0(__oxid_local_slot_0.borrow_slot());
-    // @cpp:60
-    let (_drop_guard_view_1, mut view): (CppSlotDropGuard<'_, CppType_absl__Span_const_int>, CppScopedRecord<'_, CppType_absl__Span_const_int>) = super::containers_views_and_mojo_ffi::call___oxid_thunk_containers_views_and_mojo_5_1(local.as_ref(), __oxid_local_slot_1.borrow_slot());
-    // @cpp:61
+pub fn __oxidized_containers_views_and_mojo_oxidizable_testdata__RejectInvalidatedAbslSpan<'s>(mut __oxid_local_slot_0: CppLocalSlot<'s, CppType_std__vector_lt_int_gt_h986fc48a>, mut __oxid_local_slot_1: CppLocalSlot<'s, CppType_absl__Span_lt_const_int_gt_h480970a4>) -> i32 {
+    // @cpp:69
+    let (_drop_guard_local_0, mut local): (CppSlotDropGuard<'_, CppType_std__vector_lt_int_gt_h986fc48a>, CppScopedRecord<'_, CppType_std__vector_lt_int_gt_h986fc48a>) = super::containers_views_and_mojo_ffi::call___oxid_thunk_containers_views_and_mojo_5_0(__oxid_local_slot_0.borrow_slot());
+    // @cpp:70
+    let (_drop_guard_view_1, mut view): (CppSlotDropGuard<'_, CppType_absl__Span_lt_const_int_gt_h480970a4>, CppScopedRecord<'_, CppType_absl__Span_lt_const_int_gt_h480970a4>) = super::containers_views_and_mojo_ffi::call___oxid_thunk_containers_views_and_mojo_5_1(local.as_ref(), __oxid_local_slot_1.borrow_slot());
+    // @cpp:71
     super::containers_views_and_mojo_ffi::call___oxid_thunk_containers_views_and_mojo_5_2(local.as_mut());
-    // @cpp:62
+    // @cpp:72
     return (if super::containers_views_and_mojo_ffi::call___oxid_thunk_containers_views_and_mojo_5_3(view.view_ref()) { 0i32 } else { 1i32 });
 }
 
-pub fn __oxidized_containers_views_and_mojo_oxidizable_testdata__AcceptPassThroughAbslSpan<'s>(mut input: CppScopedRecord<'s, CppType_absl__Span_const_int>, mut __oxid_local_slot_0: CppLocalSlot<'s, CppType_absl__Span_const_int>, __oxid_out: CppUninitSlot<'s, CppType_absl__Span_const_int>) {
-    // @cpp:66
-    let (_drop_guard_tail_0, mut tail): (CppSlotDropGuard<'_, CppType_absl__Span_const_int>, CppScopedRecord<'_, CppType_absl__Span_const_int>) = super::containers_views_and_mojo_ffi::call___oxid_thunk_containers_views_and_mojo_6_0(input.view_ref(), __oxid_local_slot_0.borrow_slot());
-    // @cpp:67
+pub fn __oxidized_containers_views_and_mojo_oxidizable_testdata__AcceptPassThroughAbslSpan<'s>(mut input: CppScopedRecord<'s, CppType_absl__Span_lt_const_int_gt_h480970a4>, mut __oxid_local_slot_0: CppLocalSlot<'s, CppType_absl__Span_lt_const_int_gt_h480970a4>, __oxid_out: CppUninitSlot<'s, CppType_absl__Span_lt_const_int_gt_h480970a4>) {
+    // @cpp:76
+    let (_drop_guard_tail_0, mut tail): (CppSlotDropGuard<'_, CppType_absl__Span_lt_const_int_gt_h480970a4>, CppScopedRecord<'_, CppType_absl__Span_lt_const_int_gt_h480970a4>) = super::containers_views_and_mojo_ffi::call___oxid_thunk_containers_views_and_mojo_6_0(input.view_ref(), __oxid_local_slot_0.borrow_slot());
+    // @cpp:77
     super::containers_views_and_mojo_ffi::call___oxid_thunk_containers_views_and_mojo_6_1(tail.view_ref(), __oxid_out);
     return;
 }
 
-pub fn __oxidized_containers_views_and_mojo_oxidizable_testdata__MojoEndpointClient__AllocateLockedDiscardableSharedMemory<'s>(mut __oxid_this: CppMut<'s, CppType_oxidizable_testdata__MojoEndpointClient>, mut size: u32, mut id: i32, mut callback: CppOwned<CppType_base__OnceCallback_void__base__UnsafeSharedMemoryRegion>) {
+pub fn __oxidized_containers_views_and_mojo_oxidizable_testdata__MojoEndpointClient__AllocateLockedDiscardableSharedMemory<'s>(mut __oxid_this: CppMut<'s, CppType_oxidizable_testdata__MojoEndpointClient>, mut size: u32, mut id: i32, mut callback: CppOwned<CppType_base__OnceCallback_lt_void__base__UnsafeSharedMemoryRegion__gt_haefdf0c4>) {
 }
 
 pub fn __oxidized_containers_views_and_mojo_oxidizable_testdata__MojoEndpointClient__DeletedDiscardableSharedMemory<'s>(mut __oxid_this: CppMut<'s, CppType_oxidizable_testdata__MojoEndpointClient>, mut id: i32) {
@@ -92,26 +92,26 @@ pub fn __oxidized_containers_views_and_mojo_oxidizable_testdata__MojoEndpointCli
 }
 
 pub fn __oxidized_containers_views_and_mojo_oxidizable_testdata__MojoEndpointClient__AcceptRemoteReplyWithWeakPtr<'s>(mut __oxid_this: CppMut<'s, CppType_oxidizable_testdata__MojoEndpointClient>) {
-    // @cpp:83
+    // @cpp:93
     super::containers_views_and_mojo_ffi::call___oxid_thunk_containers_views_and_mojo_11_1(require_declared_static(super::containers_views_and_mojo_ffi::call___oxid_thunk_containers_views_and_mojo_11_0(__oxid_this.reborrow())), __oxid_this.reborrow());
 }
 
 pub fn __oxidized_containers_views_and_mojo_oxidizable_testdata__MojoEndpointClient__RejectRemoteReplyWithUnretained<'s>(mut __oxid_this: CppMut<'s, CppType_oxidizable_testdata__MojoEndpointClient>) {
-    // @cpp:90
+    // @cpp:100
     super::containers_views_and_mojo_ffi::call___oxid_thunk_containers_views_and_mojo_12_1(require_declared_static(super::containers_views_and_mojo_ffi::call___oxid_thunk_containers_views_and_mojo_12_0(__oxid_this.reborrow())), __oxid_this.reborrow());
 }
 
 pub fn __oxidized_containers_views_and_mojo_oxidizable_testdata__MojoEndpointClient__RejectSharedRemoteReplyWithWeakPtr<'s>(mut __oxid_this: CppMut<'s, CppType_oxidizable_testdata__MojoEndpointClient>) {
-    // @cpp:96
+    // @cpp:106
     super::containers_views_and_mojo_ffi::call___oxid_thunk_containers_views_and_mojo_13_1(require_declared_send_static(super::containers_views_and_mojo_ffi::call___oxid_thunk_containers_views_and_mojo_13_0(__oxid_this.reborrow())), __oxid_this.reborrow());
 }
 
 pub fn __oxidized_containers_views_and_mojo_oxidizable_testdata__MojoEndpointClient__AcceptReceiverDisconnectWithWeakPtr<'s>(mut __oxid_this: CppMut<'s, CppType_oxidizable_testdata__MojoEndpointClient>) {
-    // @cpp:103
+    // @cpp:113
     super::containers_views_and_mojo_ffi::call___oxid_thunk_containers_views_and_mojo_14_1(require_declared_static(super::containers_views_and_mojo_ffi::call___oxid_thunk_containers_views_and_mojo_14_0(__oxid_this.reborrow())), __oxid_this.reborrow());
 }
 
 pub fn __oxidized_containers_views_and_mojo_oxidizable_testdata__MojoEndpointClient__RejectReceiverDisconnectWithUnretained<'s>(mut __oxid_this: CppMut<'s, CppType_oxidizable_testdata__MojoEndpointClient>) {
-    // @cpp:108
+    // @cpp:118
     super::containers_views_and_mojo_ffi::call___oxid_thunk_containers_views_and_mojo_15_1(require_declared_static(super::containers_views_and_mojo_ffi::call___oxid_thunk_containers_views_and_mojo_15_0(__oxid_this.reborrow())), __oxid_this.reborrow());
 }

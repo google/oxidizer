@@ -21,8 +21,8 @@
 use super::templates_statics_casts_and_macros_ffi::{*, oxid_runtime::*};
 
 pub fn __oxidized_templates_statics_casts_and_macros_oxidizable_testdata__AcceptSwitchContainingCheckInArm<'s>(mut tag: i32, mut x: i32) -> i32 {
-    // @cpp:27
-    loop {
+    // @cpp:37
+    '__oxid_lp_0: {
         let mut __oxid_sw = (tag) as i64;
         if __oxid_sw == 0i64 {
             assert!(((x > 0i32)));
@@ -33,14 +33,13 @@ pub fn __oxidized_templates_statics_casts_and_macros_oxidizable_testdata__Accept
             return 0i32;
             __oxid_sw = 2i64;
         }
-        break;
     }
     unreachable!();
 }
 
-pub fn __oxidized_templates_statics_casts_and_macros_oxidizable_testdata__RejectUseAfterMoveInsideSwitchWithCheck<'s>(mut tag: i32, mut ptr: CppOwned<CppType_std__unique_ptr_int>) -> i32 {
-    // @cpp:38
-    loop {
+pub fn __oxidized_templates_statics_casts_and_macros_oxidizable_testdata__RejectUseAfterMoveInsideSwitchWithCheck<'s>(mut tag: i32, mut ptr: CppOwned<CppType_std__unique_ptr_lt_int_gt_h21eab5dc>) -> i32 {
+    // @cpp:48
+    '__oxid_lp_0: {
         let mut __oxid_sw = (tag) as i64;
         if __oxid_sw == 0i64 {
             assert!(((!super::templates_statics_casts_and_macros_ffi::call___oxid_thunk_templates_statics_casts_and_macros_1_0(ptr.as_ref()))));
@@ -52,296 +51,295 @@ pub fn __oxidized_templates_statics_casts_and_macros_oxidizable_testdata__Reject
             return 0i32;
             __oxid_sw = 2i64;
         }
-        break;
     }
     unreachable!();
 }
 
-pub fn __oxidized_templates_statics_casts_and_macros_oxidizable_testdata__AcceptTemplateBorrowBeforeClear<'s>(mut __oxid_local_slot_0: CppLocalSlot<'s, CppType_std__vector_int>) -> i32 {
-    // @cpp:55
-    let (_drop_guard_items_0, mut items): (CppSlotDropGuard<'_, CppType_std__vector_int>, CppScopedRecord<'_, CppType_std__vector_int>) = super::templates_statics_casts_and_macros_ffi::call___oxid_thunk_templates_statics_casts_and_macros_2_0(__oxid_local_slot_0.borrow_slot());
-    // @cpp:56
+pub fn __oxidized_templates_statics_casts_and_macros_oxidizable_testdata__AcceptTemplateBorrowBeforeClear<'s>(mut __oxid_local_slot_0: CppLocalSlot<'s, CppType_std__vector_lt_int_gt_h986fc48a>) -> i32 {
+    // @cpp:65
+    let (_drop_guard_items_0, mut items): (CppSlotDropGuard<'_, CppType_std__vector_lt_int_gt_h986fc48a>, CppScopedRecord<'_, CppType_std__vector_lt_int_gt_h986fc48a>) = super::templates_statics_casts_and_macros_ffi::call___oxid_thunk_templates_statics_casts_and_macros_2_0(__oxid_local_slot_0.borrow_slot());
+    // @cpp:66
     let mut fallback: i32 = 0i32;
-    // @cpp:57
+    // @cpp:67
     let mut copy: i32 = super::templates_statics_casts_and_macros_ffi::call___oxid_thunk_templates_statics_casts_and_macros_2_1(items.as_ref(), &fallback);
-    // @cpp:58
+    // @cpp:68
     super::templates_statics_casts_and_macros_ffi::call___oxid_thunk_templates_statics_casts_and_macros_2_2(items.as_mut());
-    // @cpp:59
+    // @cpp:69
     return copy;
 }
 
-pub fn __oxidized_templates_statics_casts_and_macros_oxidizable_testdata__RejectTemplateBorrowHeldAcrossClear<'s>(mut __oxid_local_slot_0: CppLocalSlot<'s, CppType_std__vector_int>) -> i32 {
-    // @cpp:63
-    let (_drop_guard_items_0, mut items): (CppSlotDropGuard<'_, CppType_std__vector_int>, CppScopedRecord<'_, CppType_std__vector_int>) = super::templates_statics_casts_and_macros_ffi::call___oxid_thunk_templates_statics_casts_and_macros_3_0(__oxid_local_slot_0.borrow_slot());
-    // @cpp:64
+pub fn __oxidized_templates_statics_casts_and_macros_oxidizable_testdata__RejectTemplateBorrowHeldAcrossClear<'s>(mut __oxid_local_slot_0: CppLocalSlot<'s, CppType_std__vector_lt_int_gt_h986fc48a>) -> i32 {
+    // @cpp:73
+    let (_drop_guard_items_0, mut items): (CppSlotDropGuard<'_, CppType_std__vector_lt_int_gt_h986fc48a>, CppScopedRecord<'_, CppType_std__vector_lt_int_gt_h986fc48a>) = super::templates_statics_casts_and_macros_ffi::call___oxid_thunk_templates_statics_casts_and_macros_3_0(__oxid_local_slot_0.borrow_slot());
+    // @cpp:74
     let mut fallback: i32 = 0i32;
-    // @cpp:65
+    // @cpp:75
     let mut __kw_ref: CppRef<'_, CppType_int> = super::templates_statics_casts_and_macros_ffi::call___oxid_thunk_templates_statics_casts_and_macros_3_1(items.as_ref(), &fallback);
-    // @cpp:66
+    // @cpp:76
     super::templates_statics_casts_and_macros_ffi::call___oxid_thunk_templates_statics_casts_and_macros_3_2(items.as_mut());
-    // @cpp:67
+    // @cpp:77
     return super::templates_statics_casts_and_macros_ffi::call___oxid_thunk_templates_statics_casts_and_macros_3_3(__kw_ref.as_const());
 }
 
-pub fn __oxidized_templates_statics_casts_and_macros_oxidizable_testdata__ExerciseBadTemplateInstantiation<'s>(mut p: CppOwned<CppType_std__unique_ptr_int>) -> i32 {
-    // @cpp:77
+pub fn __oxidized_templates_statics_casts_and_macros_oxidizable_testdata__ExerciseBadTemplateInstantiation<'s>(mut p: CppOwned<CppType_std__unique_ptr_lt_int_gt_h21eab5dc>) -> i32 {
+    // @cpp:87
     return super::templates_statics_casts_and_macros_ffi::call___oxid_thunk_templates_statics_casts_and_macros_4_0(p);
 }
 
-pub fn __oxidized_templates_statics_casts_and_macros_oxidizable_testdata__AcceptClassTemplateMethodCalls<'s>(mut x: i32, mut __oxid_local_slot_0: CppLocalSlot<'s, CppType_oxidizable_testdata__LocalHolder_int>) -> i32 {
-    // @cpp:92
-    let (_drop_guard_holder_0, mut holder): (CppSlotDropGuard<'_, CppType_oxidizable_testdata__LocalHolder_int>, CppScopedRecord<'_, CppType_oxidizable_testdata__LocalHolder_int>) = super::templates_statics_casts_and_macros_ffi::call___oxid_thunk_templates_statics_casts_and_macros_5_0(x, __oxid_local_slot_0.borrow_slot());
-    // @cpp:93
+pub fn __oxidized_templates_statics_casts_and_macros_oxidizable_testdata__AcceptClassTemplateMethodCalls<'s>(mut x: i32, mut __oxid_local_slot_0: CppLocalSlot<'s, CppType_oxidizable_testdata__LocalHolder_lt_int_gt_h0dc74182>) -> i32 {
+    // @cpp:102
+    let (_drop_guard_holder_0, mut holder): (CppSlotDropGuard<'_, CppType_oxidizable_testdata__LocalHolder_lt_int_gt_h0dc74182>, CppScopedRecord<'_, CppType_oxidizable_testdata__LocalHolder_lt_int_gt_h0dc74182>) = super::templates_statics_casts_and_macros_ffi::call___oxid_thunk_templates_statics_casts_and_macros_5_0(x, __oxid_local_slot_0.borrow_slot());
+    // @cpp:103
     __oxidized_templates_statics_casts_and_macros_oxidizable_testdata__LocalHolder__Set_inst0(holder.as_mut(), (x + 2i32));
-    // @cpp:94
+    // @cpp:104
     return __oxidized_templates_statics_casts_and_macros_oxidizable_testdata__LocalHolder__Get_inst0(holder.as_ref());
 }
 
 pub fn __oxidized_templates_statics_casts_and_macros_oxidizable_testdata__AcceptReadOnlyNoDestructorVector<'s>(mut idx: u64) -> i32 {
-    // @cpp:123
+    // @cpp:133
     return (if (idx < super::templates_statics_casts_and_macros_ffi::call___oxid_thunk_templates_statics_casts_and_macros_6_0()) { super::templates_statics_casts_and_macros_ffi::call___oxid_thunk_templates_statics_casts_and_macros_6_1(idx) } else { 0i32 });
 }
 
 pub fn __oxidized_templates_statics_casts_and_macros_oxidizable_testdata__AcceptAtomicSequenceNumberStatic<'s>() -> i32 {
-    // @cpp:127
+    // @cpp:137
     return super::templates_statics_casts_and_macros_ffi::call___oxid_thunk_templates_statics_casts_and_macros_7_0();
 }
 
 pub fn __oxidized_templates_statics_casts_and_macros_oxidizable_testdata__AcceptConstexprNullptrGlobal<'s>(mut p: CppPtr<'s, CppType_int>) -> bool {
-    // @cpp:131
+    // @cpp:141
     return (p == super::templates_statics_casts_and_macros_ffi::call___oxid_thunk_templates_statics_casts_and_macros_8_0::<'s>().into_ptr());
 }
 
 pub fn __oxidized_templates_statics_casts_and_macros_oxidizable_testdata__AcceptSelfReferentialUserDataKey<'s>(mut candidate: CppPtr<'s, CppType_void>) -> bool {
-    // @cpp:135
+    // @cpp:145
     return (candidate == super::templates_statics_casts_and_macros_ffi::call___oxid_thunk_templates_statics_casts_and_macros_9_0::<'s>());
 }
 
 pub fn __oxidized_templates_statics_casts_and_macros_oxidizable_testdata__AcceptConstexprAtomicPtrRegistry<'s>() -> u8 {
-    // @cpp:139
+    // @cpp:149
     return super::templates_statics_casts_and_macros_ffi::call___oxid_thunk_templates_statics_casts_and_macros_10_0();
 }
 
 pub fn __oxidized_templates_statics_casts_and_macros_oxidizable_testdata__AcceptConstexprScalarUnionAndBitset<'s>(mut bit: u64) -> bool {
-    // @cpp:144
+    // @cpp:154
     return (((bit < (8i32 as u64)) && super::templates_statics_casts_and_macros_ffi::call___oxid_thunk_templates_statics_casts_and_macros_11_0(bit)) && (super::templates_statics_casts_and_macros_ffi::call___oxid_thunk_templates_statics_casts_and_macros_11_1() > 0i32));
 }
 
 pub fn __oxidized_templates_statics_casts_and_macros_oxidizable_testdata__AcceptBaseFeatureStatic<'s>() -> bool {
-    // @cpp:148
+    // @cpp:158
     return super::templates_statics_casts_and_macros_ffi::call___oxid_thunk_templates_statics_casts_and_macros_12_0();
 }
 
-pub fn __oxidized_templates_statics_casts_and_macros_oxidizable_testdata__RejectEscapeMutPtrFromNoDestructor<'s>() -> CppMut<'s, CppType_std__vector_int> {
-    // @cpp:153
+pub fn __oxidized_templates_statics_casts_and_macros_oxidizable_testdata__RejectEscapeMutPtrFromNoDestructor<'s>() -> CppMut<'s, CppType_std__vector_lt_int_gt_h986fc48a> {
+    // @cpp:163
     return { require_const_cast_mutable::<()>(); super::templates_statics_casts_and_macros_ffi::call___oxid_thunk_templates_statics_casts_and_macros_13_0::<'s>() };
 }
 
-pub fn __oxidized_templates_statics_casts_and_macros_oxidizable_testdata__RejectUnsyncNoDestructorWeakPtr<'s>(mut w: CppOwned<CppType_base__WeakPtr_oxidizable_testdata__SlotNode>) -> bool {
-    // @cpp:161
+pub fn __oxidized_templates_statics_casts_and_macros_oxidizable_testdata__RejectUnsyncNoDestructorWeakPtr<'s>(mut w: CppOwned<CppType_base__WeakPtr_lt_oxidizable_testdata__SlotNode_gt_h4fbd572d>) -> bool {
+    // @cpp:171
     super::templates_statics_casts_and_macros_ffi::call___oxid_thunk_templates_statics_casts_and_macros_14_0(w.as_mut());
-    // @cpp:162
+    // @cpp:172
     return ({ require_sync_value::<*mut ()>(); super::templates_statics_casts_and_macros_ffi::call___oxid_thunk_templates_statics_casts_and_macros_14_1({ let mut __oxid_guard_tmp = CppGuardTemporary; __oxid_guard_tmp.borrow_mut() }) } != CppMut::<CppType_oxidizable_testdata__SlotNode>::null());
 }
 
 pub fn __oxidized_templates_statics_casts_and_macros_oxidizable_testdata__CustomImmutableBuf__Len<'s>(mut __oxid_this: CppRef<'s, CppType_oxidizable_testdata__CustomImmutableBuf>) -> i32 {
-    // @cpp:171
+    // @cpp:181
     return super::templates_statics_casts_and_macros_ffi::call___oxid_thunk_templates_statics_casts_and_macros_15_0(__oxid_this.as_const());
 }
 
 pub fn __oxidized_templates_statics_casts_and_macros_oxidizable_testdata__AcceptCustomAtomicRefCountedStatic<'s>() -> i32 {
-    // @cpp:187
+    // @cpp:197
     return (if super::templates_statics_casts_and_macros_ffi::call___oxid_thunk_templates_statics_casts_and_macros_16_0() { super::templates_statics_casts_and_macros_ffi::call___oxid_thunk_templates_statics_casts_and_macros_16_1() } else { 0i32 });
 }
 
 pub fn __oxidized_templates_statics_casts_and_macros_oxidizable_testdata__RejectSingleThreadedRefCountedStatic<'s>() -> i32 {
-    // @cpp:192
+    // @cpp:202
     return (if { require_sync_value::<*mut ()>(); super::templates_statics_casts_and_macros_ffi::call___oxid_thunk_templates_statics_casts_and_macros_17_0() } { { require_sync_value::<*mut ()>(); super::templates_statics_casts_and_macros_ffi::call___oxid_thunk_templates_statics_casts_and_macros_17_1() } } else { 0i32 });
 }
 
 pub fn __oxidized_templates_statics_casts_and_macros_oxidizable_testdata__RejectUnsynchronizedMutableScalarStatic<'s>() -> i32 {
-    // @cpp:197
+    // @cpp:207
     { { static mut __OXID_MUTABLE_STATIC: u8 = 0; let _ = __OXID_MUTABLE_STATIC; } super::templates_statics_casts_and_macros_ffi::call___oxid_thunk_templates_statics_casts_and_macros_18_0() };
-    // @cpp:198
+    // @cpp:208
     return { { static mut __OXID_MUTABLE_STATIC: u8 = 0; let _ = __OXID_MUTABLE_STATIC; } super::templates_statics_casts_and_macros_ffi::call___oxid_thunk_templates_statics_casts_and_macros_18_1() };
 }
 
 pub fn __oxidized_templates_statics_casts_and_macros_oxidizable_testdata__RejectUnsynchronizedMutableVectorStatic<'s>(mut v: i32) -> i32 {
-    // @cpp:203
+    // @cpp:213
     { { static mut __OXID_MUTABLE_STATIC: u8 = 0; let _ = __OXID_MUTABLE_STATIC; } super::templates_statics_casts_and_macros_ffi::call___oxid_thunk_templates_statics_casts_and_macros_19_0(&v) };
-    // @cpp:204
+    // @cpp:214
     return ({ { static mut __OXID_MUTABLE_STATIC: u8 = 0; let _ = __OXID_MUTABLE_STATIC; } super::templates_statics_casts_and_macros_ffi::call___oxid_thunk_templates_statics_casts_and_macros_19_1() } as i32);
 }
 
 pub fn __oxidized_templates_statics_casts_and_macros_oxidizable_testdata__AcceptPlainThreadLocalCounter<'s>() -> i32 {
-    // @cpp:209
+    // @cpp:219
     super::templates_statics_casts_and_macros_ffi::call___oxid_thunk_templates_statics_casts_and_macros_20_0();
-    // @cpp:210
+    // @cpp:220
     return super::templates_statics_casts_and_macros_ffi::call___oxid_thunk_templates_statics_casts_and_macros_20_1();
 }
 
 pub fn __oxidized_templates_statics_casts_and_macros_oxidizable_testdata__ScottMeyersTable__Find<'s>(mut __oxid_this: CppRef<'s, CppType_oxidizable_testdata__ScottMeyersTable>, mut idx: u64) -> CppPtr<'s, CppType_int> {
-    // @cpp:216
+    // @cpp:226
     return (if (idx < super::templates_statics_casts_and_macros_ffi::call___oxid_thunk_templates_statics_casts_and_macros_21_0(__oxid_this.as_const())) { super::templates_statics_casts_and_macros_ffi::call___oxid_thunk_templates_statics_casts_and_macros_21_1(__oxid_this.as_const(), idx) } else { CppPtr::<CppType_int>::null() });
 }
 
 pub fn __oxidized_templates_statics_casts_and_macros_oxidizable_testdata__ScottMeyersTable__Find_1<'s>(mut __oxid_this: CppMut<'s, CppType_oxidizable_testdata__ScottMeyersTable>, mut idx: u64) -> CppMut<'s, CppType_int> {
-    // @cpp:220
+    // @cpp:230
     return super::templates_statics_casts_and_macros_ffi::call___oxid_thunk_templates_statics_casts_and_macros_22_0(__oxid_this.into_mut(), idx);
 }
 
 pub fn __oxidized_templates_statics_casts_and_macros_oxidizable_testdata__ScottMeyersTable__Clear<'s>(mut __oxid_this: CppMut<'s, CppType_oxidizable_testdata__ScottMeyersTable>) {
-    // @cpp:223
+    // @cpp:233
     super::templates_statics_casts_and_macros_ffi::call___oxid_thunk_templates_statics_casts_and_macros_23_0(__oxid_this.reborrow());
 }
 
 pub fn __oxidized_templates_statics_casts_and_macros_oxidizable_testdata__ScottMeyersTable__FallbackPtr<'s>(mut __oxid_this: CppRef<'s, CppType_oxidizable_testdata__ScottMeyersTable>, mut ok: bool) -> CppPtr<'s, CppType_int> {
-    // @cpp:225
+    // @cpp:235
     return (if ok { super::templates_statics_casts_and_macros_ffi::call___oxid_thunk_templates_statics_casts_and_macros_24_0(__oxid_this.as_const()) } else { CppPtr::<CppType_int>::null() });
 }
 
 pub fn __oxidized_templates_statics_casts_and_macros_oxidizable_testdata__ScottMeyersTable__FixedSlot<'s>(mut __oxid_this: CppRef<'s, CppType_oxidizable_testdata__ScottMeyersTable>, mut idx: u64) -> CppPtr<'s, CppType_int> {
-    // @cpp:228
+    // @cpp:238
     return (if (idx < (2i32 as u64)) { super::templates_statics_casts_and_macros_ffi::call___oxid_thunk_templates_statics_casts_and_macros_25_0(__oxid_this.as_const(), idx) } else { CppPtr::<CppType_int>::null() });
 }
 
 pub fn __oxidized_templates_statics_casts_and_macros_oxidizable_testdata__AcceptScottMeyersMutWrite<'s>(mut table: CppMut<'s, CppType_oxidizable_testdata__ScottMeyersTable>) {
-    // @cpp:238
+    // @cpp:248
     {
         let mut p: CppMut<'_, CppType_int> = __oxidized_templates_statics_casts_and_macros_oxidizable_testdata__ScottMeyersTable__Find_1(table.reborrow(), (0i32 as u64));
         if (!p.is_null()) {
-            // @cpp:239
+            // @cpp:249
             super::templates_statics_casts_and_macros_ffi::call___oxid_thunk_templates_statics_casts_and_macros_26_0(p.reborrow());
         }
     }
-    // @cpp:241
+    // @cpp:251
     __oxidized_templates_statics_casts_and_macros_oxidizable_testdata__ScottMeyersTable__Clear(table.reborrow());
 }
 
 pub fn __oxidized_templates_statics_casts_and_macros_oxidizable_testdata__AcceptScottMeyersIfDeclElse<'s>(mut table: CppMut<'s, CppType_oxidizable_testdata__ScottMeyersTable>) {
-    // @cpp:245
+    // @cpp:255
     {
         let mut p: CppMut<'_, CppType_int> = __oxidized_templates_statics_casts_and_macros_oxidizable_testdata__ScottMeyersTable__Find_1(table.reborrow(), (0i32 as u64));
         if (!p.is_null()) {
-            // @cpp:246
+            // @cpp:256
             super::templates_statics_casts_and_macros_ffi::call___oxid_thunk_templates_statics_casts_and_macros_27_0(p.reborrow());
         } else {
-            // @cpp:248
+            // @cpp:258
             __oxidized_templates_statics_casts_and_macros_oxidizable_testdata__ScottMeyersTable__Clear(table.reborrow());
         }
     }
 }
 
-pub fn __oxidized_templates_statics_casts_and_macros_oxidizable_testdata__RejectWhileDeclBodyUseAfterMove<'s>(mut table: CppMut<'s, CppType_oxidizable_testdata__ScottMeyersTable>, mut p: CppOwned<CppType_std__unique_ptr_int>) -> i32 {
-    // @cpp:254
+pub fn __oxidized_templates_statics_casts_and_macros_oxidizable_testdata__RejectWhileDeclBodyUseAfterMove<'s>(mut table: CppMut<'s, CppType_oxidizable_testdata__ScottMeyersTable>, mut p: CppOwned<CppType_std__unique_ptr_lt_int_gt_h21eab5dc>) -> i32 {
+    // @cpp:264
     let mut total: i32 = 0i32;
-    // @cpp:255
+    // @cpp:265
     loop {
         let mut slot: CppMut<'_, CppType_int> = __oxidized_templates_statics_casts_and_macros_oxidizable_testdata__ScottMeyersTable__Find_1(table.reborrow(), (0i32 as u64));
         if !((!slot.is_null())) { break; }
-        // @cpp:256
+        // @cpp:266
         super::templates_statics_casts_and_macros_ffi::call___oxid_thunk_templates_statics_casts_and_macros_28_0(p, table.reborrow());
-        // @cpp:257
+        // @cpp:267
         total += ((super::templates_statics_casts_and_macros_ffi::call___oxid_thunk_templates_statics_casts_and_macros_28_1(slot.as_const()) + super::templates_statics_casts_and_macros_ffi::call___oxid_thunk_templates_statics_casts_and_macros_28_2(p.as_ref()))) as i32;
-        // @cpp:258
+        // @cpp:268
         break;
     }
-    // @cpp:260
+    // @cpp:270
     return total;
 }
 
 pub fn __oxidized_templates_statics_casts_and_macros_oxidizable_testdata__AcceptScottMeyersEarlyNullClear<'s>(mut table: CppMut<'s, CppType_oxidizable_testdata__ScottMeyersTable>) -> i32 {
-    // @cpp:264
+    // @cpp:274
     let mut p: CppMut<'_, CppType_int> = __oxidized_templates_statics_casts_and_macros_oxidizable_testdata__ScottMeyersTable__Find_1(table.reborrow(), (0i32 as u64));
-    // @cpp:265
+    // @cpp:275
     if (!(!p.is_null())) {
-        // @cpp:266
+        // @cpp:276
         __oxidized_templates_statics_casts_and_macros_oxidizable_testdata__ScottMeyersTable__Clear(table.reborrow());
-        // @cpp:267
+        // @cpp:277
         return 0i32;
     }
-    // @cpp:269
+    // @cpp:279
     return super::templates_statics_casts_and_macros_ffi::call___oxid_thunk_templates_statics_casts_and_macros_29_0(p.as_const());
 }
 
 pub fn __oxidized_templates_statics_casts_and_macros_oxidizable_testdata__RejectScottMeyersBorrowAcrossClear<'s>(mut table: CppMut<'s, CppType_oxidizable_testdata__ScottMeyersTable>) -> i32 {
-    // @cpp:273
+    // @cpp:283
     let mut p: CppMut<'_, CppType_int> = __oxidized_templates_statics_casts_and_macros_oxidizable_testdata__ScottMeyersTable__Find_1(table.reborrow(), (0i32 as u64));
-    // @cpp:274
+    // @cpp:284
     __oxidized_templates_statics_casts_and_macros_oxidizable_testdata__ScottMeyersTable__Clear(table.reborrow());
-    // @cpp:275
+    // @cpp:285
     return (if (!p.is_null()) { super::templates_statics_casts_and_macros_ffi::call___oxid_thunk_templates_statics_casts_and_macros_30_0(p.as_const()) } else { 0i32 });
 }
 
 pub fn __oxidized_templates_statics_casts_and_macros_oxidizable_testdata__AntiScottMeyers__FindMut<'s>(mut __oxid_this: CppMut<'s, CppType_oxidizable_testdata__AntiScottMeyers>, mut idx: u64) -> CppMut<'s, CppType_int> {
-    // @cpp:281
+    // @cpp:291
     return super::templates_statics_casts_and_macros_ffi::call___oxid_thunk_templates_statics_casts_and_macros_31_0(__oxid_this.into_mut(), idx);
 }
 
 pub fn __oxidized_templates_statics_casts_and_macros_oxidizable_testdata__AntiScottMeyers__RejectAntiScottMeyersInConst<'s>(mut __oxid_this: CppRef<'s, CppType_oxidizable_testdata__AntiScottMeyers>, mut idx: u64) -> CppPtr<'s, CppType_int> {
-    // @cpp:285
+    // @cpp:295
     return { require_const_cast_mutable::<()>(); super::templates_statics_casts_and_macros_ffi::call___oxid_thunk_templates_statics_casts_and_macros_32_0(__oxid_this.reborrow(), idx) }.into_ptr();
 }
 
 pub fn __oxidized_templates_statics_casts_and_macros_oxidizable_testdata__RejectConstCastOnConstParam<'s>(mut p: CppPtr<'s, CppType_int>) {
-    // @cpp:293
+    // @cpp:303
     if (!p.is_null()) {
-        // @cpp:294
+        // @cpp:304
         { require_const_cast_mutable::<()>(); super::templates_statics_casts_and_macros_ffi::call___oxid_thunk_templates_statics_casts_and_macros_33_0(p.reborrow()) };
     }
 }
 
 pub fn __oxidized_templates_statics_casts_and_macros_oxidizable_testdata__AcceptConstAddingConstCast<'s>(mut p: CppMut<'s, CppType_int>) -> i32 {
-    // @cpp:299
+    // @cpp:309
     let mut cp: CppPtr<'_, CppType_int> = super::templates_statics_casts_and_macros_ffi::call___oxid_thunk_templates_statics_casts_and_macros_34_0(p.as_const());
-    // @cpp:300
+    // @cpp:310
     return (if (!cp.is_null()) { super::templates_statics_casts_and_macros_ffi::call___oxid_thunk_templates_statics_casts_and_macros_34_1(cp) } else { 0i32 });
 }
 
 pub fn __oxidized_templates_statics_casts_and_macros_oxidizable_testdata__AcceptMacroLiterals<'s>() -> i32 {
-    // @cpp:307
+    // @cpp:317
     let mut ok: bool = true;
-    // @cpp:308
+    // @cpp:318
     return (if ok { 42i32 } else { 0i32 });
 }
 
 pub fn __oxidized_templates_statics_casts_and_macros_oxidizable_testdata__MacroBodySafeAdder<'s>(mut a: i32, mut b: i32) -> i32 {
-    // @cpp:323
+    // @cpp:333
     let mut sum: i32 = (a + b);
-    // @cpp:323
+    // @cpp:333
     return sum;
 }
 
-pub fn __oxidized_templates_statics_casts_and_macros_oxidizable_testdata__MacroBodyRejectUseAfterMove<'s>(mut p: CppOwned<CppType_std__unique_ptr_int>) -> i32 {
-    // @cpp:324
+pub fn __oxidized_templates_statics_casts_and_macros_oxidizable_testdata__MacroBodyRejectUseAfterMove<'s>(mut p: CppOwned<CppType_std__unique_ptr_lt_int_gt_h21eab5dc>) -> i32 {
+    // @cpp:334
     super::templates_statics_casts_and_macros_ffi::call___oxid_thunk_templates_statics_casts_and_macros_37_0(p);
-    // @cpp:324
+    // @cpp:334
     return super::templates_statics_casts_and_macros_ffi::call___oxid_thunk_templates_statics_casts_and_macros_37_1(p.as_ref());
 }
 
-pub fn __oxidized_templates_statics_casts_and_macros_oxidizable_testdata__FirstOrFallback_inst0<'s>(mut items: CppRef<'s, CppType_std__vector_int>, mut fallback: CppRef<'s, CppType_int>) -> CppRef<'s, CppType_int> {
-    // @cpp:51
+pub fn __oxidized_templates_statics_casts_and_macros_oxidizable_testdata__FirstOrFallback_inst0<'s>(mut items: CppRef<'s, CppType_std__vector_lt_int_gt_h986fc48a>, mut fallback: CppRef<'s, CppType_int>) -> CppRef<'s, CppType_int> {
+    // @cpp:61
     return super::templates_statics_casts_and_macros_ffi::call___oxid_thunk_templates_statics_casts_and_macros_38_0(items.as_const(), fallback.as_const());
 }
 
-pub fn __oxidized_templates_statics_casts_and_macros_oxidizable_testdata__BadTemplateUseAfterMove_inst0<'s>(mut p: CppOwned<CppType_std__unique_ptr_int>, mut __oxid_local_slot_0: CppLocalSlot<'s, CppType_std__unique_ptr_int>) -> i32 {
-    // @cpp:72
-    let (_drop_guard_moved_0, mut moved): (CppSlotDropGuard<'_, CppType_std__unique_ptr_int>, CppScopedRecord<'_, CppType_std__unique_ptr_int>) = super::templates_statics_casts_and_macros_ffi::call___oxid_thunk_templates_statics_casts_and_macros_39_0(p, __oxid_local_slot_0.borrow_slot());
-    // @cpp:73
+pub fn __oxidized_templates_statics_casts_and_macros_oxidizable_testdata__BadTemplateUseAfterMove_inst0<'s>(mut p: CppOwned<CppType_std__unique_ptr_lt_int_gt_h21eab5dc>, mut __oxid_local_slot_0: CppLocalSlot<'s, CppType_std__unique_ptr_lt_int_gt_h21eab5dc>) -> i32 {
+    // @cpp:82
+    let (_drop_guard_moved_0, mut moved): (CppSlotDropGuard<'_, CppType_std__unique_ptr_lt_int_gt_h21eab5dc>, CppScopedRecord<'_, CppType_std__unique_ptr_lt_int_gt_h21eab5dc>) = super::templates_statics_casts_and_macros_ffi::call___oxid_thunk_templates_statics_casts_and_macros_39_0(p, __oxid_local_slot_0.borrow_slot());
+    // @cpp:83
     return (if super::templates_statics_casts_and_macros_ffi::call___oxid_thunk_templates_statics_casts_and_macros_39_1(moved.as_ref()) { super::templates_statics_casts_and_macros_ffi::call___oxid_thunk_templates_statics_casts_and_macros_39_2(p.as_ref()) } else { 0i32 });
 }
 
-pub fn __oxidized_templates_statics_casts_and_macros_oxidizable_testdata__LocalHolder__LocalHolder_T__inst0<'s>(mut __oxid_this: CppMut<'s, CppType_oxidizable_testdata__LocalHolder_int>, mut v: i32) {
-    // @cpp:83
+pub fn __oxidized_templates_statics_casts_and_macros_oxidizable_testdata__LocalHolder__LocalHolder_T__inst0<'s>(mut __oxid_this: CppMut<'s, CppType_oxidizable_testdata__LocalHolder_lt_int_gt_h0dc74182>, mut v: i32) {
+    // @cpp:93
     super::templates_statics_casts_and_macros_ffi::call___oxid_thunk_templates_statics_casts_and_macros_40_0(v);
 }
 
-pub fn __oxidized_templates_statics_casts_and_macros_oxidizable_testdata__LocalHolder__Get_inst0<'s>(mut __oxid_this: CppRef<'s, CppType_oxidizable_testdata__LocalHolder_int>) -> i32 {
-    // @cpp:84
+pub fn __oxidized_templates_statics_casts_and_macros_oxidizable_testdata__LocalHolder__Get_inst0<'s>(mut __oxid_this: CppRef<'s, CppType_oxidizable_testdata__LocalHolder_lt_int_gt_h0dc74182>) -> i32 {
+    // @cpp:94
     return super::templates_statics_casts_and_macros_ffi::call___oxid_thunk_templates_statics_casts_and_macros_41_0(__oxid_this.as_const());
 }
 
-pub fn __oxidized_templates_statics_casts_and_macros_oxidizable_testdata__LocalHolder__Set_inst0<'s>(mut __oxid_this: CppMut<'s, CppType_oxidizable_testdata__LocalHolder_int>, mut v: i32) {
-    // @cpp:85
+pub fn __oxidized_templates_statics_casts_and_macros_oxidizable_testdata__LocalHolder__Set_inst0<'s>(mut __oxid_this: CppMut<'s, CppType_oxidizable_testdata__LocalHolder_lt_int_gt_h0dc74182>, mut v: i32) {
+    // @cpp:95
     super::templates_statics_casts_and_macros_ffi::call___oxid_thunk_templates_statics_casts_and_macros_42_0(__oxid_this.reborrow(), v);
 }

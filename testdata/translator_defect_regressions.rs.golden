@@ -21,193 +21,193 @@
 use super::translator_defect_regressions_ffi::{*, oxid_runtime::*};
 
 pub fn __oxidized_translator_defect_regressions_oxidizable_testdata__AcceptCheckOpMacrosAndUserLambda<'s>(mut a: i32, mut b: i32) -> i32 {
-    // @cpp:20
-    super::translator_defect_regressions_ffi::call___oxid_thunk_translator_defect_regressions_0_0(a, b);
-    // @cpp:21
-    super::translator_defect_regressions_ffi::call___oxid_thunk_translator_defect_regressions_0_1(a, b);
-    // @cpp:22
-    super::translator_defect_regressions_ffi::call___oxid_thunk_translator_defect_regressions_0_2(b, a);
-    // @cpp:23
-    assert!((super::translator_defect_regressions_ffi::call___oxid_thunk_translator_defect_regressions_0_3(&mut a, &mut b)));
-    // @cpp:24
+    // @cpp:30
+    super::translator_defect_regressions_ffi::call___oxid_thunk_translator_defect_regressions_0_1(require_declared_send_static(super::translator_defect_regressions_ffi::call___oxid_thunk_translator_defect_regressions_0_0()), a, b);
+    // @cpp:31
+    super::translator_defect_regressions_ffi::call___oxid_thunk_translator_defect_regressions_0_3(require_declared_send_static(super::translator_defect_regressions_ffi::call___oxid_thunk_translator_defect_regressions_0_2()), a, b);
+    // @cpp:32
+    super::translator_defect_regressions_ffi::call___oxid_thunk_translator_defect_regressions_0_5(require_declared_send_static(super::translator_defect_regressions_ffi::call___oxid_thunk_translator_defect_regressions_0_4()), b, a);
+    // @cpp:33
+    assert!((super::translator_defect_regressions_ffi::call___oxid_thunk_translator_defect_regressions_0_6(&mut a, &mut b)));
+    // @cpp:34
     return (b - a);
 }
 
 fn __oxidized_translator_defect_regressions_oxidizable_testdata__AcceptCheckOpMacrosAndUserLambda_lambda_0<'s>(mut a: i32, mut b: i32) -> bool {
-    // @cpp:23
+    // @cpp:33
     return (a < b);
 }
 
-pub fn __oxidized_translator_defect_regressions_oxidizable_testdata__RejectBorrowInvalidatedBeforeCheckOp<'s>(mut __oxid_local_slot_0: CppLocalSlot<'s, CppType_std__vector_int>) -> i32 {
-    // @cpp:28
-    let (_drop_guard_v_0, mut v): (CppSlotDropGuard<'_, CppType_std__vector_int>, CppScopedRecord<'_, CppType_std__vector_int>) = super::translator_defect_regressions_ffi::call___oxid_thunk_translator_defect_regressions_1_0(__oxid_local_slot_0.borrow_slot());
-    // @cpp:29
-    let mut r: CppRef<'_, CppType_int> = super::translator_defect_regressions_ffi::call___oxid_thunk_translator_defect_regressions_1_1(v.as_mut());
-    // @cpp:30
+pub fn __oxidized_translator_defect_regressions_oxidizable_testdata__RejectBorrowInvalidatedBeforeCheckOp<'s>(mut __oxid_local_slot_0: CppLocalSlot<'s, CppType_std__vector_lt_int_gt_h986fc48a>) -> i32 {
+    // @cpp:38
+    let (_drop_guard_v_0, mut v): (CppSlotDropGuard<'_, CppType_std__vector_lt_int_gt_h986fc48a>, CppScopedRecord<'_, CppType_std__vector_lt_int_gt_h986fc48a>) = super::translator_defect_regressions_ffi::call___oxid_thunk_translator_defect_regressions_1_0(__oxid_local_slot_0.borrow_slot());
+    // @cpp:39
+    let mut r: CppRef<'_, CppType_int> = super::translator_defect_regressions_ffi::call___oxid_thunk_translator_defect_regressions_1_1(v.as_ref());
+    // @cpp:40
     super::translator_defect_regressions_ffi::call___oxid_thunk_translator_defect_regressions_1_2(v.as_mut());
-    // @cpp:31
-    super::translator_defect_regressions_ffi::call___oxid_thunk_translator_defect_regressions_1_3(r.as_const());
-    // @cpp:32
+    // @cpp:41
+    super::translator_defect_regressions_ffi::call___oxid_thunk_translator_defect_regressions_1_4(require_declared_send_static(super::translator_defect_regressions_ffi::call___oxid_thunk_translator_defect_regressions_1_3()), r.as_const());
+    // @cpp:42
     return 0i32;
 }
 
 pub fn __oxidized_translator_defect_regressions_oxidizable_testdata__AcceptMixedWidthCompoundAssignments<'s>(mut base: i32, mut step: u64, mut __kw_mod: u32, mut mask: i32) -> i32 {
-    // @cpp:39
-    let mut any: bool = false;
-    // @cpp:40
-    any |= (((mask & 1i32)) != 0);
-    // @cpp:41
-    any &= ((((mask != 0i32)) as i32) != 0);
-    // @cpp:42
-    let mut acc: i32 = base;
-    // @cpp:43
-    acc += (step) as i32;
-    // @cpp:44
-    acc -= ((step / (2i32 as u64))) as i32;
-    // @cpp:45
-    acc %= (__kw_mod) as i32;
-    // @cpp:46
-    acc <<= (((step & (3i32 as u64)))) as u32;
-    // @cpp:47
-    let mut flags: u8 = (1i32 as u8);
-    // @cpp:48
-    flags |= (mask) as u8;
     // @cpp:49
+    let mut any: bool = false;
+    // @cpp:50
+    any |= (((mask & 1i32)) != 0);
+    // @cpp:51
+    any &= ((((mask != 0i32)) as i32) != 0);
+    // @cpp:52
+    let mut acc: i32 = base;
+    // @cpp:53
+    acc += (step) as i32;
+    // @cpp:54
+    acc -= ((step / (2i32 as u64))) as i32;
+    // @cpp:55
+    acc %= (__kw_mod) as i32;
+    // @cpp:56
+    acc <<= (((step & (3i32 as u64)))) as u32;
+    // @cpp:57
+    let mut flags: u8 = (1i32 as u8);
+    // @cpp:58
+    flags |= (mask) as u8;
+    // @cpp:59
     return (if any { (acc + (flags as i32)) } else { 0i32 });
 }
 
 pub fn __oxidized_translator_defect_regressions_oxidizable_testdata__OutcomeBox__IsReady<'s>(mut __oxid_this: CppRef<'s, CppType_oxidizable_testdata__OutcomeBox>) -> bool {
-    // @cpp:54
+    // @cpp:64
     return (super::translator_defect_regressions_ffi::call___oxid_thunk_translator_defect_regressions_3_0(__oxid_this.as_const()) == 0i32);
 }
 
 pub fn __oxidized_translator_defect_regressions_oxidizable_testdata__OutcomeBox__operator_bool<'s>(mut __oxid_this: CppRef<'s, CppType_oxidizable_testdata__OutcomeBox>) -> bool {
-    // @cpp:55
+    // @cpp:65
     return (__oxidized_translator_defect_regressions_oxidizable_testdata__OutcomeBox__IsReady(__oxid_this.as_const()) && (super::translator_defect_regressions_ffi::call___oxid_thunk_translator_defect_regressions_4_0(__oxid_this.as_const()) > 0i32));
 }
 
 pub fn __oxidized_translator_defect_regressions_oxidizable_testdata__OutcomeBox__ValueOrZero<'s>(mut __oxid_this: CppRef<'s, CppType_oxidizable_testdata__OutcomeBox>) -> i32 {
-    // @cpp:56
+    // @cpp:66
     return (if super::translator_defect_regressions_ffi::call___oxid_thunk_translator_defect_regressions_5_0(__oxid_this.as_const()) { super::translator_defect_regressions_ffi::call___oxid_thunk_translator_defect_regressions_5_1(__oxid_this.as_const()) } else { 0i32 });
 }
 
 pub fn __oxidized_translator_defect_regressions_oxidizable_testdata__AcceptTypedMathBuiltins<'s>(mut a: i32, mut b: i64, mut f: f32, mut d: f64) -> i64 {
-    // @cpp:64
+    // @cpp:74
     let mut abs_a: i32 = ((a) as i32).wrapping_abs();
-    // @cpp:65
+    // @cpp:75
     let mut abs_b: i64 = super::translator_defect_regressions_ffi::call___oxid_thunk_translator_defect_regressions_6_0(b);
-    // @cpp:66
+    // @cpp:76
     let mut round_f: f32 = super::translator_defect_regressions_ffi::call___oxid_thunk_translator_defect_regressions_6_1(f);
-    // @cpp:67
+    // @cpp:77
     let mut abs_d: f64 = super::translator_defect_regressions_ffi::call___oxid_thunk_translator_defect_regressions_6_2(d);
-    // @cpp:68
+    // @cpp:78
     return (((abs_a as i64) + abs_b) + (((round_f as f64) + abs_d) as i64));
 }
 
 pub fn __oxidized_translator_defect_regressions_oxidizable_testdata__ConsumeScalarAndEnumRefs<'s>(mut d: CppRef<'s, CppType_double>, mut flipped: CppMut<'s, CppType_bool>, mut stage: CppRef<'s, CppType_oxidizable_testdata__Stage>) -> i64 {
-    // @cpp:80
+    // @cpp:90
     super::translator_defect_regressions_ffi::call___oxid_thunk_translator_defect_regressions_7_0(flipped.reborrow(), stage.as_const());
-    // @cpp:81
+    // @cpp:91
     return (super::translator_defect_regressions_ffi::call___oxid_thunk_translator_defect_regressions_7_1(d.as_const()) as i64);
 }
 
 pub fn __oxidized_translator_defect_regressions_oxidizable_testdata__ForwardScalarAndEnumRefs<'s>(mut d: CppRef<'s, CppType_double>, mut flipped: CppMut<'s, CppType_bool>, mut stage: CppRef<'s, CppType_oxidizable_testdata__Stage>) -> i64 {
-    // @cpp:87
+    // @cpp:97
     return __oxidized_translator_defect_regressions_oxidizable_testdata__ConsumeScalarAndEnumRefs(d, flipped.reborrow(), stage);
 }
 
 pub fn __oxidized_translator_defect_regressions_oxidizable_testdata__WidgetBase__BaseId<'s>(mut __oxid_this: CppRef<'s, CppType_oxidizable_testdata__WidgetBase>) -> i32 {
-    // @cpp:92
+    // @cpp:102
     return super::translator_defect_regressions_ffi::call___oxid_thunk_translator_defect_regressions_9_0(__oxid_this.as_const());
 }
 
 pub fn __oxidized_translator_defect_regressions_oxidizable_testdata__WidgetBase__BumpBase<'s>(mut __oxid_this: CppMut<'s, CppType_oxidizable_testdata__WidgetBase>) {
-    // @cpp:93
+    // @cpp:103
     super::translator_defect_regressions_ffi::call___oxid_thunk_translator_defect_regressions_10_0(__oxid_this.reborrow());
 }
 
 pub fn __oxidized_translator_defect_regressions_oxidizable_testdata__ReadWidgetRef<'s>(mut w: CppRef<'s, CppType_oxidizable_testdata__WidgetBase>) -> i32 {
-    // @cpp:100
+    // @cpp:110
     return __oxidized_translator_defect_regressions_oxidizable_testdata__WidgetBase__BaseId(w.as_const());
 }
 
 pub fn __oxidized_translator_defect_regressions_oxidizable_testdata__SpecialWidget__AcceptUpcastReceiverAndArg<'s>(mut __oxid_this: CppMut<'s, CppType_oxidizable_testdata__SpecialWidget>) -> i32 {
-    // @cpp:106
+    // @cpp:116
     __oxidized_translator_defect_regressions_oxidizable_testdata__WidgetBase__BumpBase(__oxid_this.reborrow().upcast::<CppType_oxidizable_testdata__WidgetBase>());
-    // @cpp:107
+    // @cpp:117
     return (super::translator_defect_regressions_ffi::call___oxid_thunk_translator_defect_regressions_12_0(__oxid_this.as_const()) + __oxidized_translator_defect_regressions_oxidizable_testdata__WidgetBase__BaseId(__oxid_this.as_const().upcast::<CppType_oxidizable_testdata__WidgetBase>()));
 }
 
 pub fn __oxidized_translator_defect_regressions_oxidizable_testdata__SpecialWidget__AcceptReturnUpcastPtr<'s>(mut __oxid_this: CppRef<'s, CppType_oxidizable_testdata__SpecialWidget>) -> CppPtr<'s, CppType_oxidizable_testdata__WidgetBase> {
-    // @cpp:110
+    // @cpp:120
     return __oxidized_translator_defect_regressions_oxidizable_testdata__SpecialWidget__SelfPtr(__oxid_this.as_const()).upcast::<CppType_oxidizable_testdata__WidgetBase>();
 }
 
 pub fn __oxidized_translator_defect_regressions_oxidizable_testdata__SpecialWidget__RejectConstDerivedPtrIntoMutBasePtr<'s>(mut __oxid_this: CppMut<'s, CppType_oxidizable_testdata__SpecialWidget>) -> CppMut<'s, CppType_oxidizable_testdata__WidgetBase> {
-    // @cpp:113
+    // @cpp:123
     let mut base: CppMut<'_, CppType_oxidizable_testdata__WidgetBase> = __oxidized_translator_defect_regressions_oxidizable_testdata__SpecialWidget__ChildMut(__oxid_this.into_const()).reborrow().upcast::<CppType_oxidizable_testdata__WidgetBase>();
-    // @cpp:114
+    // @cpp:124
     return base.into_mut();
 }
 
 pub fn __oxidized_translator_defect_regressions_oxidizable_testdata__SpecialWidget__AcceptDataAsVoidPtr<'s>(mut __oxid_this: CppRef<'s, CppType_oxidizable_testdata__SpecialWidget>) -> CppPtr<'s, CppType_void> {
-    // @cpp:117
+    // @cpp:127
     return super::translator_defect_regressions_ffi::call___oxid_thunk_translator_defect_regressions_15_0(__oxid_this.as_const()).upcast::<CppType_void>();
 }
 
 pub fn __oxidized_translator_defect_regressions_oxidizable_testdata__SpecialWidget__SelfPtr<'s>(mut __oxid_this: CppRef<'s, CppType_oxidizable_testdata__SpecialWidget>) -> CppPtr<'s, CppType_oxidizable_testdata__SpecialWidget> {
-    // @cpp:120
+    // @cpp:130
     return __oxid_this.as_ptr();
 }
 
 pub fn __oxidized_translator_defect_regressions_oxidizable_testdata__SpecialWidget__ChildMut<'s>(mut __oxid_this: CppRef<'s, CppType_oxidizable_testdata__SpecialWidget>) -> CppPtr<'s, CppType_oxidizable_testdata__SpecialWidget> {
-    // @cpp:121
+    // @cpp:131
     return super::translator_defect_regressions_ffi::call___oxid_thunk_translator_defect_regressions_17_0(__oxid_this.as_const());
 }
 
 pub fn __oxidized_translator_defect_regressions_oxidizable_testdata__DualOwner__RejectConstMethodMutatingTwoOwnedItems<'s>(mut __oxid_this: CppRef<'s, CppType_oxidizable_testdata__DualOwner>) {
-    // @cpp:135
+    // @cpp:145
     super::translator_defect_regressions_ffi::call___oxid_thunk_translator_defect_regressions_18_0(__oxid_this.reborrow());
 }
 
 pub fn __oxidized_translator_defect_regressions_oxidizable_testdata__AcceptMacroForAndDiscardedLiteral<'s>() -> i32 {
-    // @cpp:148
+    // @cpp:158
     let mut total: i32 = 0i32;
-    // @cpp:149
+    // @cpp:159
     {
         let mut i: i32 = 0i32;
         while (i < 3i32) {
-            // @cpp:150
+            // @cpp:160
             total += (i) as i32;
             super::translator_defect_regressions_ffi::call___oxid_thunk_translator_defect_regressions_19_0(&mut i);
         }
     }
-    // @cpp:152
+    // @cpp:162
     return total;
 }
 
 pub fn __oxidized_translator_defect_regressions_oxidizable_testdata__AcceptStmtExprAndGotoControlFlow<'s>(mut x: i32, mut mode: i32) -> i32 {
-    // @cpp:159
+    // @cpp:169
     let mut checked: i32 = {
         if (x < (-100i32)) {
-            // @cpp:161
+            // @cpp:171
             return (-1i32);
         }
         (x + 1i32)
     };
-    // @cpp:165
+    // @cpp:175
     let mut total: i32 = super::translator_defect_regressions_ffi::call___oxid_thunk_translator_defect_regressions_20_0(checked);
-    // @cpp:169
+    // @cpp:179
     let mut tries: i32 = 0i32;
     '__oxid_lbl_cleanup: {
         '__oxid_lbl_retry: loop {
-            // @cpp:171
+            // @cpp:181
             if (total < 0i32) {
-                // @cpp:172
+                // @cpp:182
                 break '__oxid_lbl_cleanup;
             }
-            // @cpp:174
-            '__oxid_lp_0: loop {
+            // @cpp:184
+            '__oxid_lp_0: {
                 let mut __oxid_sw = (mode) as i64;
                 if __oxid_sw == 0i64 {
                     total += (1i32) as i32;
@@ -223,33 +223,32 @@ pub fn __oxidized_translator_defect_regressions_oxidizable_testdata__AcceptStmtE
                     break '__oxid_lbl_cleanup;
                     __oxid_sw = 3i64;
                 }
-                break;
             }
-            // @cpp:184
+            // @cpp:194
             if ((tries == 0i32) && (x > 10i32)) {
-                // @cpp:185
+                // @cpp:195
                 tries += (1i32) as i32;
-                // @cpp:186
+                // @cpp:196
                 continue '__oxid_lbl_retry;
             }
             break '__oxid_lbl_retry;
         }
     }
-    // @cpp:189
+    // @cpp:199
     return total;
 }
 
-pub fn __oxidized_translator_defect_regressions_oxidizable_testdata__RejectBackwardGotoLoopUseAfterMove<'s>(mut p: CppOwned<CppType_std__unique_ptr_int>, mut limit: i32) {
-    // @cpp:195
+pub fn __oxidized_translator_defect_regressions_oxidizable_testdata__RejectBackwardGotoLoopUseAfterMove<'s>(mut p: CppOwned<CppType_std__unique_ptr_lt_int_gt_h21eab5dc>, mut limit: i32) {
+    // @cpp:205
     let mut step: i32 = 0i32;
     '__oxid_lbl_retry: loop {
-        // @cpp:197
+        // @cpp:207
         super::translator_defect_regressions_ffi::call___oxid_thunk_translator_defect_regressions_21_0(p);
-        // @cpp:198
+        // @cpp:208
         if (step < limit) {
-            // @cpp:199
+            // @cpp:209
             step += (1i32) as i32;
-            // @cpp:200
+            // @cpp:210
             continue '__oxid_lbl_retry;
         }
         break '__oxid_lbl_retry;
@@ -259,66 +258,66 @@ pub fn __oxidized_translator_defect_regressions_oxidizable_testdata__RejectBackw
 pub fn __oxidized_translator_defect_regressions_oxidizable_testdata__RejectGotoBypassingVarInit<'s>(mut skip: bool) -> i32 {
     let mut computed: i32;
     '__oxid_lbl_done: {
-        // @cpp:207
+        // @cpp:217
         if skip {
-            // @cpp:208
+            // @cpp:218
             break '__oxid_lbl_done;
         }
-        // @cpp:210
+        // @cpp:220
         computed = 0i32;
-        // @cpp:211
+        // @cpp:221
         computed = 7i32;
     }
-    // @cpp:213
+    // @cpp:223
     return computed;
 }
 
 pub fn __oxidized_translator_defect_regressions_oxidizable_testdata__RejectStmtExprDanglingLocalAddr<'s>() -> CppPtr<'s, CppType_int> {
-    // @cpp:218
+    // @cpp:228
     return super::translator_defect_regressions_ffi::call___oxid_thunk_translator_defect_regressions_23_0({ let mut __oxid_guard_tmp = CppGuardTemporary; __oxid_guard_tmp.borrow_mut() }).into_ptr();
 }
 
 pub fn __oxidized_translator_defect_regressions_oxidizable_testdata__AcceptLocalStaticFromParam<'s>(mut seed: i32) -> i32 {
-    // @cpp:225
+    // @cpp:235
     super::translator_defect_regressions_ffi::call___oxid_thunk_translator_defect_regressions_24_0(seed);
-    // @cpp:226
+    // @cpp:236
     return (seed + super::translator_defect_regressions_ffi::call___oxid_thunk_translator_defect_regressions_24_1());
 }
 
 pub fn __oxidized_translator_defect_regressions_oxidizable_testdata__RejectLocalStaticRawPtr<'s>(mut raw: CppMut<'s, CppType_int>) -> i32 {
-    // @cpp:230
+    // @cpp:240
     super::translator_defect_regressions_ffi::call___oxid_thunk_translator_defect_regressions_25_0(raw.reborrow());
-    // @cpp:231
+    // @cpp:241
     return (if (!{ require_sync_value::<*mut ()>(); super::translator_defect_regressions_ffi::call___oxid_thunk_translator_defect_regressions_25_1::<'s>() }.is_null()) { { require_sync_value::<*mut ()>(); super::translator_defect_regressions_ffi::call___oxid_thunk_translator_defect_regressions_25_2() } } else { 0i32 });
 }
 
 pub fn __oxidized_translator_defect_regressions_oxidizable_testdata__SpecConverter__Convert_1<'s>(mut v: bool) -> i32 {
-    // @cpp:241
+    // @cpp:251
     return (if v { 10i32 } else { 20i32 });
 }
 
 pub fn __oxidized_translator_defect_regressions_oxidizable_testdata__AcceptSpecializedTemplateCall<'s>(mut a: i32, mut b: bool) -> i32 {
-    // @cpp:245
+    // @cpp:255
     return (__oxidized_translator_defect_regressions_oxidizable_testdata__SpecConverter__Convert_inst0(a) + __oxidized_translator_defect_regressions_oxidizable_testdata__SpecConverter__Convert_1(b));
 }
 
-pub fn __oxidized_translator_defect_regressions_oxidizable_testdata__GuardedCounterHolder__AcceptAutoLockRead<'s>(mut __oxid_this: CppRef<'s, CppType_oxidizable_testdata__GuardedCounterHolder>, mut __oxid_local_slot_0: CppLocalSlot<'s, CppType_base__internal__BasicAutoLock_base__Lock>) -> i32 {
-    // @cpp:251
-    let (_drop_guard_auto_lock_0, mut auto_lock): (CppSlotDropGuard<'_, CppType_base__internal__BasicAutoLock_base__Lock>, CppScopedRecord<'_, CppType_base__internal__BasicAutoLock_base__Lock>) = super::translator_defect_regressions_ffi::call___oxid_thunk_translator_defect_regressions_28_0(__oxid_this.borrow_const(), __oxid_local_slot_0.borrow_slot());
-    // @cpp:252
+pub fn __oxidized_translator_defect_regressions_oxidizable_testdata__GuardedCounterHolder__AcceptAutoLockRead<'s>(mut __oxid_this: CppRef<'s, CppType_oxidizable_testdata__GuardedCounterHolder>, mut __oxid_local_slot_0: CppLocalSlot<'s, CppType_base__internal__BasicAutoLock_lt_base__Lock_gt_h610e75f5>) -> i32 {
+    // @cpp:261
+    let (_drop_guard_auto_lock_0, mut auto_lock): (CppSlotDropGuard<'_, CppType_base__internal__BasicAutoLock_lt_base__Lock_gt_h610e75f5>, CppScopedRecord<'_, CppType_base__internal__BasicAutoLock_lt_base__Lock_gt_h610e75f5>) = super::translator_defect_regressions_ffi::call___oxid_thunk_translator_defect_regressions_28_0(__oxid_this.borrow_exclusive(), __oxid_local_slot_0.borrow_slot());
+    // @cpp:262
     return super::translator_defect_regressions_ffi::call___oxid_thunk_translator_defect_regressions_28_1(__oxid_this.as_const());
 }
 
-pub fn __oxidized_translator_defect_regressions_oxidizable_testdata__AcceptArrayParamAndAnonUnion<'s>(mut key: CppPtr<'s, CppType_unsigned_char>, mut env: CppRef<'s, CppType_oxidizable_testdata__EnvelopeWithAnonPayload>, mut __oxid_local_slot_0: CppLocalSlot<'s, CppType_Atomic_int>) -> i32 {
-    // @cpp:274
-    let mut ptr: CppPtr<'_, CppType_unsigned_char> = key;
-    // @cpp:275
-    let (_drop_guard_seq_0, mut seq): (CppSlotDropGuard<'_, CppType_Atomic_int>, CppScopedRecord<'_, CppType_Atomic_int>) = super::translator_defect_regressions_ffi::call___oxid_thunk_translator_defect_regressions_29_0(env.as_const(), __oxid_local_slot_0.borrow_slot());
-    // @cpp:276
+pub fn __oxidized_translator_defect_regressions_oxidizable_testdata__AcceptArrayParamAndAnonUnion<'s>(mut key: CppPtr<'s, CppType_unsigned_char_h452757e6>, mut env: CppRef<'s, CppType_oxidizable_testdata__EnvelopeWithAnonPayload>, mut __oxid_local_slot_0: CppLocalSlot<'s, CppType_Atomic_int_h6bb857cd>) -> i32 {
+    // @cpp:284
+    let mut ptr: CppPtr<'_, CppType_unsigned_char_h452757e6> = key;
+    // @cpp:285
+    let (_drop_guard_seq_0, mut seq): (CppSlotDropGuard<'_, CppType_Atomic_int_h6bb857cd>, CppScopedRecord<'_, CppType_Atomic_int_h6bb857cd>) = super::translator_defect_regressions_ffi::call___oxid_thunk_translator_defect_regressions_29_0(env.as_const(), __oxid_local_slot_0.borrow_slot());
+    // @cpp:286
     return (((if (!ptr.is_null()) { (super::translator_defect_regressions_ffi::call___oxid_thunk_translator_defect_regressions_29_1(ptr) as i32) } else { 0i32 })) + super::translator_defect_regressions_ffi::call___oxid_thunk_translator_defect_regressions_29_2(seq.as_ref()));
 }
 
 pub fn __oxidized_translator_defect_regressions_oxidizable_testdata__SpecConverter__Convert_inst0<'s>(mut v: i32) -> i32 {
-    // @cpp:236
+    // @cpp:246
     return v;
 }

@@ -21,14 +21,14 @@
 use super::cpp17_control_flow_and_bindings_ffi::{*, oxid_runtime::*};
 
 pub fn __oxidized_cpp17_control_flow_and_bindings_oxidizable_testdata__ExhaustiveSwitchAndInitStmt<'s>(mut x: i32, mut m: i32) -> i32 {
-    // @cpp:23
+    // @cpp:33
     {
         let mut doubled: i32 = (x * 2i32);
         if (doubled > 10i32) {
-            // @cpp:24
+            // @cpp:34
             {
                 let mut cur: i32 = m;
-                loop {
+                '__oxid_lp_0: {
                     let mut __oxid_sw = (cur) as i64;
                     if __oxid_sw == 0i64 {
                         return doubled;
@@ -38,112 +38,111 @@ pub fn __oxidized_cpp17_control_flow_and_bindings_oxidizable_testdata__Exhaustiv
                         return (doubled + 1i32);
                         __oxid_sw = 2i64;
                     }
-                    break;
                 }
             }
         }
     }
-    // @cpp:31
+    // @cpp:41
     return 0i32;
 }
 
 pub fn __oxidized_cpp17_control_flow_and_bindings_oxidizable_testdata__Cursor__Next<'s>(mut __oxid_this: CppMut<'s, CppType_oxidizable_testdata__Cursor>) -> CppMut<'s, CppType_int> {
-    // @cpp:35
+    // @cpp:45
     return super::cpp17_control_flow_and_bindings_ffi::call___oxid_thunk_cpp17_control_flow_and_bindings_1_0(__oxid_this.into_mut());
 }
 
 pub fn __oxidized_cpp17_control_flow_and_bindings_oxidizable_testdata__SumViaWhileDecl<'s>(mut __oxid_local_slot_0: CppLocalSlot<'s, CppType_oxidizable_testdata__Cursor>) -> i32 {
-    // @cpp:41
+    // @cpp:51
     let (_drop_guard_c_0, mut c): (CppSlotDropGuard<'_, CppType_oxidizable_testdata__Cursor>, CppScopedRecord<'_, CppType_oxidizable_testdata__Cursor>) = super::cpp17_control_flow_and_bindings_ffi::call___oxid_thunk_cpp17_control_flow_and_bindings_2_0(__oxid_local_slot_0.borrow_slot());
-    // @cpp:42
+    // @cpp:52
     let mut sum: i32 = 0i32;
-    // @cpp:43
+    // @cpp:53
     loop {
         let mut p: CppMut<'_, CppType_int> = __oxidized_cpp17_control_flow_and_bindings_oxidizable_testdata__Cursor__Next(c.as_mut());
         if !((!p.is_null())) { break; }
-        // @cpp:44
+        // @cpp:54
         sum += (super::cpp17_control_flow_and_bindings_ffi::call___oxid_thunk_cpp17_control_flow_and_bindings_2_1(p.as_const())) as i32;
     }
-    // @cpp:46
+    // @cpp:56
     return sum;
 }
 
-pub fn __oxidized_cpp17_control_flow_and_bindings_oxidizable_testdata__StructuredBindingsAndByValueRange<'s>(mut table: CppRef<'s, CppType_std__map_int__int>, mut __oxid_local_slot_0: CppLocalSlot<'s, CppType_std__pair_int__int>, mut __oxid_local_slot_1: CppLocalSlot<'s, CppType_std__pair_int__int>, mut __oxid_local_slot_2: CppLocalSlot<'s, CppType_oxidizable_testdata__Item>, mut __oxid_local_slot_3: CppLocalSlot<'s, CppType_std__vector_oxidizable_testdata__Item>) -> i32 {
-    // @cpp:50
-    let (_drop_guard_seed_0, mut seed): (CppSlotDropGuard<'_, CppType_std__pair_int__int>, CppScopedRecord<'_, CppType_std__pair_int__int>) = super::cpp17_control_flow_and_bindings_ffi::call___oxid_thunk_cpp17_control_flow_and_bindings_3_0(__oxid_local_slot_0.borrow_slot());
-    // @cpp:51
-    let (_drop_guard_decomp_1, mut __oxid_decomp_1): (CppSlotDropGuard<'_, CppType_std__pair_int__int>, CppScopedRecord<'_, CppType_std__pair_int__int>) = super::cpp17_control_flow_and_bindings_ffi::call___oxid_thunk_cpp17_control_flow_and_bindings_3_2(seed.as_mut(), __oxid_local_slot_1.borrow_slot());
+pub fn __oxidized_cpp17_control_flow_and_bindings_oxidizable_testdata__StructuredBindingsAndByValueRange<'s>(mut table: CppRef<'s, CppType_std__map_lt_int_c__int_gt_h620b1873>, mut __oxid_local_slot_0: CppLocalSlot<'s, CppType_std__pair_lt_int_c__int_gt_hb7dade66>, mut __oxid_local_slot_1: CppLocalSlot<'s, CppType_std__pair_lt_int_c__int_gt_hb7dade66>, mut __oxid_local_slot_2: CppLocalSlot<'s, CppType_oxidizable_testdata__Item>, mut __oxid_local_slot_3: CppLocalSlot<'s, CppType_std__vector_lt_oxidizable_testdata__Item_gt_h83bcbed2>) -> i32 {
+    // @cpp:60
+    let (_drop_guard_seed_0, mut seed): (CppSlotDropGuard<'_, CppType_std__pair_lt_int_c__int_gt_hb7dade66>, CppScopedRecord<'_, CppType_std__pair_lt_int_c__int_gt_hb7dade66>) = super::cpp17_control_flow_and_bindings_ffi::call___oxid_thunk_cpp17_control_flow_and_bindings_3_0(__oxid_local_slot_0.borrow_slot());
+    // @cpp:61
+    let (_drop_guard_decomp_1, mut __oxid_decomp_1): (CppSlotDropGuard<'_, CppType_std__pair_lt_int_c__int_gt_hb7dade66>, CppScopedRecord<'_, CppType_std__pair_lt_int_c__int_gt_hb7dade66>) = super::cpp17_control_flow_and_bindings_ffi::call___oxid_thunk_cpp17_control_flow_and_bindings_3_2(seed.as_mut(), __oxid_local_slot_1.borrow_slot());
     let (mut base_a, mut base_b,): (i32, i32,) = super::cpp17_control_flow_and_bindings_ffi::call___oxid_thunk_cpp17_control_flow_and_bindings_3_3_proj(__oxid_decomp_1.as_mut());
-    // @cpp:52
+    // @cpp:62
     let mut total: i32 = (base_a + base_b);
-    // @cpp:53
+    // @cpp:63
     {
-        let __oxid_range_borrow: CppRef<'_, CppType_std__map_int__int> = table.borrow_const();
+        let __oxid_range_borrow: CppRef<'_, CppType_std__map_lt_int_c__int_gt_h620b1873> = table.borrow_const();
         let mut __oxid_iter_idx: usize = 0;
         while super::cpp17_control_flow_and_bindings_ffi::call___oxid_thunk_cpp17_control_flow_and_bindings_3_4_has(__oxid_range_borrow, __oxid_iter_idx) {
-            let mut k__v: CppRef<'_, CppType_std__pair_const_int__int> = super::cpp17_control_flow_and_bindings_ffi::call___oxid_thunk_cpp17_control_flow_and_bindings_3_4_get(__oxid_range_borrow, __oxid_iter_idx);
+            let mut k__v: CppRef<'_, CppType_std__pair_lt_const_int_c__int_gt_h6073bff8> = super::cpp17_control_flow_and_bindings_ffi::call___oxid_thunk_cpp17_control_flow_and_bindings_3_4_get(__oxid_range_borrow, __oxid_iter_idx);
             let (mut k, mut v,): (CppRef<'_, CppType_int>, CppRef<'_, CppType_int>,) = super::cpp17_control_flow_and_bindings_ffi::call___oxid_thunk_cpp17_control_flow_and_bindings_3_5_proj(k__v);
             __oxid_iter_idx += 1;
-            // @cpp:54
+            // @cpp:64
             total += ((super::cpp17_control_flow_and_bindings_ffi::call___oxid_thunk_cpp17_control_flow_and_bindings_3_6(k.as_const()) + super::cpp17_control_flow_and_bindings_ffi::call___oxid_thunk_cpp17_control_flow_and_bindings_3_7(v.as_const()))) as i32;
         }
         keep_alive(__oxid_range_borrow);
     }
-    // @cpp:56
+    // @cpp:66
     {
-        let (_drop_guard_range_3, __oxid_range_rec): (CppSlotDropGuard<'_, CppType_std__vector_oxidizable_testdata__Item>, CppScopedRecord<'_, CppType_std__vector_oxidizable_testdata__Item>) = super::cpp17_control_flow_and_bindings_ffi::call___oxid_thunk_cpp17_control_flow_and_bindings_3_8(__oxid_local_slot_3.borrow_slot());
-        let __oxid_range_borrow: CppRef<'_, CppType_std__vector_oxidizable_testdata__Item> = __oxid_range_rec.as_ref();
+        let (_drop_guard_range_3, __oxid_range_rec): (CppSlotDropGuard<'_, CppType_std__vector_lt_oxidizable_testdata__Item_gt_h83bcbed2>, CppScopedRecord<'_, CppType_std__vector_lt_oxidizable_testdata__Item_gt_h83bcbed2>) = super::cpp17_control_flow_and_bindings_ffi::call___oxid_thunk_cpp17_control_flow_and_bindings_3_8(__oxid_local_slot_3.borrow_slot());
+        let __oxid_range_borrow: CppRef<'_, CppType_std__vector_lt_oxidizable_testdata__Item_gt_h83bcbed2> = __oxid_range_rec.as_ref();
         let mut __oxid_iter_idx: usize = 0;
         while super::cpp17_control_flow_and_bindings_ffi::call___oxid_thunk_cpp17_control_flow_and_bindings_3_9_has(__oxid_range_borrow, __oxid_iter_idx) {
             let (_drop_guard_elem_2, mut item): (CppSlotDropGuard<'_, CppType_oxidizable_testdata__Item>, CppScopedRecord<'_, CppType_oxidizable_testdata__Item>) = super::cpp17_control_flow_and_bindings_ffi::call___oxid_thunk_cpp17_control_flow_and_bindings_3_9_get(__oxid_range_borrow, __oxid_iter_idx, __oxid_local_slot_2.borrow_slot());
             __oxid_iter_idx += 1;
-            // @cpp:57
+            // @cpp:67
             total += ((super::cpp17_control_flow_and_bindings_ffi::call___oxid_thunk_cpp17_control_flow_and_bindings_3_10(item.as_ref()) + super::cpp17_control_flow_and_bindings_ffi::call___oxid_thunk_cpp17_control_flow_and_bindings_3_11(item.as_ref()))) as i32;
         }
         keep_alive(__oxid_range_borrow);
     }
-    // @cpp:59
+    // @cpp:69
     return total;
 }
 
 pub fn __oxidized_cpp17_control_flow_and_bindings_oxidizable_testdata__BindingHolder__RejectBindingHeldAcrossClear<'s>(mut __oxid_this: CppMut<'s, CppType_oxidizable_testdata__BindingHolder>) -> i32 {
-    // @cpp:65
-    let mut __oxid_decomp_0: CppRef<'_, CppType_std__pair_const_int__int> = super::cpp17_control_flow_and_bindings_ffi::call___oxid_thunk_cpp17_control_flow_and_bindings_4_1(__oxid_this.borrow_const());
+    // @cpp:75
+    let mut __oxid_decomp_0: CppRef<'_, CppType_std__pair_lt_const_int_c__int_gt_h6073bff8> = super::cpp17_control_flow_and_bindings_ffi::call___oxid_thunk_cpp17_control_flow_and_bindings_4_1(__oxid_this.borrow_const());
     let (mut k, mut v,): (CppRef<'_, CppType_int>, CppRef<'_, CppType_int>,) = super::cpp17_control_flow_and_bindings_ffi::call___oxid_thunk_cpp17_control_flow_and_bindings_4_2_proj(__oxid_decomp_0);
-    // @cpp:66
+    // @cpp:76
     super::cpp17_control_flow_and_bindings_ffi::call___oxid_thunk_cpp17_control_flow_and_bindings_4_3(__oxid_this.reborrow());
-    // @cpp:67
+    // @cpp:77
     return (super::cpp17_control_flow_and_bindings_ffi::call___oxid_thunk_cpp17_control_flow_and_bindings_4_4(k.as_const()) + super::cpp17_control_flow_and_bindings_ffi::call___oxid_thunk_cpp17_control_flow_and_bindings_4_5(v.as_const()));
 }
 
 pub fn __oxidized_cpp17_control_flow_and_bindings_oxidizable_testdata__BindingHolder__AcceptInnerBlockAliasCleanup<'s>(mut __oxid_this: CppMut<'s, CppType_oxidizable_testdata__BindingHolder>) {
-    // @cpp:71
+    // @cpp:81
     {
-        // @cpp:72
+        // @cpp:82
         let mut r: CppRef<'_, CppType_int> = super::cpp17_control_flow_and_bindings_ffi::call___oxid_thunk_cpp17_control_flow_and_bindings_5_0(__oxid_this.borrow_const());
-        // @cpp:73
+        // @cpp:83
         if (super::cpp17_control_flow_and_bindings_ffi::call___oxid_thunk_cpp17_control_flow_and_bindings_5_1(r.as_const()) < 0i32) {
-            // @cpp:74
+            // @cpp:84
             return;
         }
     }
-    // @cpp:77
+    // @cpp:87
     __oxidized_cpp17_control_flow_and_bindings_oxidizable_testdata__BindingHolder__Mutate(__oxid_this.reborrow());
 }
 
 pub fn __oxidized_cpp17_control_flow_and_bindings_oxidizable_testdata__BindingHolder__Mutate<'s>(mut __oxid_this: CppMut<'s, CppType_oxidizable_testdata__BindingHolder>) {
-    // @cpp:80
+    // @cpp:90
     super::cpp17_control_flow_and_bindings_ffi::call___oxid_thunk_cpp17_control_flow_and_bindings_6_0(__oxid_this.reborrow());
 }
 
 pub fn __oxidized_cpp17_control_flow_and_bindings_oxidizable_testdata__ReadConstArrayAndAtomicStatic<'s>(mut idx: i32) -> i32 {
-    // @cpp:90
+    // @cpp:100
     super::cpp17_control_flow_and_bindings_ffi::call___oxid_thunk_cpp17_control_flow_and_bindings_7_0();
-    // @cpp:91
+    // @cpp:101
     return super::cpp17_control_flow_and_bindings_ffi::call___oxid_thunk_cpp17_control_flow_and_bindings_7_1(idx);
 }
 
 pub fn __oxidized_cpp17_control_flow_and_bindings_oxidizable_testdata__UnnamedParameters<'s>(mut __oxid_unused_param_0: i32, mut __oxid_unused_param_1: i32, mut used: i32) -> i32 {
-    // @cpp:95
+    // @cpp:105
     return (used + 1i32);
 }
