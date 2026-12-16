@@ -13,13 +13,18 @@
 // limitations under the License.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
 use clang_sys::{
     AccessSpecifier, Cursor, CursorKey, CursorKind as K, EvalVal, StorageClass, TranslationUnit,
     Type, TypeKind as TK,
 };
+
+pub use crate::symbols::{
+    begin_function_notes, merge_notes, note_assumption, take_assumptions, without_notes,
+};
+use crate::symbols::{note_assumptions, with_deferred_notes};
 
 #[derive(Clone)]
 pub struct AnalyzedFunc<'tu> {
@@ -35,14 +40,6 @@ pub struct AnalyzedFunc<'tu> {
 }
 
 thread_local! {
-    /// Assumptions each function's verdict rests on, keyed by function USR.
-    /// A verdict is only as strong as these: `contract:<attr>` entries are
-    /// reviewed annotations found on consulted declarations, the
-    /// `pointee_liveness:*` entries are runtime or external guarantees, and
-    /// `std_inert:layout` is the standard library model of
-    /// `type_may_carry_code`.
-    static ASSUMPTIONS: RefCell<(String, BTreeMap<String, BTreeSet<String>>)> =
-        RefCell::new((String::new(), BTreeMap::new()));
     /// Bind calls whose retention of their arguments is bounded by the
     /// hand-off of the bound value (`HandOff::Call`, `HandOff::Scoped`):
     /// the capture type carries the borrow's lifetime, so passing a
@@ -66,12 +63,6 @@ pub fn clear_bounded_bind_calls(keys: &[CursorKey]) {
 
 fn bind_retention_is_bounded(call: Cursor<'_>) -> bool {
     BOUNDED_BIND_CALLS.with(|b| b.borrow().contains(&call.key()))
-}
-
-/// Makes `usr` the function that subsequent `note_assumption` calls are
-/// attributed to.
-pub fn begin_function_notes(usr: &str) {
-    ASSUMPTIONS.with(|a| a.borrow_mut().0 = usr.to_string());
 }
 
 /// Attributes a structured requirement record (a JSON object) to the
@@ -135,63 +126,6 @@ fn json_escape(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-pub fn note_assumption(tag: impl Into<String>) {
-    ASSUMPTIONS.with(|a| {
-        let mut a = a.borrow_mut();
-        let usr = a.0.clone();
-        if !usr.is_empty() {
-            a.1.entry(usr).or_default().insert(tag.into());
-        }
-    });
-}
-
-/// Adds notes taken earlier back, for functions whose translation pass is
-/// over but whose report is still to be written.
-pub fn merge_notes(notes: BTreeMap<String, BTreeSet<String>>) {
-    ASSUMPTIONS.with(|a| {
-        let mut a = a.borrow_mut();
-        for (usr, set) in notes {
-            a.1.entry(usr).or_default().extend(set);
-        }
-    });
-}
-
-/// Returns and clears every function's recorded assumptions.
-pub fn take_assumptions() -> BTreeMap<String, BTreeSet<String>> {
-    ASSUMPTIONS.with(|a| {
-        let mut a = a.borrow_mut();
-        a.0.clear();
-        std::mem::take(&mut a.1)
-    })
-}
-
-/// Runs `f` with its contract notes held back and returns them with the
-/// result, for a rule whose queries only count once the rule decides the
-/// call; the caller records them with `note_assumptions` on that path.
-fn with_deferred_notes<R>(f: impl FnOnce() -> R) -> (R, BTreeSet<String>) {
-    const PENDING: &str = "\0pending";
-    let saved = ASSUMPTIONS.with(|a| std::mem::replace(&mut a.borrow_mut().0, PENDING.to_string()));
-    let r = f();
-    let notes = ASSUMPTIONS.with(|a| {
-        let mut a = a.borrow_mut();
-        a.0 = saved;
-        a.1.remove(PENDING).unwrap_or_default()
-    });
-    (r, notes)
-}
-
-/// Runs `f` with its notes discarded, for a query whose answers the
-/// translation of each function records again on its own.
-pub fn without_notes<R>(f: impl FnOnce() -> R) -> R {
-    with_deferred_notes(f).0
-}
-
-fn note_assumptions(notes: BTreeSet<String>) {
-    for n in notes {
-        note_assumption(n);
-    }
-}
-
 const ASSIGN_TOKENS: &[&str] = &["=", "+=", "-=", "*=", "/=", "%=", "|=", "&=", "^=", "<<=", ">>="];
 
 pub fn is_func_kind(k: K) -> bool {
@@ -245,7 +179,34 @@ fn collect_decl_annotations(
     }
     let tmpl = d.specialized_template().or_else(|| decl.specialized_template());
     let tmpl_def = tmpl.and_then(|t| t.definition()).or(tmpl);
-    for cand in [Some(decl), Some(d), tmpl, tmpl_def].into_iter().flatten() {
+    let mut cands = Vec::new();
+    for c in [Some(decl), Some(decl.canonical()), Some(d), Some(d.canonical()), tmpl, tmpl.map(|t| t.canonical()), tmpl_def, tmpl_def.map(|t| t.canonical())]
+        .into_iter()
+        .flatten()
+    {
+        if !cands.iter().any(|existing: &Cursor<'_>| existing.key() == c.key()) {
+            cands.push(c);
+        }
+    }
+    for cand in cands {
+        if is_func_kind(cand.kind()) {
+            let method_lb = cand.ty().spelling().contains("lifetimebound")
+                || (matches!(cand.kind(), K::CXX_METHOD | K::CONVERSION_FUNCTION)
+                    && {
+                        let owner_toks = owning_class(cand)
+                            .map(|o| o.definition().unwrap_or(o).tokens())
+                            .unwrap_or_default();
+                        crate::attrs::method_tokens_have_lifetimebound(
+                            &cand.tokens(),
+                            &owner_toks,
+                            &cand.spelling(),
+                            cand.location().offset,
+                        )
+                    });
+            if method_lb {
+                out.push("clang::lifetimebound".to_string());
+            }
+        }
         for ch in cand.children() {
             if let Some(attr) = ch.attr_name() {
                 out.push(attr);
@@ -279,18 +240,52 @@ pub fn decl_annotations(decl: Cursor<'_>) -> Vec<String> {
     out
 }
 
-/// Whether `decl` carries `attr`. A positive answer for a contract
-/// annotation is recorded against the current function, since a contract
-/// found on a declaration is what the verdict then relies on.
+fn attr_matches(actual: &str, expected: &str) -> bool {
+    if actual == expected {
+        return true;
+    }
+    match (
+        crate::attrs::ContractAttr::parse(actual),
+        crate::attrs::ContractAttr::parse(expected),
+    ) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// Whether `decl` carries `attr`. Raw attribute spellings are normalized via
+/// `ContractAttr` so aliases such as `"lifetimebound"` and
+/// `"clang::lifetimebound"` match identically.
 pub fn decl_has_attr(decl: Option<Cursor<'_>>, attr: &str) -> bool {
     let Some(d) = decl else {
         return false;
     };
-    let found = decl_annotations(d).iter().any(|a| a == attr);
-    if found && (attr.starts_with("rust::") || attr == "gsl::Pointer" || attr == "lifetimebound") {
-        note_assumption(format!("contract:{attr}"));
+    let found = decl_annotations(d).iter().any(|a| attr_matches(a, attr));
+    if found {
+        if let Some(parsed) = crate::attrs::ContractAttr::parse(attr) {
+            if parsed.should_record_note() {
+                note_assumption(format!("contract:{}", parsed.canonical_name()));
+            }
+        } else if attr.starts_with("rust::") {
+            note_assumption(format!("contract:{attr}"));
+        }
     }
     found
+}
+
+pub fn decl_has(decl: Option<Cursor<'_>>, attr: crate::attrs::ContractAttr) -> bool {
+    decl_has_attr(decl, &attr.canonical_name())
+}
+
+pub fn call_is_lifetimebound(call: Cursor<'_>) -> bool {
+    let Some(callee) = call.referenced() else {
+        return false;
+    };
+    decl_has(Some(callee), crate::attrs::ContractAttr::ClangLifetimeBound)
+        || callee
+            .arguments()
+            .into_iter()
+            .any(|p| decl_has(Some(p), crate::attrs::ContractAttr::ClangLifetimeBound))
 }
 
 pub fn type_has_attr(t: Type<'_>, attr: &str) -> bool {
@@ -308,13 +303,25 @@ pub fn type_has_own_attr(t: Type<'_>, attr: &str) -> bool {
     let d = decl.definition().unwrap_or(decl);
     let tmpl = d.specialized_template().or_else(|| decl.specialized_template());
     let tmpl_def = tmpl.and_then(|t| t.definition()).or(tmpl);
-    let found = [Some(decl), Some(d), tmpl, tmpl_def]
+    let found = [
+        Some(decl),
+        Some(decl.canonical()),
+        Some(d),
+        Some(d.canonical()),
+        tmpl,
+        tmpl.map(|t| t.canonical()),
+        tmpl_def,
+        tmpl_def.map(|t| t.canonical()),
+    ]
         .into_iter()
         .flatten()
         .flat_map(|c| c.children())
-        .any(|ch| ch.attr_name().as_deref() == Some(attr));
+        .any(|ch| ch.attr_name().is_some_and(|a| attr_matches(&a, attr)));
     if found {
-        note_assumption(format!("contract:{attr}"));
+        let canonical = crate::attrs::ContractAttr::parse(attr)
+            .map(|a| a.canonical_name())
+            .unwrap_or_else(|| attr.to_string());
+        note_assumption(format!("contract:{canonical}"));
     }
     found
 }
@@ -384,41 +391,77 @@ pub fn is_guard_type(t: Type<'_>) -> bool {
     type_has_attr(strip_ref(t), "rust::guard")
 }
 
-/// The `rust::lock` member named by a `GUARDED_BY(lock)` attribute on
-/// `field`, when the lock expression is a plain member name of that type.
-/// Any other expression, and a guard that is not a lock (a sequence checker
-/// under `GUARDED_BY_CONTEXT`, whose requirement is `single_sequence_
-/// execution`), leaves the field unguarded here.
+fn collect_lock_fields_recursive(
+    record: Cursor<'_>,
+    depth: usize,
+    seen: &mut HashSet<String>,
+    out: &mut HashSet<String>,
+) {
+    if depth > 8 {
+        return;
+    }
+    let rec = record.definition().unwrap_or(record);
+    let usr = rec.usr();
+    if !usr.is_empty() && !seen.insert(usr) {
+        return;
+    }
+    for ch in rec.children() {
+        if ch.kind() == K::FIELD_DECL && type_has_attr(ch.ty(), "rust::lock") {
+            out.insert(ch.spelling());
+        } else if ch.kind() == K::CXX_BASE_SPECIFIER {
+            if let Some(base_decl) = type_decl(ch.ty()) {
+                collect_lock_fields_recursive(base_decl, depth + 1, seen, out);
+            }
+        }
+    }
+    for f in rec.ty().fields() {
+        if type_has_attr(f.ty(), "rust::lock") {
+            out.insert(f.spelling());
+        }
+    }
+    for base in rec.ty().base_classes() {
+        if let Some(base_decl) = type_decl(base.ty()) {
+            collect_lock_fields_recursive(base_decl, depth + 1, seen, out);
+        }
+    }
+}
+
+fn owner_lock_fields(owner: Cursor<'_>) -> HashSet<String> {
+    let mut seen = HashSet::new();
+    let mut locks = HashSet::new();
+    collect_lock_fields_recursive(owner, 0, &mut seen, &mut locks);
+    locks
+}
+
+pub fn class_has_lock_field(owner: Cursor<'_>, field_name: &str) -> bool {
+    owner_lock_fields(owner).contains(field_name)
+}
+
+/// The `rust::lock` member named by a `GUARDED_BY` / `ABSL_GUARDED_BY` /
+/// `PT_GUARDED_BY` attribute on `field`, resolving lock fields declared on
+/// `owner` or any of its base classes.
 pub fn guarded_by_lock(field: Cursor<'_>) -> Option<String> {
     if !field.children().into_iter().any(|ch| ch.kind() == K::UNEXPOSED_ATTR) {
         return None;
     }
-    // libclang exposes the attribute without its argument (its tokens are
-    // the macro definition's, or none) and the field's extent stops at its
-    // name; the lock name follows the name in the enclosing class's tokens.
     let name = field.spelling();
     let owner = field.semantic_parent()?;
-    let toks = owner.tokens();
-    let names: Vec<&str> = toks.iter().map(|t| t.spelling.as_str()).collect();
-    let lock = names.windows(5).find_map(|w| match w {
-        [n, "GUARDED_BY" | "GUARDED_BY_CONTEXT", "(", lock, ")"] if *n == name => {
-            Some(lock.to_string())
-        }
-        _ => None,
-    })?;
-    let is_lock = owner
-        .children()
-        .into_iter()
-        .any(|ch| ch.kind() == K::FIELD_DECL && ch.spelling() == lock && type_has_attr(ch.ty(), "rust::lock"));
-    is_lock.then_some(lock)
+    let owner = owner.definition().unwrap_or(owner);
+    let owner_toks = owner.tokens();
+    let mut candidates =
+        crate::attrs::extract_field_guarded_by(&owner_toks, &name, field.location().offset);
+    if candidates.is_empty() {
+        let field_toks = field.tokens();
+        candidates =
+            crate::attrs::extract_field_guarded_by(&field_toks, &name, field.location().offset);
+    }
+    let lock_fields = owner_lock_fields(owner);
+    candidates.into_iter().find(|lock| lock_fields.contains(lock))
 }
 
-/// The `rust::lock` members a method's `EXCLUSIVE_LOCKS_REQUIRED(..)`
-/// names: the caller holds them for the whole call, which Clang's thread
-/// safety analysis checks at every C++ call site (`-Wthread-safety`, an
-/// error in this build). Read from the owning class's tokens, as
-/// `guarded_by_lock` is: the attribute follows the method's parameter list
-/// and its qualifiers. Only plain member names of lock type count.
+/// The `rust::lock` members a method's `EXCLUSIVE_LOCKS_REQUIRED` /
+/// `ABSL_EXCLUSIVE_LOCKS_REQUIRED` / `REQUIRES` names, including locks
+/// inherited from base classes and overloaded methods.
 pub fn locks_required(method: Cursor<'_>) -> Vec<String> {
     let mut out = Vec::new();
     if !matches!(method.kind(), K::CXX_METHOD | K::CONSTRUCTOR | K::DESTRUCTOR) {
@@ -426,90 +469,36 @@ pub fn locks_required(method: Cursor<'_>) -> Vec<String> {
     }
     let Some(owner) = owning_class(method) else { return out };
     let owner = owner.definition().unwrap_or(owner);
+    let lock_fields = owner_lock_fields(owner);
+    if lock_fields.is_empty() {
+        return out;
+    }
     let name = method.spelling();
-    let lock_fields: HashSet<String> = owner
-        .children()
-        .into_iter()
-        .filter(|ch| ch.kind() == K::FIELD_DECL && type_has_attr(ch.ty(), "rust::lock"))
-        .map(|ch| ch.spelling())
-        .collect();
-    // The declaration's own tokens first (exact identity, overloads
-    // included); the class's tokens only when the attribute is outside the
-    // declaration's extent and the name is not overloaded in the class.
     let decl = method.canonical();
-    let own_toks = decl.tokens();
-    let own: Vec<&str> = own_toks.iter().map(|t| t.spelling.as_str()).collect();
-    if own.iter().any(|t| *t == "EXCLUSIVE_LOCKS_REQUIRED") {
-        let mut i = 0;
-        while i + 2 < own.len() {
-            if own[i] == "EXCLUSIVE_LOCKS_REQUIRED" && own[i + 1] == "(" {
-                let mut j = i + 2;
-                while j < own.len() && own[j] != ")" {
-                    if own[j] != "," && lock_fields.contains(own[j]) && !out.iter().any(|l| l == own[j]) {
-                        out.push(own[j].to_string());
-                    }
-                    j += 1;
-                }
-                i = j;
+    let owner_toks = owner.tokens();
+    let mut raw = crate::attrs::extract_method_locks_required(
+        &decl.tokens(),
+        &owner_toks,
+        &name,
+        decl.location().offset,
+    );
+    if method != decl {
+        let def_locks = crate::attrs::extract_method_locks_required(
+            &method.tokens(),
+            &[],
+            &name,
+            method.location().offset,
+        );
+        for l in def_locks {
+            if !raw.contains(&l) {
+                raw.push(l);
             }
-            i += 1;
         }
-        return out;
     }
-    let overloaded = owner
-        .children()
-        .into_iter()
-        .filter(|ch| matches!(ch.kind(), K::CXX_METHOD | K::CONSTRUCTOR) && ch.spelling() == name)
-        .count()
-        > 1;
-    if overloaded {
-        return out;
-    }
-    let toks = owner.tokens();
-    let names: Vec<&str> = toks.iter().map(|t| t.spelling.as_str()).collect();
-    let mut i = 0;
-    while i + 3 < names.len() {
-        if names[i] == "EXCLUSIVE_LOCKS_REQUIRED" && names[i + 1] == "(" {
-            // The locks, up to the closing parenthesis.
-            let mut j = i + 2;
-            let mut locks = Vec::new();
-            while j < names.len() && names[j] != ")" {
-                if names[j] != "," {
-                    locks.push(names[j].to_string());
-                }
-                j += 1;
-            }
-            // Backwards over qualifiers and the parameter list to the name.
-            let mut k = i;
-            while k > 0 && matches!(names[k - 1], "const" | "override" | "final" | "noexcept" | "&" | "&&") {
-                k -= 1;
-            }
-            if k > 0 && names[k - 1] == ")" {
-                let mut depth = 0usize;
-                while k > 0 {
-                    k -= 1;
-                    match names[k] {
-                        ")" => depth += 1,
-                        "(" => {
-                            depth -= 1;
-                            if depth == 0 {
-                                break;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            if k > 0 && names[k - 1] == name {
-                for l in locks {
-                    if lock_fields.contains(&l) && !out.contains(&l) {
-                        out.push(l);
-                    }
-                }
-            }
-            i = j;
+    for l in raw {
+        if lock_fields.contains(&l) && !out.contains(&l) {
+            out.push(l);
         }
-        i += 1;
     }
     out
 }
@@ -617,15 +606,144 @@ pub fn shared_owner_field_write(member: Cursor<'_>, parents: &Parents<'_>) -> Op
     Some(format!("{handle}({}):{count}", qualified_name(pointee)))
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IntroducerEntry {
+    Default,
+    This,
+    Named { by_ref: bool, name: String },
+}
+
+/// Parsed from the tokens of the introducer; an init-capture's initializer is
+/// skipped by bracket depth, so an entry is never invented from inside one.
+pub fn lambda_introducer(lambda: Cursor<'_>) -> Option<Vec<IntroducerEntry>> {
+    let toks = lambda.tokens();
+    if toks.first().map(|t| t.spelling.as_str()) != Some("[") {
+        return None;
+    }
+    let mut entries = Vec::new();
+    let mut depth = 0usize;
+    let mut item: Vec<&str> = Vec::new();
+    let close = |item: &mut Vec<&str>, entries: &mut Vec<IntroducerEntry>| {
+        let entry = match item.as_slice() {
+            [] => return,
+            ["="] | ["&"] => IntroducerEntry::Default,
+            ["this"] | ["*", "this"] => IntroducerEntry::This,
+            ["&", name, ..] => IntroducerEntry::Named { by_ref: true, name: name.to_string() },
+            [name, ..] => IntroducerEntry::Named { by_ref: false, name: name.to_string() },
+        };
+        entries.push(entry);
+        item.clear();
+    };
+    for t in toks.iter().skip(1) {
+        match t.spelling.as_str() {
+            "]" if depth == 0 => {
+                close(&mut item, &mut entries);
+                return Some(entries);
+            }
+            "," if depth == 0 => {
+                close(&mut item, &mut entries);
+            }
+            s => {
+                if matches!(s, "(" | "[" | "{") {
+                    depth += 1;
+                } else if matches!(s, ")" | "]" | "}") {
+                    depth = depth.checked_sub(1)?;
+                }
+                item.push(s);
+            }
+        }
+    }
+    None
+}
+
+pub fn lambda_captures_by_ref(lambda: Cursor<'_>, var_ty: Type<'_>) -> bool {
+    let want = crate::symbols::nominal_type_name(strip_ref(var_ty));
+    lambda.ty().fields().into_iter().any(|f| {
+        let ft = f.ty();
+        matches!(ft.canonical().kind(), TK::LVALUEREFERENCE | TK::RVALUEREFERENCE)
+            && crate::symbols::nominal_type_name(strip_ref(ft)) == want
+    })
+}
+
+pub fn lambda_captures_decl_by_ref(lambda: Cursor<'_>, decl: Cursor<'_>) -> bool {
+    let name = decl.spelling();
+    if let Some(entries) = lambda_introducer(lambda) {
+        if let Some(IntroducerEntry::Named { by_ref, .. }) = entries
+            .iter()
+            .find(|e| matches!(e, IntroducerEntry::Named { name: n, .. } if *n == name))
+        {
+            return *by_ref;
+        }
+        if entries.iter().any(|e| matches!(e, IntroducerEntry::Default)) {
+            let toks = lambda.tokens();
+            if toks.get(1).map(|t| t.spelling.as_str()) == Some("&")
+                && toks.get(2).is_some_and(|t| matches!(t.spelling.as_str(), "]" | ","))
+            {
+                return true;
+            }
+            if toks.get(1).map(|t| t.spelling.as_str()) == Some("=") {
+                return false;
+            }
+        }
+    }
+    lambda_captures_by_ref(lambda, decl.ty())
+}
+
 fn var_is_reassigned(v: Cursor<'_>) -> bool {
     let Some(parent) = v.semantic_parent() else { return true };
     let v_usr = v.usr();
     parent.walk().into_iter().any(|n| match n.kind() {
-        K::CALL_EXPR if v.ty().canonical().kind() != TK::POINTER => {
-            n.referenced().is_some_and(|r| r.kind() == K::CXX_METHOD && !r.is_const_method())
-                && call_parts(n)
+        K::CALL_EXPR => {
+            let parts = call_parts(n);
+            let non_const_method_on_v = v.ty().canonical().kind() != TK::POINTER
+                && n.referenced().is_some_and(|r| r.kind() == K::CXX_METHOD && !r.is_const_method())
+                && parts
                     .receiver
-                    .is_some_and(|recv| strip_implicit(recv).referenced().is_some_and(|r| r.usr() == v_usr))
+                    .is_some_and(|recv| strip_implicit(recv).referenced().is_some_and(|r| r.usr() == v_usr));
+            if non_const_method_on_v {
+                return true;
+            }
+            // Passing `v` directly to a non-const reference parameter (such as
+            // `std::swap(runner, bg)` or `out_param(runner)`) can mutate `v`.
+            let callee_params = n.referenced().map(|c| c.arguments()).unwrap_or_default();
+            parts.args.iter().enumerate().any(|(idx, &arg)| {
+                let clean = strip_implicit(arg);
+                if clean.kind() != K::DECL_REF_EXPR
+                    || !clean.referenced().is_some_and(|r| r.usr() == v_usr)
+                {
+                    return false;
+                }
+                match callee_params.get(idx) {
+                    Some(param) => {
+                        let pk = param.ty().canonical();
+                        matches!(pk.kind(), TK::LVALUEREFERENCE | TK::RVALUEREFERENCE)
+                            && !is_const_type(pk.pointee())
+                    }
+                    // Unmatched/variadic argument: fail closed.
+                    None => true,
+                }
+            })
+        }
+        K::VAR_DECL if n.usr() != v_usr => {
+            let kt = n.ty().canonical();
+            matches!(kt.kind(), TK::LVALUEREFERENCE | TK::RVALUEREFERENCE)
+                && !is_const_type(kt.pointee())
+                && n.children()
+                    .into_iter()
+                    .filter(|c| !matches!(c.kind(), K::TYPE_REF | K::TEMPLATE_REF | K::NAMESPACE_REF) && !c.kind().is_attribute())
+                    .last()
+                    .is_some_and(|init| {
+                        let clean = strip_implicit(init);
+                        clean.kind() == K::DECL_REF_EXPR
+                            && clean.referenced().is_some_and(|r| r.usr() == v_usr)
+                    })
+        }
+        K::LAMBDA_EXPR => {
+            let mentions_v = n.walk().into_iter().any(|sub| {
+                matches!(sub.kind(), K::VARIABLE_REF | K::DECL_REF_EXPR)
+                    && sub.referenced().is_some_and(|r| r.usr() == v_usr)
+            });
+            mentions_v && lambda_captures_decl_by_ref(n, v)
         }
         K::BINARY_OPERATOR | K::COMPOUND_ASSIGN_OPERATOR => {
             let ch = n.children();
@@ -916,18 +1034,61 @@ pub fn returns_reach_this(fn_cursor: Cursor<'_>, body: Option<Cursor<'_>>) -> bo
             _ => false,
         })
     };
-    // Locals whose initializer reaches `this`, to a fixpoint over the body.
+    // Locals whose initializer or subsequent assignment reaches `this`, to a
+    // fixpoint over the body.
     let mut through: HashSet<String> = HashSet::new();
-    let decls: Vec<Cursor<'_>> = body.walk().into_iter().filter(|n| n.kind() == K::VAR_DECL).collect();
+    let walked: Vec<Cursor<'_>> = body.walk();
+    let decls: Vec<Cursor<'_>> =
+        walked.iter().copied().filter(|n| n.kind() == K::VAR_DECL).collect();
+    let assigns: Vec<(String, Cursor<'_>)> = walked
+        .iter()
+        .filter_map(|&n| match n.kind() {
+            K::BINARY_OPERATOR if n.binary_operator_spelling() == "=" => {
+                let ch = n.children();
+                if ch.len() < 2 {
+                    return None;
+                }
+                let lhs = strip_implicit(ch[0]);
+                if lhs.kind() != K::DECL_REF_EXPR {
+                    return None;
+                }
+                let r = lhs.referenced()?;
+                matches!(r.kind(), K::VAR_DECL | K::PARM_DECL).then(|| (r.usr(), ch[1]))
+            }
+            K::CALL_EXPR if n.referenced().is_some_and(|c| c.spelling() == "operator=") => {
+                let parts = call_parts(n);
+                let recv = strip_implicit(parts.receiver?);
+                if recv.kind() != K::DECL_REF_EXPR {
+                    return None;
+                }
+                let r = recv.referenced()?;
+                let rhs = *parts.args.first()?;
+                matches!(r.kind(), K::VAR_DECL | K::PARM_DECL).then(|| (r.usr(), rhs))
+            }
+            _ => None,
+        })
+        .collect();
     loop {
         let before = through.len();
         for d in &decls {
             if through.contains(&d.usr()) {
                 continue;
             }
-            let init = d.children().into_iter().filter(|c| !matches!(c.kind(), K::TYPE_REF | K::TEMPLATE_REF | K::NAMESPACE_REF) && !c.kind().is_attribute()).last();
+            let init = d
+                .children()
+                .into_iter()
+                .filter(|c| {
+                    !matches!(c.kind(), K::TYPE_REF | K::TEMPLATE_REF | K::NAMESPACE_REF)
+                        && !c.kind().is_attribute()
+                })
+                .last();
             if init.is_some_and(|i| mentions_this(i, &through)) {
                 through.insert(d.usr());
+            }
+        }
+        for (lhs_usr, rhs) in &assigns {
+            if !through.contains(lhs_usr) && mentions_this(*rhs, &through) {
+                through.insert(lhs_usr.clone());
             }
         }
         if through.len() == before {
@@ -1021,11 +1182,36 @@ pub fn root_field<'tu>(expr: Cursor<'tu>, owner: Option<Cursor<'tu>>) -> Option<
             .map(|r| r.result_type())
             .filter(|t| t.kind() != TK::INVALID)
             .unwrap_or_else(|| e.ty());
-        let returns_place = is_non_owning_type(ret_ty)
-            || is_non_owning_type(e.ty())
-            || decl_has_attr(callee, "lifetimebound")
-            || decl_has_attr(callee, "rust::borrows_self");
+        let callee_lb_params: Vec<bool> = callee
+            .map(|c| {
+                c.arguments()
+                    .into_iter()
+                    .map(|p| decl_has(Some(p), crate::attrs::ContractAttr::ClangLifetimeBound))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let any_lb_param = callee_lb_params.iter().any(|&b| b);
+        let method_borrows_self =
+            decl_has(callee, crate::attrs::ContractAttr::ClangLifetimeBound)
+                || decl_has(callee, crate::attrs::ContractAttr::RustBorrowsSelf);
+        let returns_place =
+            is_non_owning_type(ret_ty) || is_non_owning_type(e.ty()) || method_borrows_self || any_lb_param;
         if !returns_place {
+            return None;
+        }
+        if any_lb_param
+            && !is_non_owning_type(ret_ty)
+            && !is_non_owning_type(e.ty())
+            && !method_borrows_self
+        {
+            let parts = call_parts(e);
+            for (idx, arg) in parts.args.into_iter().enumerate() {
+                if callee_lb_params.get(idx).copied().unwrap_or(false) {
+                    if let Some(r) = root_field(arg, owner) {
+                        return Some(r);
+                    }
+                }
+            }
             return None;
         }
         let m = strip_implicit(ch[0]);
@@ -1081,14 +1267,36 @@ pub struct TuEffects {
 }
 
 /// Annotations of wrapper types that hold their template argument by
-/// pointer. Observing such a wrapper never runs the pointee's code, the same
-/// as observing a raw pointer.
-const POINTER_WRAPPER_ATTRS: &[&str] =
-    &["gsl::Pointer", "rust::raw_ptr", "rust::weak", "rust::box", "rust::rc"];
+fn decl_has_attr_matching(
+    decl: Option<Cursor<'_>>,
+    pred: impl Fn(&crate::attrs::ContractAttr) -> bool,
+) -> bool {
+    let Some(d) = decl else {
+        return false;
+    };
+    for raw in decl_annotations(d) {
+        if let Some(parsed) = crate::attrs::ContractAttr::parse(&raw) {
+            if pred(&parsed) {
+                if parsed.should_record_note() {
+                    note_assumption(format!("contract:{}", parsed.canonical_name()));
+                }
+                return true;
+            }
+        }
+    }
+    false
+}
 
-/// Pointer wrappers that own their pointee: mutating them (reset, assign,
-/// destroy) can run the pointee's destructor.
-const OWNING_WRAPPER_ATTRS: &[&str] = &["rust::box", "rust::rc"];
+fn type_has_attr_matching(
+    t: Type<'_>,
+    pred: impl Fn(&crate::attrs::ContractAttr) -> bool,
+) -> bool {
+    decl_has_attr_matching(t.declaration().filter(|d| d.kind() != K::NO_DECL_FOUND), &pred)
+        || decl_has_attr_matching(
+            t.canonical().declaration().filter(|d| d.kind() != K::NO_DECL_FOUND),
+            &pred,
+        )
+}
 
 /// How a standard library call reaches the objects named by a type. Decides
 /// whether something behind a pointer counts as code the call can run.
@@ -1115,20 +1323,6 @@ pub fn is_user_record(d: Cursor<'_>) -> bool {
         && !decl_has_attr(Some(d), "rust::container")
 }
 
-/// Annotations that do not stop a record from being composed from its
-/// members: the two trait markers (which take precedence when present),
-/// the audited special members, and the two container contracts.
-const COMPOSABLE_ATTRS: &[&str] = &[
-    "rust::send",
-    "rust::sync",
-    "rust::atomic",
-    "rust::inert_copy",
-    "rust::container",
-    "rust::owns_args",
-    "rust::rc",
-    "rust::rc_atomic",
-];
-
 /// Whether the record `def` may have its `Send` / `Sync` composed from its
 /// members and bases. A record that carries any other `rust::` or
 /// `gsl::Pointer` contract on its declaration or a base has a shadow of its
@@ -1142,7 +1336,8 @@ pub fn record_may_compose(def: Cursor<'_>) -> bool {
         return false;
     }
     decl_annotations(def).iter().all(|a| {
-        !(a.starts_with("rust::") || a == "gsl::Pointer") || COMPOSABLE_ATTRS.contains(&a.as_str())
+        !crate::attrs::ContractAttr::parse(a)
+            .is_some_and(|attr| attr.blocks_structural_composition())
     })
 }
 
@@ -1236,8 +1431,8 @@ fn type_carries_code(
     if is_user_record(d) {
         return true;
     }
-    let is_wrapper = POINTER_WRAPPER_ATTRS.iter().any(|a| type_has_attr(ct, a));
-    let owns = OWNING_WRAPPER_ATTRS.iter().any(|a| type_has_attr(ct, a));
+    let is_wrapper = type_has_attr_matching(ct, crate::attrs::ContractAttr::is_pointer_wrapper);
+    let owns = type_has_attr_matching(ct, crate::attrs::ContractAttr::is_owning_wrapper);
     if is_wrapper && (reach == CodeReach::Observe || (reach == CodeReach::Mutate && !owns)) {
         return false;
     }
@@ -1351,22 +1546,6 @@ fn is_move_ctor(callee: Cursor<'_>) -> bool {
 
 /// Annotations placed on reviewed vocabulary types. Their `const` methods are
 /// observers that do not call back into arbitrary code.
-const CONTRACT_CLASS_ATTRS: &[&str] = &[
-    "gsl::Pointer",
-    "rust::raw_ptr",
-    "rust::weak",
-    "rust::rc",
-    "rust::box",
-    "rust::owned_by_peer",
-    "rust::drop_cancels",
-    "rust::snapshot_iter",
-    "rust::fn_mut",
-    "rust::sequence_bound",
-    "rust::once_box",
-    "rust::guard",
-    "rust::lock",
-];
-
 pub fn call_receiver_is_self(call: Cursor<'_>, callee: Cursor<'_>, owner: Option<Cursor<'_>>) -> bool {
     let ch = call.children();
     if let Some(&first) = ch.first() {
@@ -1565,8 +1744,9 @@ fn classify_call_inner(
     {
         return None;
     }
-    let (contract_class, class_notes) =
-        with_deferred_notes(|| CONTRACT_CLASS_ATTRS.iter().any(|a| decl_has_attr(cls, a)));
+    let (contract_class, class_notes) = with_deferred_notes(|| {
+        decl_has_attr_matching(cls, crate::attrs::ContractAttr::is_contract_class)
+    });
     if is_instance_method && callee.is_const_method() && contract_class {
         note_assumptions(class_notes);
         return None;
@@ -1607,7 +1787,7 @@ pub fn posted_arg_is_inert(arg: Cursor<'_>) -> bool {
     let t = strip_ref(arg.ty());
     if is_plain_data_type(t)
         || matches!(t.canonical().kind(), TK::POINTER | TK::MEMBERPOINTER)
-        || CONTRACT_CLASS_ATTRS.iter().any(|a| type_has_attr(t, a))
+        || type_has_attr_matching(t, crate::attrs::ContractAttr::is_contract_class)
     {
         return true;
     }
@@ -1725,7 +1905,7 @@ pub fn compute_tu_effects<'tu>(funcs: &[AnalyzedFunc<'tu>]) -> TuEffects {
             if !is_inert && fx.inert_fns.remove(usr) {
                 changed = true;
             }
-            let escaping = escaping_sources(*cursor, *owner, &parents, &fx, &|u| params.iter().any(|p| p == u));
+            let escaping = escaping_sources(*cursor, *cursor, *owner, &parents, &fx, &|u| params.iter().any(|p| p == u));
             if let Some(flags) = fx.param_escapes.get_mut(usr) {
                 for (i, p) in params.iter().enumerate() {
                     if escaping.contains(p) && !flags[i] {
@@ -2570,8 +2750,8 @@ fn is_scalar_composable_type(t: Type<'_>, depth: usize) -> bool {
     let def = d.definition().unwrap_or(d);
     if def.kind() == K::UNION_DECL {
         let allowed_attrs = decl_annotations(def).iter().all(|a| {
-            !(a.starts_with("rust::") || a == "gsl::Pointer")
-                || COMPOSABLE_ATTRS.contains(&a.as_str())
+            !crate::attrs::ContractAttr::parse(a)
+                .is_some_and(|attr| attr.blocks_structural_composition())
         });
         return def.is_definition()
             && allowed_attrs
@@ -3632,12 +3812,7 @@ fn var_has_guarded_by(v: Cursor<'_>, file_cache: &mut HashMap<String, Vec<String
     if !v.children().into_iter().any(|ch| ch.kind() == K::UNEXPOSED_ATTR) {
         return false;
     }
-    if v.tokens().iter().any(|t| {
-        matches!(
-            t.spelling.as_str(),
-            "GUARDED_BY" | "PT_GUARDED_BY" | "GUARDED_BY_CONTEXT" | "guarded_by" | "pt_guarded_by"
-        )
-    }) {
+    if crate::attrs::tokens_have_guarded_by(&v.tokens()) {
         return true;
     }
     let loc = v.location();
@@ -3649,11 +3824,17 @@ fn var_has_guarded_by(v: Cursor<'_>, file_cache: &mut HashMap<String, Vec<String
             .map(|s| s.lines().map(str::to_string).collect())
             .unwrap_or_default()
     });
-    let start = (loc.line as usize).saturating_sub(2);
+    if lines.is_empty() {
+        return false;
+    }
+    let start = (loc.line as usize).saturating_sub(2).min(lines.len());
     let end = ((loc.line as usize) + 2).min(lines.len());
-    lines[start..end]
-        .iter()
-        .any(|l| l.contains("GUARDED_BY") || l.contains("PT_GUARDED_BY"))
+    lines[start..end].iter().any(|l| {
+        l.contains("GUARDED_BY")
+            || l.contains("PT_GUARDED_BY")
+            || l.contains("ABSL_GUARDED_BY")
+            || l.contains("ABSL_PT_GUARDED_BY")
+    })
 }
 
 pub fn is_nonlocal_var_decl(v: Cursor<'_>) -> bool {
@@ -4845,6 +5026,7 @@ fn this_held_by_own_cancelling_field<'tu>(
 /// reference parameter of an external callee is treated as a call-scoped
 /// borrow; for TU-local callees the parameter's own escape flag decides.
 pub fn escaping_sources<'tu>(
+    fn_cursor: Cursor<'tu>,
     expr: Cursor<'tu>,
     owner: Option<Cursor<'tu>>,
     parents: &Parents<'tu>,
@@ -4856,6 +5038,69 @@ pub fn escaping_sources<'tu>(
     let this_is_source = owner.is_some() && !is_singleton_class(owner_def);
     let refcounted = decl_has_attr(owner_def, "rust::rc");
     for n in expr.walk() {
+        if n.kind() == K::LAMBDA_EXPR {
+            let report = without_notes(|| callback_value_is_handed(fn_cursor, parents, n, owner, fx));
+            if report.requirement.as_ref().is_some_and(|r| !r.call_bounded) {
+                for ch in n.children() {
+                    if ch.kind() == K::VARIABLE_REF {
+                        if let Some(r) = ch.referenced() {
+                            if matches!(r.kind(), K::VAR_DECL | K::PARM_DECL)
+                                && r.storage_class() != StorageClass::STATIC
+                            {
+                                let u = r.usr();
+                                let t = strip_ref(r.ty());
+                                if is_tracked(&u)
+                                    && (lambda_captures_decl_by_ref(n, r)
+                                        || (is_pointer_like(t)
+                                            && !type_has_attr(t.pointee(), "rust::runtime_owned")
+                                            && !pointee_lifetime_is_contracted(t, owner_def)))
+                                {
+                                    out.insert(u);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(lam_body) = n.children().into_iter().find(|c| c.kind() == K::COMPOUND_STMT) {
+                    for sub in lam_body.walk() {
+                        match sub.kind() {
+                            K::CXX_THIS_EXPR if this_is_source => {
+                                out.insert("__this__".to_string());
+                            }
+                            K::MEMBER_REF_EXPR if this_is_source && sub.children().is_empty() => {
+                                if sub.referenced().is_some_and(|r| {
+                                    r.kind() == K::FIELD_DECL
+                                        || (matches!(r.kind(), K::CXX_METHOD | K::CONVERSION_FUNCTION)
+                                            && !r.is_static_method())
+                                }) {
+                                    out.insert("__this__".to_string());
+                                }
+                            }
+                            K::DECL_REF_EXPR => {
+                                let Some(r) = sub.referenced() else { continue };
+                                if !matches!(r.kind(), K::VAR_DECL | K::PARM_DECL)
+                                    || r.storage_class() == StorageClass::STATIC
+                                {
+                                    continue;
+                                }
+                                let u = r.usr();
+                                let t = strip_ref(r.ty());
+                                if is_tracked(&u)
+                                    && (lambda_captures_decl_by_ref(n, r)
+                                        || (is_pointer_like(t)
+                                            && !type_has_attr(t.pointee(), "rust::runtime_owned")
+                                            && !pointee_lifetime_is_contracted(t, owner_def)))
+                                {
+                                    out.insert(u);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            continue;
+        }
         let mut src_owns_local_storage = false;
         let (src, flow, ty) = match n.kind() {
             K::CXX_THIS_EXPR if this_is_source => ("__this__".to_string(), Flow::Pointer, n.ty()),
@@ -4890,12 +5135,6 @@ pub fn escaping_sources<'tu>(
                 } else if type_has_attr(t, "rust::weak") {
                     continue;
                 } else {
-                    if crate::kernel::is_kernel_mode()
-                        && !is_func_kind(expr.kind())
-                        && crate::kernel::body_unlinks_local(expr, &u)
-                    {
-                        continue;
-                    }
                     src_owns_local_storage = r.kind() == K::VAR_DECL;
                     (u, Flow::Place, t)
                 }
@@ -4906,6 +5145,7 @@ pub fn escaping_sources<'tu>(
             continue;
         }
         let ctx = EscapeCtx {
+            fn_cursor,
             root: expr,
             owner,
             refcounted,
@@ -4922,6 +5162,7 @@ pub fn escaping_sources<'tu>(
 }
 
 struct EscapeCtx<'a, 'tu> {
+    fn_cursor: Cursor<'tu>,
     root: Cursor<'tu>,
     owner: Option<Cursor<'tu>>,
     refcounted: bool,
@@ -5017,7 +5258,10 @@ impl<'tu> EscapeCtx<'_, 'tu> {
                         CallPos::Callee | CallPos::Receiver => {
                             if callee.is_some_and(|c| {
                                 c.spelling() == "release"
-                                    && OWNING_WRAPPER_ATTRS.iter().any(|a| decl_has_attr(owning_class(c), a))
+                                    && decl_has_attr_matching(
+                                        owning_class(c),
+                                        crate::attrs::ContractAttr::is_owning_wrapper,
+                                    )
                             }) {
                                 return false;
                             }
@@ -5033,8 +5277,15 @@ impl<'tu> EscapeCtx<'_, 'tu> {
                         }
                         CallPos::UnmatchedArg => {
                             if crate::kernel::is_kernel_mode() {
-                                return callee
+                                let retains = callee
                                     .is_some_and(crate::kernel::external_callee_retains_arg);
+                                if retains
+                                    && self.src_owns_local_storage
+                                    && crate::kernel::body_unlinks_local(self.fn_cursor, up, src)
+                                {
+                                    return false;
+                                }
+                                return retains;
                             }
                             return flow != Flow::Place;
                         }
@@ -5058,7 +5309,16 @@ impl<'tu> EscapeCtx<'_, 'tu> {
                                 return false;
                             }
                             match arg_pointer_is_retained(up, i, param, ty, self.fx, self.owner, self.is_tracked) {
-                                Ok(retained) => return retained,
+                                Ok(retained) => {
+                                    if retained
+                                        && crate::kernel::is_kernel_mode()
+                                        && self.src_owns_local_storage
+                                        && crate::kernel::body_unlinks_local(self.fn_cursor, up, src)
+                                    {
+                                        return false;
+                                    }
+                                    return retained;
+                                }
                                 Err(()) => {
                                     flow = Flow::Pointer;
                                     ty = up.ty();
@@ -5890,9 +6150,17 @@ fn callback_sink<'tu>(
                         if callback_param_is_noescape(callee, param) {
                             return Handed(HandOff::Call(qualified_name(callee)), site);
                         }
+                        if is_sync_callback_callee(callee) {
+                            return Dropped;
+                        }
                         return Handed(HandOff::Escapes(qualified_name(callee)), site);
                     }
-                    CallPos::UnmatchedArg => return escapes(qualified_name(callee)),
+                    CallPos::UnmatchedArg => {
+                        if is_sync_callback_callee(callee) {
+                            return Dropped;
+                        }
+                        return escapes(qualified_name(callee));
+                    }
                 }
             }
             K::BINARY_OPERATOR => {
@@ -6003,14 +6271,117 @@ pub fn direct_consumer_param_has_attr<'tu>(
     false
 }
 
+fn is_sync_callback_callee(callee: Cursor<'_>) -> bool {
+    if is_sync_std_algorithm(callee) {
+        return true;
+    }
+    let qn = qualified_name(callee);
+    if crate::chrome::is_sync_trace_callback_callee(&qn) {
+        note_assumption("contract:perfetto:sync_trace_callback");
+        return true;
+    }
+    false
+}
+
+/// Standard library algorithms that invoke their callable argument strictly
+/// synchronously on the calling thread before returning (excluding C++17
+/// parallel/unsequenced execution-policy overloads).
+fn is_sync_std_algorithm(callee: Cursor<'_>) -> bool {
+    if !callee.is_in_system_header() {
+        return false;
+    }
+    let qn = qualified_name(callee);
+    if !qn.starts_with("std::") {
+        return false;
+    }
+    if callee
+        .arguments()
+        .first()
+        .is_some_and(|p| p.ty().canonical().spelling().contains("execution::"))
+    {
+        return false;
+    }
+    let name = callee.spelling();
+    matches!(
+        name.as_str(),
+        "sort"
+            | "stable_sort"
+            | "partial_sort"
+            | "partial_sort_copy"
+            | "nth_element"
+            | "is_sorted"
+            | "is_sorted_until"
+            | "find_if"
+            | "find_if_not"
+            | "adjacent_find"
+            | "find_first_of"
+            | "find_end"
+            | "search"
+            | "search_n"
+            | "for_each"
+            | "for_each_n"
+            | "transform"
+            | "copy_if"
+            | "remove_if"
+            | "remove_copy_if"
+            | "replace_if"
+            | "replace_copy_if"
+            | "count_if"
+            | "all_of"
+            | "any_of"
+            | "none_of"
+            | "equal"
+            | "mismatch"
+            | "lexicographical_compare"
+            | "partition"
+            | "stable_partition"
+            | "partition_copy"
+            | "partition_point"
+            | "is_partitioned"
+            | "lower_bound"
+            | "upper_bound"
+            | "equal_range"
+            | "binary_search"
+            | "merge"
+            | "inplace_merge"
+            | "includes"
+            | "set_union"
+            | "set_intersection"
+            | "set_difference"
+            | "set_symmetric_difference"
+            | "min"
+            | "max"
+            | "minmax"
+            | "min_element"
+            | "max_element"
+            | "minmax_element"
+            | "clamp"
+            | "unique"
+            | "unique_copy"
+            | "erase_if"
+            | "accumulate"
+            | "inner_product"
+            | "partial_sum"
+            | "adjacent_difference"
+            | "generate"
+            | "generate_n"
+            | "make_heap"
+            | "push_heap"
+            | "pop_heap"
+            | "sort_heap"
+            | "is_heap"
+            | "is_heap_until"
+            | "visit"
+            | "call_once"
+    )
+}
+
 /// Whether `param` of `callee` carries a retention-only contract: the
 /// callback is run or dropped before the call returns. The contract says
 /// nothing about the thread that runs it; `rust::runs_on_caller` does.
 fn callback_param_is_noescape(callee: Cursor<'_>, param: Cursor<'_>) -> bool {
-    ["rust::noescape", "clang::noescape", "noescape"]
-        .iter()
-        .any(|a| decl_has_attr(Some(param), a))
-        || decl_has_attr(Some(callee), "rust::noescape")
+    decl_has(Some(param), crate::attrs::ContractAttr::Noescape)
+        || decl_has(Some(callee), crate::attrs::ContractAttr::Noescape)
 }
 
 /// The strongest hand-off the callback value at `start` reaches: an
@@ -6247,7 +6618,7 @@ pub fn is_plain_data_type(t: Type<'_>) -> bool {
     if is_user_record(d)
         || is_sync_primitive_type(t)
         || is_atomic_type(t)
-        || POINTER_WRAPPER_ATTRS.iter().any(|a| type_has_attr(ct, a))
+        || type_has_attr_matching(ct, crate::attrs::ContractAttr::is_pointer_wrapper)
     {
         return false;
     }

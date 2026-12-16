@@ -17,16 +17,20 @@
 extern crate clang_sys;
 
 mod analyzer;
+mod attrs;
 mod chrome;
+mod config;
 mod diag;
 mod kernel;
 mod oxidizer;
+mod symbols;
 
-use std::collections::HashMap;
 use std::env;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+
+use config::{AnalysisProfile, RunConfig};
 
 fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
@@ -62,6 +66,10 @@ fn ensure_parent_dir(path: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn next_arg_value<'a>(args: &'a [String], i: usize, flag: &str) -> Result<&'a String, String> {
+    args.get(i + 1).ok_or_else(|| format!("Missing value for {flag}"))
+}
+
 fn run_scan_file(args: &[String]) -> Result<(), String> {
     let (own_args, raw_clang_flags) = if let Some(sep) = args.iter().position(|a| a == "--") {
         (&args[..sep], &args[sep + 1..])
@@ -71,19 +79,49 @@ fn run_scan_file(args: &[String]) -> Result<(), String> {
     let mut source = None;
     let mut report_out = None;
     let mut emit_rust = None;
+    let mut explicit_profile = None;
+    let mut run_config = RunConfig::default();
     let mut i = 0;
     while i < own_args.len() {
-        match own_args[i].as_str() {
+        let arg = own_args[i].as_str();
+        if let Some(val) = arg.strip_prefix("--profile=") {
+            explicit_profile = Some(AnalysisProfile::parse(val)?);
+            i += 1;
+            continue;
+        }
+        match arg {
             "--report" => {
-                report_out = own_args.get(i + 1).cloned();
+                report_out = Some(next_arg_value(own_args, i, "--report")?.clone());
                 i += 2;
             }
             "--emit-rust" => {
-                emit_rust = own_args.get(i + 1).cloned();
+                emit_rust = Some(next_arg_value(own_args, i, "--emit-rust")?.clone());
                 i += 2;
             }
-            "--rustc" | "--work-dir" => {
+            "--rustc" => {
+                run_config.rustc_bin =
+                    Some(PathBuf::from(next_arg_value(own_args, i, "--rustc")?));
                 i += 2;
+            }
+            "--work-dir" => {
+                run_config.work_dir =
+                    Some(PathBuf::from(next_arg_value(own_args, i, "--work-dir")?));
+                i += 2;
+            }
+            "--profile" => {
+                let val = next_arg_value(own_args, i, "--profile")?;
+                explicit_profile = Some(AnalysisProfile::parse(val)?);
+                i += 2;
+            }
+            "--contracts" => {
+                run_config
+                    .contract_headers
+                    .push(PathBuf::from(next_arg_value(own_args, i, "--contracts")?));
+                i += 2;
+            }
+            "--no-default-contracts" => {
+                run_config.no_default_contracts = true;
+                i += 1;
             }
             other if !other.starts_with("--") && source.is_none() => {
                 source = Some(other.to_string());
@@ -95,6 +133,9 @@ fn run_scan_file(args: &[String]) -> Result<(), String> {
     let cc_rel = source.ok_or("Missing source path")?;
     let report_path = report_out.ok_or("Missing --report")?;
     let abs_cc = analyzer::abs_normpath(&cc_rel);
+    run_config.profile =
+        explicit_profile.unwrap_or_else(|| AnalysisProfile::infer(&abs_cc, raw_clang_flags));
+
     let base = Path::new(&cc_rel)
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
@@ -102,17 +143,13 @@ fn run_scan_file(args: &[String]) -> Result<(), String> {
     let stem = oxidizer::sanitize_local_ident(&base);
     let t_parse = std::time::Instant::now();
     let idx = clang_sys::Index::create();
-    crate::kernel::set_kernel_mode(
-        crate::kernel::is_c_or_kernel_path(&abs_cc)
-            || crate::kernel::is_c_or_kernel_flags(raw_clang_flags),
-    );
-    let clang_flags = oxidizer::filter_clang_flags(raw_clang_flags);
+    let clang_flags = oxidizer::filter_clang_flags(raw_clang_flags, &run_config);
     let tu = idx.parse(&abs_cc, &clang_flags)?;
     let parse_ms = t_parse.elapsed().as_millis();
     let clang_errors = tu.error_diagnostics();
 
     let t_trans = std::time::Instant::now();
-    let res = oxidizer::oxidize_file_per_function(&tu, &abs_cc, &stem);
+    let res = oxidizer::oxidize_file_per_function(&tu, &abs_cc, &stem, &run_config);
     let translate_ms = t_trans.elapsed().as_millis();
 
     if let Some(rust_path) = emit_rust {
@@ -126,15 +163,12 @@ fn run_scan_file(args: &[String]) -> Result<(), String> {
     }
 
     let list = |v: &[String]| v.iter().map(|a| json_escape(a)).collect::<Vec<_>>().join(", ");
-    let mut seen_syms: HashMap<String, usize> = HashMap::new();
     let mut fn_entries = Vec::new();
     for f in &res.functions {
-        let base_sym = oxidizer::sanitize_ident(&f.name);
-        let idx = *seen_syms.entry(base_sym.clone()).and_modify(|c| *c += 1).or_insert(0);
         if !f.in_main_file || f.verification.starts_with("not_verified:no_body:") {
             continue;
         }
-        let sym = if idx == 0 { base_sym.clone() } else { format!("{base_sym}_{idx}") };
+        let sym = &f.rust_symbol;
         let verdict = if f.verification == "unconditional" || f.verification == "conditional" {
             "oxidizable"
         } else if f.verification.starts_with("rejected") {
@@ -145,7 +179,7 @@ fn run_scan_file(args: &[String]) -> Result<(), String> {
         let own_diags: Vec<&diag::CppDiagnostic> = if verdict == "oxidizable" {
             Vec::new()
         } else {
-            res.diagnostics.iter().filter(|d| d.function == sym).collect()
+            res.diagnostics.iter().filter(|d| d.function == *sym).collect()
         };
         let mut diag_json = Vec::new();
         for d in &own_diags {
@@ -214,7 +248,9 @@ fn run_scan_file(args: &[String]) -> Result<(), String> {
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() || !args.iter().any(|a| a == "--report") {
-        eprintln!("Usage: oxidizer <source> --report <path> [--emit-rust <path>] [-- <clang-flags...>]");
+        eprintln!(
+            "Usage: oxidizer <source> --report <path> [--emit-rust <path>] [--rustc <path>] [--work-dir <dir>] [--profile <cpp|c|linux-kernel>] [--contracts <header>] [--no-default-contracts] [-- <clang-flags...>]"
+        );
         return ExitCode::FAILURE;
     }
     if let Err(err) = run_scan_file(&args) {

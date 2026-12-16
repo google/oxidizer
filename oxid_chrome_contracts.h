@@ -31,6 +31,9 @@ class [[clang::annotate("rust::runtime_owned")]] _jobject;
 
 namespace base {
 namespace internal {
+class [[clang::annotate("rust::send"),
+        clang::annotate("rust::sync"),
+        clang::annotate("rust::lock")]] CheckedLock;
 template <class Key, class GetKeyFromValue, class KeyCompare, class Container>
 class [[clang::annotate("rust::owns_args")]] flat_tree;
 }  // namespace internal
@@ -69,14 +72,16 @@ ABSL_NAMESPACE_END
 // `BasicMember` (`Member`, `WeakMember`, `UntracedMember`) stores a 32-bit
 // compressed offset rather than a raw pointer; `gsl::Pointer` marks it as a
 // non-owning pointer wrapper (`!Send`, `!Sync`, lifetime-tracked).
-namespace cppgc::internal {
+namespace cppgc {
+namespace internal {
 template <typename T,
           typename WeaknessTag,
           typename WriteBarrierPolicy,
           typename CheckingPolicy,
           typename StorageType>
 class [[gsl::Pointer]] BasicMember;
-}  // namespace cppgc::internal
+}  // namespace internal
+}  // namespace cppgc
 
 namespace blink {
 class [[gsl::Pointer]] StringView;

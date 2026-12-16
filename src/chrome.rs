@@ -15,23 +15,6 @@
 //! Chromium, Blink, Oilpan, Abseil, and JNI contract rules separated from the
 //! target-agnostic C/C++ analyzer and Rust shadow emitter.
 
-use std::path::Path;
-
-pub const CONTRACT_HEADERS: &[&str] = &[
-    "../../tools/oxidizable/oxid_std_contracts.h",
-    "tools/oxidizable/oxid_std_contracts.h",
-];
-
-pub fn inject_contract_header(out: &mut Vec<String>) {
-    for cand in CONTRACT_HEADERS {
-        if Path::new(cand).exists() {
-            out.push("-include".to_string());
-            out.push((*cand).to_string());
-            break;
-        }
-    }
-}
-
 pub fn is_callback_container(first_ns: Option<&str>, name: &str) -> bool {
     first_ns == Some("base") && name == "circular_deque"
 }
@@ -65,4 +48,38 @@ pub fn is_projection_accessor(qn: &str, method_name: &str) -> bool {
 
 pub fn is_jni_stub_name(qname: &str) -> bool {
     qname.rsplit("::").next().is_some_and(|n| n.starts_with("Java_"))
+}
+
+/// Perfetto TrackEvent / DataSource helpers expanded by `TRACE_EVENT*` /
+/// `TRACE_STATE` macros. They invoke their callback argument synchronously on
+/// the calling thread when tracing is enabled and never retain it.
+pub fn is_sync_trace_callback_callee(qname: &str) -> bool {
+    let Some((prefix, method)) = qname.rsplit_once("::") else {
+        return false;
+    };
+    if !matches!(
+        prefix,
+        "perfetto::DataSource"
+            | "perfetto::TrackEvent"
+            | "perfetto::internal::TrackEvent"
+            | "perfetto::internal::TrackEventDataSource"
+    ) {
+        return false;
+    }
+    matches!(
+        method,
+        "CallIfEnabled"
+            | "CallIfCategoryEnabled"
+            | "Trace"
+            | "TraceWithInstances"
+            | "TraceState"
+            | "TraceForCategory"
+            | "TraceForCategoryBody"
+            | "TraceForCategoryImpl"
+            | "TraceForCategoryImplNoTimestamp"
+            | "TraceForCategoryLegacy"
+            | "TraceForCategoryLegacyBody"
+            | "TraceForCategoryLegacyWithId"
+            | "TraceForCategoryLegacyWithIdBody"
+    )
 }

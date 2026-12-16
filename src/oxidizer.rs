@@ -14,23 +14,25 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::path::Path;
 
 use clang_sys::{
     Cursor, CursorKey, CursorKind as K, EvalVal, StorageClass, TranslationUnit, Type,
     TypeKind as TK,
 };
 
-use crate::analyzer::{self, Bounds, Parents, Requirement};
+use crate::analyzer::{self, Bounds, IntroducerEntry, Parents, Requirement};
+use crate::config::RunConfig;
+use crate::symbols::{FuncSymbolTable, nominal_type_name};
+pub use crate::symbols::{sanitize_ident, sanitize_local_ident};
 
-/// One entry of a lambda introducer as written in the source.
-enum IntroducerEntry {
-    /// `=` or `&`.
-    Default,
-    /// `this` or `*this`.
-    This,
-    /// `name`, `&name`, `name = init`, `&name = init`.
-    Named { by_ref: bool, name: String },
+#[derive(Clone, Debug)]
+struct LoopTarget {
+    break_lbl: Option<String>,
+    continue_lbl: Option<String>,
+    /// True when `continue;` must emit `break '<continue_lbl>;` to exit a
+    /// labeled body block so a `for` increment or `do-while` condition still
+    /// executes.
+    continue_uses_break: bool,
 }
 
 /// What a closure member was initialized from, once its introducer entry
@@ -173,6 +175,7 @@ struct OxidizedFuncSig<'tu> {
 pub struct FunctionReport {
     pub name: String,
     pub usr: String,
+    pub rust_symbol: String,
     pub line: u32,
     pub in_main_file: bool,
     /// Tags from `analyzer::note_assumption` plus the model-wide ones. The
@@ -254,8 +257,8 @@ fn math_builtin_method(name: &str) -> Option<&'static str> {
     }
 }
 
-pub fn filter_clang_flags(raw_flags: &[String]) -> Vec<String> {
-    let is_c = crate::kernel::is_c_or_kernel_flags(raw_flags) || crate::kernel::is_kernel_mode();
+pub fn filter_clang_flags(raw_flags: &[String], config: &RunConfig) -> Vec<String> {
+    let is_c = config.profile.is_c_language();
     let mut out = vec![
         "-x".to_string(),
         if is_c { "c" } else { "c++" }.to_string(),
@@ -293,106 +296,12 @@ pub fn filter_clang_flags(raw_flags: &[String]) -> Vec<String> {
         out.push(raw_flags[i].clone());
         i += 1;
     }
-    if !raw_flags.is_empty() || is_c {
-        if is_c {
-            crate::kernel::inject_contract_header(&mut out);
-        } else {
-            crate::chrome::inject_contract_header(&mut out);
-        }
+    for hdr in config.resolve_contract_headers() {
+        out.push("-include".to_string());
+        out.push(hdr.to_string_lossy().into_owned());
     }
     out.push("-Wno-everything".to_string());
     out
-}
-
-pub fn sanitize_ident(s: &str) -> String {
-    let mapped: String =
-        s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' }).collect();
-    mapped.trim_matches('_').to_string()
-}
-
-pub fn sanitize_local_ident(s: &str) -> String {
-    let clean = sanitize_ident(s);
-    if clean.is_empty() {
-        return "_empty".to_string();
-    }
-    if clean.starts_with(|c: char| c.is_ascii_digit()) {
-        return format!("_{clean}");
-    }
-    if matches!(
-        clean.as_str(),
-        "as" | "async" | "await" | "box" | "break" | "const" | "continue" | "crate" | "dyn"
-            | "else" | "enum" | "extern" | "false" | "fn" | "for" | "gen" | "if" | "impl"
-            | "in" | "let" | "loop" | "match" | "mod" | "move" | "mut" | "pub" | "ref"
-            | "return" | "self" | "Self" | "static" | "struct" | "super" | "trait" | "true"
-            | "type" | "unsafe" | "use" | "where" | "while" | "abstract" | "become" | "do"
-            | "final" | "macro" | "override" | "priv" | "try" | "typeof" | "unsized"
-            | "virtual" | "yield"
-    ) {
-        format!("__kw_{clean}")
-    } else {
-        clean
-    }
-}
-
-fn strip_location_dirs(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut rest = s;
-    while let Some(pos) = rest.find(" at ") {
-        out.push_str(&rest[..pos + 4]);
-        let after = &rest[pos + 4..];
-        if let Some(colon) = after.find(':') {
-            let path_part = &after[..colon];
-            let after_colon = &after[colon + 1..];
-            if after_colon.starts_with(|c: char| c.is_ascii_digit())
-                && (path_part.contains('/') || path_part.contains('\\'))
-            {
-                let base = path_part
-                    .rsplit(['/', '\\'])
-                    .next()
-                    .unwrap_or(path_part);
-                out.push_str(base);
-                rest = &after[colon..];
-                continue;
-            }
-        }
-        rest = after;
-    }
-    out.push_str(rest);
-    out
-}
-
-fn nominal_type_name(t: Type<'_>) -> String {
-    let canon = t.canonical();
-    let raw = strip_location_dirs(&{
-        let c_sp = canon.spelling();
-        if c_sp.is_empty() {
-            t.spelling()
-        } else {
-            c_sp
-        }
-    });
-    let mut clean = raw.as_str().trim();
-    for prefix in ["const ", "volatile ", "class ", "struct ", "enum ", "union "] {
-        while let Some(rest) = clean.strip_prefix(prefix) {
-            clean = rest.trim();
-        }
-    }
-    while let Some(rest) = clean
-        .strip_suffix("const")
-        .or_else(|| clean.strip_suffix("volatile"))
-    {
-        if rest.ends_with(|c: char| c.is_ascii_whitespace() || c == '*') {
-            clean = rest.trim();
-        } else {
-            break;
-        }
-    }
-    let ident = sanitize_ident(clean);
-    if ident.is_empty() {
-        "CppType_void".to_string()
-    } else {
-        format!("CppType_{ident}")
-    }
 }
 
 fn collect_base_nominals(t: Type<'_>) -> BTreeSet<String> {
@@ -521,13 +430,11 @@ fn classify_type(t: Type<'_>) -> Result<TypeInfo, String> {
             let pt = canon.pointee();
             (nominal_type_name(pt), collect_base_nominals(pt))
         };
-        // Direct const-vs-mut mapping: `const T*` (or `void*` / `nullptr_t`) maps to
-        // `TypeCategory::Ptr` (`CppPtr`), while non-const `T*` maps to `TypeCategory::MutRef`
-        // (`CppMut`).
-        let is_const_or_void = k == TK::NULLPTR
-            || (canon.pointee().kind() == TK::VOID && !crate::kernel::is_kernel_mode())
-            || canon.pointee().is_const_qualified();
-        let cat = if is_const_or_void {
+        // Direct const-vs-mut mapping: `const T*` and `nullptr_t` map to
+        // `TypeCategory::Ptr` (`CppPtr`), while non-const `T*` (including
+        // non-const `void*`) maps to `TypeCategory::MutRef` (`CppMut`).
+        let is_const_or_null = k == TK::NULLPTR || canon.pointee().is_const_qualified();
+        let cat = if is_const_or_null {
             TypeCategory::Ptr
         } else {
             TypeCategory::MutRef
@@ -537,7 +444,7 @@ fn classify_type(t: Type<'_>) -> Result<TypeInfo, String> {
             rust_scalar_ty: "usize".to_string(),
             nominal_ty: nom,
             pointee_ty: String::new(),
-            is_cpp_const_ref: is_const_or_void,
+            is_cpp_const_ref: is_const_or_null,
             points_to_code: false,
             base_nominals: bases,
             bound_captures: None,
@@ -735,14 +642,23 @@ fn expr_moves_usr(expr: Cursor<'_>, target_usr: &str) -> bool {
     if target_usr.is_empty() {
         return false;
     }
-    for n in expr.walk() {
-        if n.kind() == K::CALL_EXPR && n.spelling() == "move" {
-            for d in n.walk() {
-                if d.kind() == K::DECL_REF_EXPR
-                    && d.referenced().is_some_and(|r| r.usr() == target_usr)
-                {
-                    return true;
-                }
+    for n in walk_without_lambda_bodies(expr) {
+        if n.kind() != K::CALL_EXPR {
+            continue;
+        }
+        let Some(callee) = n.referenced() else {
+            continue;
+        };
+        if !(analyzer::is_std_forwarding_fn(callee) && callee.spelling() == "move") {
+            continue;
+        }
+        let args = analyzer::call_args(n);
+        if let Some(&arg) = args.first() {
+            let clean = analyzer::strip_implicit(arg);
+            if clean.kind() == K::DECL_REF_EXPR
+                && clean.referenced().is_some_and(|r| r.usr() == target_usr)
+            {
+                return true;
             }
         }
     }
@@ -765,7 +681,7 @@ fn compute_return_flowing_usrs(fn_cursor: Cursor<'_>) -> HashSet<String> {
     let mut returns = Vec::new();
     collect_returns(fn_cursor, &mut returns);
     for n in returns {
-        for sub in n.walk() {
+        for sub in walk_without_lambda_bodies(n) {
             if sub.kind() == K::DECL_REF_EXPR {
                 if let Some(r) = sub.referenced() {
                     let u = r.usr();
@@ -776,17 +692,58 @@ fn compute_return_flowing_usrs(fn_cursor: Cursor<'_>) -> HashSet<String> {
             }
         }
     }
-    let walk_nodes = fn_cursor.walk();
+    let walk_nodes = walk_without_lambda_bodies(fn_cursor);
     loop {
         let mut added = false;
         for n in &walk_nodes {
             if n.kind() == K::VAR_DECL && flowing.contains(&n.usr()) {
-                for sub in n.walk() {
+                for sub in walk_without_lambda_bodies(*n) {
                     if sub.kind() == K::DECL_REF_EXPR {
                         if let Some(r) = sub.referenced() {
                             let u = r.usr();
                             if !u.is_empty() && flowing.insert(u) {
                                 added = true;
+                            }
+                        }
+                    }
+                }
+            } else if n.kind() == K::BINARY_OPERATOR && n.binary_operator_spelling() == "=" {
+                let ch = n.children();
+                if ch.len() >= 2 {
+                    let lhs = analyzer::strip_implicit(ch[0]);
+                    if lhs.kind() == K::DECL_REF_EXPR
+                        && lhs.referenced().is_some_and(|r| flowing.contains(&r.usr()))
+                    {
+                        for sub in walk_without_lambda_bodies(ch[1]) {
+                            if sub.kind() == K::DECL_REF_EXPR {
+                                if let Some(r) = sub.referenced() {
+                                    let u = r.usr();
+                                    if !u.is_empty() && flowing.insert(u) {
+                                        added = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if n.kind() == K::CALL_EXPR
+                && n.referenced().is_some_and(|c| c.spelling() == "operator=")
+            {
+                let parts = analyzer::call_parts(*n);
+                if let Some(recv) = parts.receiver.map(analyzer::strip_implicit) {
+                    if recv.kind() == K::DECL_REF_EXPR
+                        && recv.referenced().is_some_and(|r| flowing.contains(&r.usr()))
+                    {
+                        for arg in parts.args {
+                            for sub in walk_without_lambda_bodies(arg) {
+                                if sub.kind() == K::DECL_REF_EXPR {
+                                    if let Some(r) = sub.referenced() {
+                                        let u = r.usr();
+                                        if !u.is_empty() && flowing.insert(u) {
+                                            added = true;
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -891,7 +848,7 @@ struct FunctionTranslator<'a, 'tu> {
     goto_targets: HashMap<String, (bool, u32)>,
     bwd_jump_flags: HashSet<String>,
     hoisted_vars: HashSet<String>,
-    loop_stack: Vec<(Option<String>, Option<String>)>,
+    loop_stack: Vec<LoopTarget>,
     next_loop_id: usize,
     labeled_block_depth: usize,
 }
@@ -2596,7 +2553,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
             };
 
             let outer_loop_is_labeled =
-                self.loop_stack.last().is_some_and(|(b, _)| b.is_some());
+                self.loop_stack.last().is_some_and(|t| t.break_lbl.is_some());
             for i in 0..intervals.len() {
                 let (ref lbl, is_bwd, s1, e1, _) = intervals[i];
                 if is_bwd
@@ -2915,10 +2872,10 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         }
 
         if k == K::BREAK_STMT {
-            if self.labeled_block_depth > 0 {
-                if let Some(Some(brk_lbl)) = self.loop_stack.last().map(|(b, _)| b.clone()) {
-                    if self.goto_targets.contains_key(&brk_lbl) {
-                        return self.emit_goto_jump(&brk_lbl, stmt.extent().start_offset, &pad);
+            if let Some(target) = self.loop_stack.last() {
+                if let Some(ref brk_lbl) = target.break_lbl {
+                    if self.goto_targets.contains_key(brk_lbl) {
+                        return self.emit_goto_jump(brk_lbl, stmt.extent().start_offset, &pad);
                     }
                     return Ok(vec![format!("{pad}break '{brk_lbl};")]);
                 }
@@ -2927,12 +2884,13 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         }
 
         if k == K::CONTINUE_STMT {
-            if self.labeled_block_depth > 0 {
-                if let Some(Some(cont_lbl)) = self.loop_stack.last().map(|(_, c)| c.clone()) {
-                    if self.goto_targets.contains_key(&cont_lbl) {
-                        return self.emit_goto_jump(&cont_lbl, stmt.extent().start_offset, &pad);
+            if let Some(target) = self.loop_stack.last() {
+                if let Some(ref cont_lbl) = target.continue_lbl {
+                    if self.goto_targets.contains_key(cont_lbl) {
+                        return self.emit_goto_jump(cont_lbl, stmt.extent().start_offset, &pad);
                     }
-                    return Ok(vec![format!("{pad}continue '{cont_lbl};")]);
+                    let kw = if target.continue_uses_break { "break" } else { "continue" };
+                    return Ok(vec![format!("{pad}{kw} '{cont_lbl};")]);
                 }
             }
             return Ok(vec![format!("{pad}continue;")]);
@@ -3018,10 +2976,11 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                                     && !out.ends_with(&format!(".upcast::<{ret_nom}>()"))
                                     && (tsig.ret_info.base_nominals.contains(ret_nom)
                                         || (self.sig.ret_info.pointee_ty.is_empty()
-                                            && crate::kernel::is_kernel_mode()
                                             && (ret_nom == "CppType_void"
-                                                || tsig.ret_info.nominal_ty == "CppType_void")
-                                            && !tsig.ret_info.points_to_code))
+                                                || (crate::kernel::is_c_mode()
+                                                    && tsig.ret_info.nominal_ty == "CppType_void"))
+                                            && (!tsig.ret_info.points_to_code
+                                                || crate::kernel::is_c_mode())))
                                 {
                                     self.upcasts.insert((
                                         tsig.ret_info.nominal_ty.clone(),
@@ -3073,9 +3032,9 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                                         && (tsig.ret_info.base_nominals.contains(ret_nom)
                                             || (self.sig.ret_info.pointee_ty.is_empty()
                                                 && (ret_nom == "CppType_void"
-                                                    || crate::kernel::is_kernel_mode())
+                                                    || crate::kernel::is_c_mode())
                                                 && (!tsig.ret_info.points_to_code
-                                                    || crate::kernel::is_kernel_mode())))
+                                                    || crate::kernel::is_c_mode())))
                                     {
                                         self.upcasts.insert((
                                             tsig.ret_info.nominal_ty.clone(),
@@ -3095,7 +3054,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                             }
                         }
                     }
-                    if crate::kernel::is_kernel_mode() {
+                    if crate::kernel::is_c_mode() {
                         if let Ok(e_ti) = classify_type(expr.ty()) {
                             let ret_ti = &self.sig.ret_info;
                             if matches!(ret_ti.category, TypeCategory::Ptr | TypeCategory::MutRef)
@@ -3230,7 +3189,11 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                 }
                 let outer: HashSet<String> = self.env.keys().cloned().collect();
                 let lock_guards_at_entry = self.lock_guards.len();
-                self.loop_stack.push((lp_lbl.clone(), lp_lbl));
+                self.loop_stack.push(LoopTarget {
+                    break_lbl: lp_lbl.clone(),
+                    continue_lbl: lp_lbl,
+                    continue_uses_break: false,
+                });
                 let res: Result<Vec<String>, String> = (|| {
                     let mut out = vec![format!("{pad}{lp_pfx}loop {{")];
                     out.extend(self.translate_var_decl(ch[0], indent + 1)?);
@@ -3255,7 +3218,11 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                 return res;
             }
             let cond_rust = self.translate_bool_expr(ch[0])?;
-            self.loop_stack.push((lp_lbl.clone(), lp_lbl));
+            self.loop_stack.push(LoopTarget {
+                break_lbl: lp_lbl.clone(),
+                continue_lbl: lp_lbl,
+                continue_uses_break: false,
+            });
             let body_res = self.translate_scoped_branch(ch[1], indent + 1);
             self.loop_stack.pop();
             let body_lines = body_res?;
@@ -3275,13 +3242,26 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                 .as_ref()
                 .map(|l| format!("'{l}: "))
                 .unwrap_or_default();
-            self.loop_stack.push((lp_lbl.clone(), lp_lbl));
-            let body_res = self.translate_scoped_branch(ch[0], indent + 1);
+            let wrap_body = Self::has_unscoped_continue(ch[0]);
+            let body_lbl = wrap_body.then(|| self.alloc_loop_label());
+            let body_indent = if wrap_body { indent + 2 } else { indent + 1 };
+            self.loop_stack.push(LoopTarget {
+                break_lbl: lp_lbl.clone(),
+                continue_lbl: if wrap_body { body_lbl.clone() } else { lp_lbl },
+                continue_uses_break: wrap_body,
+            });
+            let body_res = self.translate_scoped_branch(ch[0], body_indent);
             self.loop_stack.pop();
             let body_lines = body_res?;
             let cond_rust = self.translate_bool_expr(ch[1])?;
             let mut out = vec![format!("{pad}{lp_pfx}loop {{")];
-            out.extend(body_lines);
+            if let Some(ref bl) = body_lbl {
+                out.push(format!("{pad}    '{bl}: {{"));
+                out.extend(body_lines);
+                out.push(format!("{pad}    }}"));
+            } else {
+                out.extend(body_lines);
+            }
             out.push(format!("{pad}    if !({cond_rust}) {{ break; }}"));
             out.push(format!("{pad}}}"));
             return Ok(out);
@@ -3429,11 +3409,18 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                     None => format!("{lp_pfx}loop"),
                 }
             };
-            self.loop_stack.push((lp_lbl.clone(), lp_lbl.clone()));
+            let wrap_body = !single_pass_inc && inc.is_some() && Self::has_unscoped_continue(body);
+            let body_lbl = wrap_body.then(|| self.alloc_loop_label());
+            let body_indent = if wrap_body { indent + 3 } else { indent + 2 };
+            self.loop_stack.push(LoopTarget {
+                break_lbl: lp_lbl.clone(),
+                continue_lbl: if wrap_body { body_lbl.clone() } else { lp_lbl.clone() },
+                continue_uses_break: wrap_body,
+            });
             let body_res = if body.kind() == K::COMPOUND_STMT {
-                self.translate_compound(body, indent + 2)
+                self.translate_compound(body, body_indent)
             } else {
-                self.translate_stmt(body, indent + 2)
+                self.translate_stmt(body, body_indent)
             };
             self.loop_stack.pop();
             let body_lines = match body_res {
@@ -3464,7 +3451,13 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
             };
             out.push(format!("{pad}    {head} {{"));
             out.extend(cond_decl_lines);
-            out.extend(body_lines);
+            if let Some(ref bl) = body_lbl {
+                out.push(format!("{pad}        '{bl}: {{"));
+                out.extend(body_lines);
+                out.push(format!("{pad}        }}"));
+            } else {
+                out.extend(body_lines);
+            }
             out.extend(inc_lines);
             out.push(format!("{pad}    }}"));
             out.push(format!("{pad}}}"));
@@ -3536,19 +3529,51 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                     || matches!(ch[0].kind(), K::DECL_STMT | K::NULL_STMT)
                     || ch.get(1).is_some_and(|c| c.kind() == K::VAR_DECL)
                     || init_semi.is_some_and(|so| ch[0].extent().start_offset < so));
+            // LLVM 21 libclang omits `SwitchStmt::getInit()` from `children()`;
+            // recover any init `VAR_DECL` declared before `init_semi` via its
+            // references in the condition or body.
+            let mut recovered_inits: Vec<Cursor<'tu>> = Vec::new();
+            if !has_init {
+                if let Some(semi_off) = init_semi {
+                    let sw_start = stmt.extent().start_offset;
+                    let mut seen_init_usrs = HashSet::new();
+                    for n in stmt.walk() {
+                        if n.kind() == K::DECL_REF_EXPR {
+                            if let Some(r) = n.referenced() {
+                                if r.kind() == K::VAR_DECL
+                                    && !self.env.contains_key(&r.usr())
+                                    && r.extent().start_offset >= sw_start
+                                    && r.extent().end_offset <= semi_off
+                                    && seen_init_usrs.insert(r.usr())
+                                {
+                                    recovered_inits.push(r);
+                                }
+                            }
+                        }
+                    }
+                    recovered_inits.sort_by_key(|v| v.extent().start_offset);
+                }
+            }
+            let has_init_scope = has_init || !recovered_inits.is_empty();
             let outer: HashSet<String> = self.env.keys().cloned().collect();
             let lock_guards_at_entry = self.lock_guards.len();
             let loop_stack_at_entry = self.loop_stack.len();
             let res: Result<Vec<String>, String> = (|| {
                 let mut out = Vec::new();
-                let sw_pad = if has_init {
+                let sw_pad = if has_init_scope {
                     out.push(format!("{pad}{{"));
-                    out.extend(self.translate_stmt(ch[0], indent + 1)?);
+                    if has_init {
+                        out.extend(self.translate_stmt(ch[0], indent + 1)?);
+                    } else {
+                        for init_v in &recovered_inits {
+                            out.extend(self.translate_var_decl(*init_v, indent + 1)?);
+                        }
+                    }
                     format!("{pad}    ")
                 } else {
                     pad.clone()
                 };
-                let sw_indent = if has_init { indent + 1 } else { indent };
+                let sw_indent = if has_init_scope { indent + 1 } else { indent };
                 let rest = if has_init { &ch[1..] } else { &ch[..] };
                 if rest.len() < 2 {
                     return Err("Malformed SWITCH_STMT after init".to_string());
@@ -3588,14 +3613,21 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                         arms.last_mut().unwrap().push(item);
                     }
                 }
-                let sw_lbl = self.needs_loop_label(stmt).then(|| self.alloc_loop_label());
-                let sw_pfx = sw_lbl
-                    .as_ref()
-                    .map(|l| format!("'{l}: "))
-                    .unwrap_or_default();
-                let prev_cont = self.loop_stack.last().and_then(|(_, c)| c.clone());
-                self.loop_stack.push((sw_lbl, prev_cont));
-                out.push(format!("{sw_pad}{sw_pfx}loop {{"));
+                // Lower `switch` to a labeled block (never a `loop`) so an
+                // enclosing loop's `continue;` cannot accidentally target the
+                // switch and borrowck sees single-pass execution.
+                let sw_lbl = self.alloc_loop_label();
+                let (prev_cont, prev_uses_break) = self
+                    .loop_stack
+                    .last()
+                    .map(|t| (t.continue_lbl.clone(), t.continue_uses_break))
+                    .unwrap_or((None, false));
+                self.loop_stack.push(LoopTarget {
+                    break_lbl: Some(sw_lbl.clone()),
+                    continue_lbl: prev_cont,
+                    continue_uses_break: prev_uses_break,
+                });
+                out.push(format!("{sw_pad}'{sw_lbl}: {{"));
                 for d_stmt in pre_arm_decls {
                     out.extend(self.translate_stmt(d_stmt, sw_indent + 1)?);
                 }
@@ -3615,9 +3647,8 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                     out.push(format!("{sw_pad}        __oxid_sw = {next_arm}i64;"));
                     out.push(format!("{sw_pad}    }}"));
                 }
-                out.push(format!("{sw_pad}    break;"));
                 out.push(format!("{sw_pad}}}"));
-                if has_init {
+                if has_init_scope {
                     out.push(format!("{pad}}}"));
                 }
                 Ok(out)
@@ -3794,7 +3825,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                                                 )]);
                                             }
                                         }
-                                        if op == "=" && crate::kernel::is_kernel_mode() {
+                                        if op == "=" && crate::kernel::is_c_mode() {
                                             if let Ok(rhs_ti) = classify_type(rhs.ty()) {
                                                 if is_ptr_var
                                                     && matches!(
@@ -3970,7 +4001,31 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         let u = decl.usr();
         let v_name = self.unique_local_name(&decl.spelling(), &u);
         if v_ti.category == TypeCategory::Record {
-            let is_non_owning_record = analyzer::is_non_owning_type(decl.ty());
+            let init_is_lifetimebound = expr_children(decl).into_iter().any(|e| {
+                let c = analyzer::strip_implicit(e);
+                c.kind() == K::CALL_EXPR && analyzer::call_is_lifetimebound(c)
+            });
+            let init_borrows_lambda = expr_children(decl).into_iter().any(|e| {
+                e.walk().into_iter().any(|n| {
+                    n.kind() == K::LAMBDA_EXPR
+                        && n.ty().fields().into_iter().any(|f| {
+                            matches!(
+                                f.ty().canonical().kind(),
+                                TK::LVALUEREFERENCE | TK::RVALUEREFERENCE | TK::POINTER
+                            )
+                        })
+                })
+            });
+            let is_lock_guard = analyzer::type_has_attr(decl.ty(), "rust::lock_guard");
+            let is_lock_release = analyzer::type_has_attr(decl.ty(), "rust::lock_release");
+            // A lock guard/release models its critical-section lifetime via
+            // `CppLockHeld` (`lock_held()`/`held_section()`/`lock_released()`),
+            // not by holding a live borrow of `this` through its reference field.
+            let is_non_owning_record = !is_lock_guard
+                && !is_lock_release
+                && (analyzer::is_non_owning_type(decl.ty())
+                    || init_is_lifetimebound
+                    || init_borrows_lambda);
             v_ti.category = TypeCategory::ScopedRecord;
             let slot_idx = self.local_record_slots.len();
             let slot_name = format!("__oxid_local_slot_{slot_idx}");
@@ -3986,7 +4041,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                 self.in_interior_ref_init = true;
                 self.in_guard_local_init = analyzer::is_guard_type(decl.ty());
             }
-            if analyzer::type_has_attr(decl.ty(), "rust::lock_release") {
+            if is_lock_release {
                 // The section being suspended is the innermost guard of the
                 // lock; a release with no guard in scope has nothing to
                 // suspend and is left to the lock-state check.
@@ -3998,7 +4053,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                     .map(|(_, g)| g.clone());
             }
             let prev_lock_guard_init = self.in_lock_guard_init;
-            self.in_lock_guard_init = analyzer::type_has_attr(decl.ty(), "rust::lock_guard");
+            self.in_lock_guard_init = is_lock_guard || is_lock_release;
             let init_res = self.emit_local_record_init_thunk(
                 decl,
                 &v_ti,
@@ -4011,11 +4066,11 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
             self.in_guard_local_init = prev_guard_init;
             self.releasing_lock_guard = None;
             let init_call = init_res?;
-            if analyzer::type_has_attr(decl.ty(), "rust::lock_guard") {
+            if is_lock_guard {
                 if let Some(lock) = self.lock_field_named_by(decl) {
                     self.lock_guards.push((lock, v_name.clone()));
                 }
-            } else if analyzer::type_has_attr(decl.ty(), "rust::lock_release") {
+            } else if is_lock_release {
                 if let Some(lock) = self.lock_field_named_by(decl) {
                     self.lock_guards.push((lock, String::new()));
                 }
@@ -4184,10 +4239,11 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                                 && !out.ends_with(&format!(".upcast::<{}>()", v_ti.nominal_ty))
                                 && (tsig.ret_info.base_nominals.contains(&v_ti.nominal_ty)
                                     || (v_ti.pointee_ty.is_empty()
-                                        && crate::kernel::is_kernel_mode()
                                         && (v_ti.nominal_ty == "CppType_void"
-                                            || tsig.ret_info.nominal_ty == "CppType_void")
-                                        && !tsig.ret_info.points_to_code))
+                                            || (crate::kernel::is_c_mode()
+                                                && tsig.ret_info.nominal_ty == "CppType_void"))
+                                        && (!tsig.ret_info.points_to_code
+                                            || crate::kernel::is_c_mode())))
                             {
                                 self.upcasts.insert((
                                     tsig.ret_info.nominal_ty.clone(),
@@ -4222,7 +4278,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                                         || (v_ti.pointee_ty.is_empty()
                                             && v_ti.nominal_ty == "CppType_void"
                                             && (!tsig.ret_info.points_to_code
-                                                || crate::kernel::is_kernel_mode())))
+                                                || crate::kernel::is_c_mode())))
                                 {
                                     self.upcasts.insert((
                                         tsig.ret_info.nominal_ty.clone(),
@@ -4243,7 +4299,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                             }
                         }
                     }
-                    if crate::kernel::is_kernel_mode() {
+                    if crate::kernel::is_c_mode() {
                         if let Ok(init_ti) = classify_type(inits[0].ty()) {
                             if matches!(v_ti.category, TypeCategory::Ptr | TypeCategory::MutRef)
                                 && v_ti.pointee_ty.is_empty()
@@ -4816,7 +4872,11 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
             .as_ref()
             .map(|l| format!("'{l}: "))
             .unwrap_or_default();
-        self.loop_stack.push((lp_lbl.clone(), lp_lbl));
+        self.loop_stack.push(LoopTarget {
+            break_lbl: lp_lbl.clone(),
+            continue_lbl: lp_lbl,
+            continue_uses_break: false,
+        });
         let body_lines = self.translate_scoped_branch(body_stmt, indent + 2);
         self.loop_stack.pop();
         self.borrowed_source_rust_names = saved_borrowed;
@@ -5709,41 +5769,6 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         format!("CppOwned<{nom}>")
     }
 
-    /// Whether `lambda` holds a variable of type `var_ty` by reference: a
-    /// reference member of its closure type refers to that type.
-    fn lambda_captures_by_ref(lambda: Cursor<'tu>, var_ty: Type<'tu>) -> bool {
-        let want = nominal_type_name(analyzer::strip_ref(var_ty));
-        lambda.ty().fields().into_iter().any(|f| {
-            let ft = f.ty();
-            matches!(ft.canonical().kind(), TK::LVALUEREFERENCE | TK::RVALUEREFERENCE)
-                && nominal_type_name(analyzer::strip_ref(ft)) == want
-        })
-    }
-
-    fn lambda_captures_decl_by_ref(lambda: Cursor<'tu>, decl: Cursor<'tu>) -> bool {
-        let name = decl.spelling();
-        if let Some(entries) = Self::lambda_introducer(lambda) {
-            if let Some(IntroducerEntry::Named { by_ref, .. }) = entries
-                .iter()
-                .find(|e| matches!(e, IntroducerEntry::Named { name: n, .. } if *n == name))
-            {
-                return *by_ref;
-            }
-            if entries.iter().any(|e| matches!(e, IntroducerEntry::Default)) {
-                let toks = lambda.tokens();
-                if toks.get(1).map(|t| t.spelling.as_str()) == Some("&")
-                    && toks.get(2).is_some_and(|t| matches!(t.spelling.as_str(), "]" | ","))
-                {
-                    return true;
-                }
-                if toks.get(1).map(|t| t.spelling.as_str()) == Some("=") {
-                    return false;
-                }
-            }
-        }
-        Self::lambda_captures_by_ref(lambda, decl.ty())
-    }
-
     fn lambda_runs_synchronously_on_caller(&self, lambda: Cursor<'tu>) -> bool {
         let report = analyzer::without_notes(|| {
             analyzer::callback_value_is_handed(
@@ -5852,7 +5877,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
             let Some(outer_b) = self.env.get(&u) else {
                 continue;
             };
-            let by_ref = Self::lambda_captures_decl_by_ref(lambda, decl);
+            let by_ref = analyzer::lambda_captures_decl_by_ref(lambda, decl);
             let cap_ti = if by_ref {
                 match outer_b.type_info.category {
                     TypeCategory::Record
@@ -6072,74 +6097,13 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
 
     /// The entries of a lambda introducer, in source order: `this` /
     /// `*this`, a named capture (with its `&`), or a default capture.
-    /// Parsed from the tokens of the introducer; an init-capture's
-    /// initializer is skipped by bracket depth, so an entry is never
-    /// invented from inside one.
-    fn lambda_introducer(lambda: Cursor<'tu>) -> Option<Vec<IntroducerEntry>> {
-        let toks = lambda.tokens();
-        if toks.first().map(|t| t.spelling.as_str()) != Some("[") {
-            return None;
-        }
-        let mut entries = Vec::new();
-        let mut depth = 0usize;
-        let mut item: Vec<&str> = Vec::new();
-        let close = |item: &mut Vec<&str>, entries: &mut Vec<IntroducerEntry>| {
-            let entry = match item.as_slice() {
-                [] => return,
-                ["="] | ["&"] => IntroducerEntry::Default,
-                ["this"] | ["*", "this"] => IntroducerEntry::This,
-                ["&", name, ..] => IntroducerEntry::Named { by_ref: true, name: name.to_string() },
-                [name, ..] => IntroducerEntry::Named { by_ref: false, name: name.to_string() },
-            };
-            entries.push(entry);
-            item.clear();
-        };
-        for t in toks.iter().skip(1) {
-            match t.spelling.as_str() {
-                "]" if depth == 0 => {
-                    close(&mut item, &mut entries);
-                    return Some(entries);
-                }
-                "," if depth == 0 => {
-                    close(&mut item, &mut entries);
-                }
-                s => {
-                    if matches!(s, "(" | "[" | "{") {
-                        depth += 1;
-                    } else if matches!(s, ")" | "]" | "}") {
-                        depth = depth.checked_sub(1)?;
-                    }
-                    item.push(s);
-                }
-            }
-        }
-        None
-    }
-
-    /// The capture tuple of a lambda, one entry per member of its closure
-    /// type: a by-copy capture holds `T`, a by-reference capture `T&`, a
-    /// `this` capture `Owner*`, an init-capture its declared type. Implicit
-    /// captures and captures the body never uses are members too, so the
-    /// tuple lists what the closure holds and destroys, not what it reads.
-    ///
-    /// Clang lays the members out in capture order, explicit captures
-    /// first in introducer order, then the implicit ones. Each explicit
-    /// member is paired with its introducer entry by position and the
-    /// pairing is checked against the member's type; the entry's source
-    /// declaration (a `VARIABLE_REF` or `VAR_DECL` child of the lambda,
-    /// in the same order) then decides whether the member is a callback
-    /// parameter's capture (the caller's obligation) or object-rooted. A
-    /// member that cannot be paired, an implicit member, and any member
-    /// when the introducer and the children disagree, is typed with no
-    /// source: a callback from storage stays unverified, a pointer borrows
-    /// the frame unless its type is the owner's.
     fn lambda_capture_tuple(&mut self, lambda: Cursor<'tu>) -> String {
         let mut named_children: Vec<Cursor<'tu>> = lambda
             .children()
             .into_iter()
             .filter(|c| matches!(c.kind(), K::VARIABLE_REF | K::VAR_DECL))
             .collect();
-        let entries = Self::lambda_introducer(lambda).unwrap_or_default();
+        let entries = analyzer::lambda_introducer(lambda).unwrap_or_default();
         let named_entries = entries
             .iter()
             .filter(|e| matches!(e, IntroducerEntry::Named { .. }))
@@ -6633,10 +6597,10 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                     && e_ti.nominal_ty != inner_ti.nominal_ty
                     && (inner_ti.base_nominals.contains(&e_ti.nominal_ty)
                         || (e_ti.pointee_ty.is_empty()
-                            && ((e_ti.category == TypeCategory::Ptr
+                            && ((matches!(e_ti.category, TypeCategory::Ptr | TypeCategory::MutRef)
                                 && e_ti.nominal_ty == "CppType_void"
-                                && (!inner_ti.points_to_code || crate::kernel::is_kernel_mode()))
-                                || (crate::kernel::is_kernel_mode()
+                                && (!inner_ti.points_to_code || crate::kernel::is_c_mode()))
+                                || (crate::kernel::is_c_mode()
                                     && matches!(
                                         e_ti.category,
                                         TypeCategory::Ptr | TypeCategory::MutRef
@@ -6713,9 +6677,9 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                         && (inner_ti.base_nominals.contains(&e_ti.nominal_ty)
                             || (e_ti.pointee_ty.is_empty()
                                 && (e_ti.nominal_ty == "CppType_void"
-                                    || crate::kernel::is_kernel_mode())
+                                    || crate::kernel::is_c_mode())
                                 && (!inner_ti.points_to_code
-                                    || crate::kernel::is_kernel_mode())))
+                                    || crate::kernel::is_c_mode())))
                     {
                         self.upcasts.insert((inner_ti.nominal_ty.clone(), e_ti.nominal_ty.clone()));
                         return Ok(format!("{as_const}.upcast::<{}>()", e_ti.nominal_ty));
@@ -6874,7 +6838,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         }
 
         if k == K::INTEGER_LITERAL {
-            if !crate::kernel::is_kernel_mode() {
+            if !crate::kernel::is_c_mode() {
                 let toks = self.tu.tokens(node.extent());
                 if let Some(first) = toks.first() {
                     // C++14 digit separators become Rust's `_`.
@@ -7478,7 +7442,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                                 r_args.push(r_arg);
                             }
                         }
-                    } else if crate::kernel::is_kernel_mode()
+                    } else if crate::kernel::is_c_mode()
                         && matches!(
                             param_ti.category,
                             TypeCategory::Int
@@ -7564,10 +7528,13 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                                 })
                                 && (arg_bases.contains(&param_ti.nominal_ty)
                                     || (param_ti.pointee_ty.is_empty()
-                                        && ((param_ti.category == TypeCategory::Ptr
+                                        && ((matches!(
+                                            param_ti.category,
+                                            TypeCategory::Ptr | TypeCategory::MutRef
+                                        )
                                             && param_ti.nominal_ty == "CppType_void"
-                                            && (!pts_code || crate::kernel::is_kernel_mode()))
-                                            || (crate::kernel::is_kernel_mode()
+                                            && (!pts_code || crate::kernel::is_c_mode()))
+                                            || (crate::kernel::is_c_mode()
                                                 && matches!(
                                                     param_ti.category,
                                                     TypeCategory::Ptr | TypeCategory::MutRef
@@ -7920,6 +7887,22 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         (lifted, lifted_keys)
     }
 
+    fn standalone_lambda_is_handed(&self, lam: Cursor<'tu>) -> bool {
+        if !self.binds_in_progress.is_empty() {
+            return false;
+        }
+        let report = analyzer::without_notes(|| {
+            analyzer::callback_value_is_handed(
+                self.fn_cursor,
+                &self.parents,
+                lam,
+                self.sig.owner,
+                self.fx,
+            )
+        });
+        report.contract_error.is_some() || report.requirement.is_some()
+    }
+
     fn visit_lifted(
         &self,
         root: Cursor<'tu>,
@@ -7928,6 +7911,14 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         lifted_keys: &mut HashSet<CursorKey>,
     ) {
         if analyzer::is_capturing_call(n) && !self.binds_in_progress.contains(&n.key()) {
+            lifted_keys.extend(n.walk().into_iter().map(|c| c.key()));
+            lifted.push(n);
+            return;
+        }
+        if n.kind() == K::LAMBDA_EXPR
+            && !self.binds_in_progress.contains(&n.key())
+            && self.standalone_lambda_is_handed(n)
+        {
             lifted_keys.extend(n.walk().into_iter().map(|c| c.key()));
             lifted.push(n);
             return;
@@ -8377,6 +8368,113 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         None
     }
 
+    /// Whether `expr` performs only non-mutating, non-invalidating reads (field
+    /// projections, dereferences, const container accessors, or sequence
+    /// container accessors whose C++ overloads are non-const only because they
+    /// return `T&`). Mutating container methods (`emplace_back`, `push_back`,
+    /// `map::operator[]`, user non-const methods, assignments, external calls)
+    /// return `false` so `in_local_ref_init` cannot downgrade them to `CppRef`.
+    fn expr_is_pure_read_projection(expr: Cursor<'tu>, lifted_keys: &HashSet<CursorKey>) -> bool {
+        let mut stack = vec![expr];
+        while let Some(n) = stack.pop() {
+            if n.key() != expr.key() && lifted_keys.contains(&n.key()) {
+                continue;
+            }
+            match n.kind() {
+                K::LAMBDA_EXPR => continue,
+                K::CXX_DELETE_EXPR => return false,
+                K::BINARY_OPERATOR | K::COMPOUND_ASSIGN_OPERATOR => {
+                    let op = n.binary_operator_spelling();
+                    if matches!(
+                        op.as_str(),
+                        "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "|=" | "&=" | "^=" | "<<=" | ">>="
+                    ) {
+                        return false;
+                    }
+                }
+                K::UNARY_OPERATOR => {
+                    let op = n.unary_operator_spelling();
+                    if matches!(op.as_str(), "++" | "--") {
+                        return false;
+                    }
+                }
+                K::CALL_EXPR => {
+                    let Some(callee) = n.referenced() else {
+                        return false;
+                    };
+                    if !Self::is_pure_read_projection_callee(callee) {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+            for ch in n.children() {
+                stack.push(ch);
+            }
+        }
+        true
+    }
+
+    fn is_pure_read_projection_callee(callee: Cursor<'tu>) -> bool {
+        let cls = analyzer::owning_class(callee);
+        let name = callee.spelling();
+        if callee.kind() == K::CONSTRUCTOR {
+            return analyzer::decl_has_attr(cls, "gsl::Pointer")
+                || analyzer::decl_has_attr(cls, "rust::raw_ptr")
+                || analyzer::decl_has_attr(cls, "rust::weak");
+        }
+        if matches!(callee.kind(), K::CXX_METHOD | K::CONVERSION_FUNCTION)
+            && !callee.is_static_method()
+        {
+            let trusted_container = callee.is_in_system_header()
+                || cls.is_some_and(|c| c.is_in_system_header())
+                || analyzer::decl_has_attr(cls, "rust::container")
+                || analyzer::decl_has_attr(cls, "rust::box")
+                || analyzer::decl_has_attr(cls, "rust::rc")
+                || analyzer::decl_has_attr(cls, "gsl::Pointer")
+                || analyzer::decl_has_attr(cls, "rust::raw_ptr")
+                || analyzer::decl_has_attr(cls, "rust::weak")
+                || analyzer::decl_has_attr(cls, "rust::guard")
+                || cls.is_some_and(|c| {
+                    crate::chrome::is_projection_accessor(&analyzer::qualified_name(c), &name)
+                });
+            if callee.is_const_method() {
+                return trusted_container;
+            }
+            if !trusted_container {
+                return false;
+            }
+            if matches!(
+                name.as_str(),
+                "at" | "front" | "back" | "data" | "get" | "c_str" | "begin" | "end"
+                    | "rbegin" | "rend" | "cbegin" | "cend" | "find" | "lower_bound"
+                    | "upper_bound" | "equal_range" | "value" | "operator*" | "operator->"
+            ) {
+                return true;
+            }
+            if name == "operator[]" {
+                let is_map = cls.is_some_and(|c| {
+                    let cn = c.spelling();
+                    cn.ends_with("map") || cn.ends_with("Map")
+                });
+                return !is_map;
+            }
+            return false;
+        }
+        if callee.is_in_system_header() {
+            let qn = analyzer::qualified_name(callee);
+            if qn.starts_with("std::")
+                && matches!(
+                    name.as_str(),
+                    "get" | "data" | "begin" | "end" | "cbegin" | "cend" | "addressof" | "as_const"
+                )
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     fn build_thunk_components_inner(&mut self, expr: Cursor<'tu>) -> Result<Vec<ThunkParam>, String> {
         self.ensure_lambdas_translated(expr)?;
         if let Some(callee) = self.weak_resolution_across_call(expr) {
@@ -8393,7 +8491,14 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         }
         let escaping = {
             let env = &self.env;
-            analyzer::escaping_sources(expr, self.sig.owner, &self.parents, self.fx, &|u| env.contains_key(u))
+            analyzer::escaping_sources(
+                self.fn_cursor,
+                expr,
+                self.sig.owner,
+                &self.parents,
+                self.fx,
+                &|u| env.contains_key(u),
+            )
         };
 
         let mut used_bindings: Vec<(LocalBinding, String)> = Vec::new();
@@ -8426,16 +8531,22 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                     }
                 }
             }
-            let (sub_ti, sub_rust) = if analyzer::is_capturing_call(sub_node) {
+            let (sub_ti, sub_rust) =
+                if analyzer::is_capturing_call(sub_node) || sub_node.kind() == K::LAMBDA_EXPR {
+                let is_standalone_lambda = sub_node.kind() == K::LAMBDA_EXPR;
                 let mut ti = classify_type(sub_node.ty())?;
                 ti.category = TypeCategory::Record;
-                ti.bound_captures = Some(self.bind_capture_tuple(sub_node)?);
+                ti.bound_captures = Some(if is_standalone_lambda {
+                    self.lambda_capture_tuple(sub_node)
+                } else {
+                    self.bind_capture_tuple(sub_node)?
+                });
                 self.register_type(&ti);
                 // Only the outermost bind meets the boundary; a nested one
                 // contributes its captures to the enclosing tuple. A posting
                 // call's captures always cross to the target sequence.
                 let was_outermost = self.binds_in_progress.is_empty();
-                let posts = analyzer::is_args_to_target_call(sub_node);
+                let posts = !is_standalone_lambda && analyzer::is_args_to_target_call(sub_node);
                 if posts {
                     analyzer::note_assumption("contract:rust::args_to_target");
                 }
@@ -8876,7 +8987,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                         }
                         let by_ref = analyzer::strip_up(&self.parents, n)
                             .filter(|l| l.kind() == K::LAMBDA_EXPR)
-                            .is_some_and(|l| Self::lambda_captures_by_ref(l, r.ty()));
+                            .is_some_and(|l| analyzer::lambda_captures_decl_by_ref(l, r));
                         if by_ref && !analyzer::is_const_type(r.ty()) {
                             mutated_binding_usrs.insert(u.clone());
                             borrowed_scalar_usrs.insert(u);
@@ -8910,7 +9021,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                             found
                         };
                         let captured_mut_by_ref = enclosing_lam.is_some_and(|lam| {
-                            Self::lambda_captures_decl_by_ref(lam, r)
+                            analyzer::lambda_captures_decl_by_ref(lam, r)
                                 && !analyzer::is_const_type(r.ty())
                         });
                         if is_borrowed_scalar_here || captured_mut_by_ref {
@@ -9163,6 +9274,8 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         }
 
         let any_field_mutated = accessed_fields.values().any(|&(m, r, _)| m || r);
+        let is_pure_read_projection = self.in_local_ref_init
+            && Self::expr_is_pure_read_projection(expr, &lifted_keys);
         let mut_ret_mutates_this = self.in_mut_ret_thunk
             && (any_field_mutated
                 || has_scott_meyers_mut
@@ -9221,6 +9334,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                 } else if self.in_local_ref_init
                     && !mut_ret_mutates_this
                     && !(self.in_guard_local_init && any_field_mutated)
+                    && ((!any_field_mutated && !ext_call_mutates_this) || is_pure_read_projection)
                 {
                     let caller_expr = if self.in_return_expr {
                         "__oxid_this.as_const()".to_string()
@@ -9239,18 +9353,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                     && !ext_call_mutates_this
                     && !mut_ret_mutates_this
                     && accessed_fields.iter().filter(|(_, (m, r, _))| *m || *r).all(|(fname, _)| {
-                        self.sig.owner.is_some_and(|o| {
-                            let o_def = o.definition().unwrap_or(o);
-                            o_def
-                                .children()
-                                .into_iter()
-                                .chain(o_def.ty().canonical().fields())
-                                .any(|ch| {
-                                    ch.kind() == K::FIELD_DECL
-                                        && ch.spelling() == *fname
-                                        && analyzer::type_has_attr(ch.ty(), "rust::lock")
-                                })
-                        })
+                        self.sig.owner.is_some_and(|o| analyzer::class_has_lock_field(o, fname))
                     })
                 {
                     // A guard over a `mutable` lock member taken in a const
@@ -9423,7 +9526,8 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                         let is_mut_binding = !is_lifted_rval;
                         let is_deallocated = !b.usr.is_empty()
                             && crate::kernel::expr_deallocates_usr(self.fn_cursor, expr, &b.usr);
-                        if (self.in_local_ref_init || !is_mutated_binding)
+                        if (!is_mutated_binding
+                            || (self.in_local_ref_init && is_pure_read_projection))
                             && !self.in_mut_ret_thunk
                             && !is_lifted_rval
                             && !is_deallocated
@@ -9475,7 +9579,11 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                                 format!("p{idx}.into_raw()"),
                                 r_arg,
                             )
-                        } else if is_mutated_binding {
+                        } else if is_mutated_binding
+                            && !(self.in_local_ref_init
+                                && !self.in_mut_ret_thunk
+                                && is_pure_read_projection)
+                        {
                             (
                                 format!("CppMut<'a{idx}, {}>", ti.nominal_ty),
                                 format!("p{idx}.raw()"),
@@ -9497,14 +9605,20 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                                 format!("{r_arg}.into_owned()"),
                             )
                         } else if ti.is_borrowed_view
-                            && (!is_mutated_binding || self.in_local_ref_init || self.in_return_expr)
+                            && (!is_mutated_binding
+                                || (self.in_local_ref_init && is_pure_read_projection)
+                                || self.in_return_expr)
                         {
                             (
                                 format!("CppRef<'a{idx}, {}>", ti.nominal_ty),
                                 format!("p{idx}.raw()"),
                                 format!("{r_arg}.view_ref()"),
                             )
-                        } else if is_mutated_binding {
+                        } else if is_mutated_binding
+                            && !(self.in_local_ref_init
+                                && !self.in_mut_ret_thunk
+                                && is_pure_read_projection)
+                        {
                             (
                                 format!("CppMut<'a{idx}, {}>", ti.nominal_ty),
                                 format!("p{idx}.raw()"),
@@ -9602,8 +9716,13 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
             std::mem::replace(&mut self.lock_guards_for_result, prev_lock_guards);
         self.in_mut_ret_thunk = prev_mut_ret;
         let mut params = params?;
+        let expr_is_lifetimebound = {
+            let clean = analyzer::strip_implicit(expr);
+            clean.kind() == K::CALL_EXPR && analyzer::call_is_lifetimebound(clean)
+        };
         let self_contained_rec = ret_ti.category == TypeCategory::Record
             && !ret_ti.is_borrowed_view
+            && !expr_is_lifetimebound
             && analyzer::is_provably_self_contained_record(expr.ty());
         let scoped_rec_ret = matches!(
             ret_ti.category,
@@ -9679,7 +9798,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
             wrapper_p.push(format!("p{i}: {w_ty}"));
             forward_p.push(p.wrapper_to_raw.clone());
             if i > 0
-                && crate::kernel::is_kernel_mode()
+                && crate::kernel::is_c_mode()
                 && !w_ty.contains('\'')
                 && p.caller_rust_expr.contains("__oxidized_")
             {
@@ -9774,20 +9893,24 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
 
         // A lifetime no parameter pins would be inferred freely (and could
         // satisfy `'static`); pin it to the function's scope.
-        let turbofish = if is_lt_ret && (params.is_empty() || (bound_borrows && !params_carry_ret_lt)) {
+        let turbofish = if is_lt_ret
+            && !params_carry_ret_lt
+            && !crate::kernel::is_independent_ptr_load(expr)
+        {
             let is_process_scoped = analyzer::pointee_decl(expr.ty()).is_some_and(|d| {
                 analyzer::decl_has_attr(
                     Some(d.definition().unwrap_or(d)),
                     "rust::scoped_to(process)",
                 )
             }) || analyzer::strip_implicit(expr).kind() == K::STRING_LITERAL;
-            if is_process_scoped {
-                "::<'static>"
-            } else {
-                "::<'s>"
-            }
+            let ret_pin = if is_process_scoped { "'static" } else { "'s" };
+            let args: Vec<&str> = lts
+                .iter()
+                .map(|lt| if lt == "'a_ret" { ret_pin } else { "_" })
+                .collect();
+            format!("::<{}>", args.join(", "))
         } else {
-            ""
+            String::new()
         };
         Ok(self.with_result_checks(format!(
             "super::{}_ffi::call_{thunk_name}{turbofish}({})",
@@ -9877,7 +10000,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
             wrapper_p.push(format!("p{i}: {w_ty}"));
             forward_p.push(p.wrapper_to_raw.clone());
             if i > 0
-                && crate::kernel::is_kernel_mode()
+                && crate::kernel::is_c_mode()
                 && !w_ty.contains('\'')
                 && p.caller_rust_expr.contains("__oxidized_")
             {
@@ -9985,7 +10108,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
             wrapper_p.push(format!("p{i}: {w_ty}"));
             forward_p.push(p.wrapper_to_raw.clone());
             if i > 0
-                && crate::kernel::is_kernel_mode()
+                && crate::kernel::is_c_mode()
                 && !w_ty.contains('\'')
                 && p.caller_rust_expr.contains("__oxidized_")
             {
@@ -10479,36 +10602,18 @@ pub fn emit_oxid_runtime_mod() -> String {
     .to_string()
 }
 
-pub fn find_rustc_bin() -> String {
-    for cand in [
-        "../../third_party/rust-toolchain/bin/rustc",
-        "third_party/rust-toolchain/bin/rustc",
-    ] {
-        if Path::new(cand).exists() {
-            return cand.to_string();
-        }
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        for anc in exe.ancestors() {
-            let cand = anc.join("third_party/rust-toolchain/bin/rustc");
-            if cand.exists() {
-                return cand.to_string_lossy().into_owned();
-            }
-        }
-    }
-    "rustc".to_string()
-}
-
 static RUSTC_VERIFY_COUNTER: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
 pub fn verify_module_with_rustc_detailed(
+    config: &RunConfig,
     module_name: &str,
     rust_code: &str,
     ffi_code: &str,
-) -> Result<(bool, String), String> {
+) -> Result<(bool, String, String), String> {
     let seq = RUSTC_VERIFY_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp_dir = std::env::temp_dir().join(format!(
+    let base_dir = config.work_dir.clone().unwrap_or_else(std::env::temp_dir);
+    let tmp_dir = base_dir.join(format!(
         "oxid_verify_{}_{}_{}",
         std::process::id(),
         module_name,
@@ -10523,8 +10628,8 @@ pub fn verify_module_with_rustc_detailed(
     let lib_content = format!(
         "#![allow(non_snake_case, dead_code, unused_imports, unused_mut)]\n{runtime_mod}\npub mod {module_name};\n{ffi_code}\n"
     );
-    fs::write(&lib_path, lib_content).map_err(|e| e.to_string())?;
-    let rustc_bin = find_rustc_bin();
+    fs::write(&lib_path, &lib_content).map_err(|e| e.to_string())?;
+    let rustc_bin = config.resolve_rustc_bin();
     let output = std::process::Command::new(&rustc_bin)
         .args([
             "--edition=2024",
@@ -10536,10 +10641,10 @@ pub fn verify_module_with_rustc_detailed(
             rmeta_path.to_str().unwrap(),
         ])
         .output()
-        .map_err(|e| format!("Failed to invoke rustc: {e}"))?;
+        .map_err(|e| format!("Failed to invoke rustc ({}): {e}", rustc_bin.display()))?;
     let _ = fs::remove_dir_all(&tmp_dir);
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-    Ok((output.status.success(), stderr))
+    Ok((output.status.success(), stderr, lib_content))
 }
 
 fn extract_rustc_error_codes(stderr: &str) -> Vec<String> {
@@ -10559,7 +10664,11 @@ fn extract_rustc_error_codes(stderr: &str) -> Vec<String> {
     err_codes.into_iter().collect()
 }
 
-fn to_reports(funcs: &[analyzer::AnalyzedFunc<'_>], abs_path: &str) -> Vec<FunctionReport> {
+fn to_reports(
+    funcs: &[analyzer::AnalyzedFunc<'_>],
+    abs_path: &str,
+    sym_table: &FuncSymbolTable,
+) -> Vec<FunctionReport> {
     funcs
         .iter()
         .map(|f| {
@@ -10575,9 +10684,15 @@ fn to_reports(funcs: &[analyzer::AnalyzedFunc<'_>], abs_path: &str) -> Vec<Funct
                 .map(analyzer::lex_normpath)
                 .as_deref()
                 == Some(abs_path);
+            let usr = f.cursor.usr();
+            let rust_symbol = sym_table
+                .get(&usr)
+                .map(str::to_string)
+                .unwrap_or_else(|| sanitize_ident(&f.qname));
             FunctionReport {
                 name: f.qname.clone(),
-                usr: f.cursor.usr(),
+                usr,
+                rust_symbol,
                 line: f.cursor.location().line,
                 in_main_file,
                 assumptions: Vec::new(),
@@ -10755,22 +10870,23 @@ pub fn oxidize_file_per_function(
     tu: &TranslationUnit<'_>,
     abs_path: &str,
     module_name: &str,
+    config: &RunConfig,
 ) -> OxidationResult {
-    analyzer::take_assumptions();
-    let mut res = oxidize_file_per_function_inner(tu, abs_path, module_name);
-    finish_reports(&mut res);
-    res
+    crate::config::with_profile(config.profile, || {
+        analyzer::take_assumptions();
+        let mut res = oxidize_file_per_function_inner(tu, abs_path, module_name, config);
+        finish_reports(&mut res);
+        res
+    })
 }
 
 fn oxidize_file_per_function_inner(
     tu: &TranslationUnit<'_>,
     abs_path: &str,
     module_name: &str,
+    config: &RunConfig,
 ) -> OxidationResult {
     let abs_path = analyzer::lex_normpath(abs_path);
-    if crate::kernel::is_c_or_kernel_path(&abs_path) {
-        crate::kernel::set_kernel_mode(true);
-    }
     let errors = tu.error_diagnostics();
     if !errors.is_empty() {
         return OxidationResult {
@@ -10788,19 +10904,12 @@ fn oxidize_file_per_function_inner(
     let (inst_funcs, inst_to_tpl) =
         analyzer::collect_template_instantiations(tu, &abs_path, &funcs);
     let has_explicit_tpl_inst = analyzer::tu_has_explicit_template_instantiation(tu, &abs_path);
-    let fn_reports = to_reports(&funcs, &abs_path);
-    let mut seen_report_syms: HashMap<String, usize> = HashMap::new();
-    let mut sym_of: HashMap<String, String> = HashMap::new();
-    let mut tpl_qname_of: HashMap<String, String> = HashMap::new();
+    let mut sym_table = FuncSymbolTable::new();
     for f in funcs.iter().chain(inst_funcs.iter()) {
-        let base_sym = sanitize_ident(&f.qname);
-        let idx = *seen_report_syms
-            .entry(base_sym.clone())
-            .and_modify(|c| *c += 1)
-            .or_insert(0);
-        let sym = if idx == 0 { base_sym } else { format!("{base_sym}_{idx}") };
-        sym_of.insert(f.cursor.usr(), sym);
+        sym_table.intern(&f.cursor.usr(), &f.qname);
     }
+    let fn_reports = to_reports(&funcs, &abs_path, &sym_table);
+    let mut tpl_qname_of: HashMap<String, String> = HashMap::new();
     for f in &funcs {
         if analyzer::in_dependent_context(f.cursor) {
             tpl_qname_of.insert(f.cursor.usr(), f.qname.clone());
@@ -10863,7 +10972,7 @@ fn oxidize_file_per_function_inner(
             break;
         }
         let (sig_by_usr, ordered_sigs) =
-            match init_function_signatures(&active_funcs, module_name, &sym_of) {
+            match init_function_signatures(&active_funcs, module_name, &sym_table) {
             Ok(v) => v,
             Err(FnError { message, usr }) => {
                 excluded.insert(usr, format!("not_verified:unsupported_ast:{message}"));
@@ -10912,8 +11021,8 @@ fn oxidize_file_per_function_inner(
             first_rust_code = rust_code.clone();
         }
         rendered_usrs.extend(ordered_sigs.iter().map(|s| s.cursor.usr()));
-        match verify_module_with_rustc_detailed(module_name, &rust_code, &ffi_code) {
-            Ok((true, _)) => {
+        match verify_module_with_rustc_detailed(config, module_name, &rust_code, &ffi_code) {
+            Ok((true, _, _)) => {
                 // A function whose check rested on a contract this TU
                 // refuted leaves the module too, so that the clean run is
                 // over exactly the verified functions.
@@ -10924,8 +11033,13 @@ fn oxidize_file_per_function_inner(
                 }
                 excluded.extend(unresolved);
             }
-            Ok((false, stderr)) => {
-                let diagnostics = crate::diag::map_rustc_diagnostics(&stderr, module_name, &rust_code);
+            Ok((false, stderr, crate_root_src)) => {
+                let diagnostics = crate::diag::map_rustc_diagnostics(
+                    &stderr,
+                    module_name,
+                    &rust_code,
+                    &crate_root_src,
+                );
                 let named = name_diagnostics(&ordered_sigs, &diagnostics, &prefix);
                 all_diagnostics.extend(diagnostics);
                 if named.is_empty() {
@@ -10965,10 +11079,10 @@ fn oxidize_file_per_function_inner(
             if rendered_usrs.remove(inst_usr) {
                 rendered_usrs.insert(tpl_usr.clone());
             }
-            if let (Some(i_sym), Some(t_sym)) = (sym_of.get(inst_usr), sym_of.get(tpl_usr)) {
+            if let (Some(i_sym), Some(t_sym)) = (sym_table.get(inst_usr), sym_table.get(tpl_usr)) {
                 for d in &mut all_diagnostics {
-                    if &d.function == i_sym {
-                        d.function = t_sym.clone();
+                    if d.function == i_sym {
+                        d.function = t_sym.to_string();
                     }
                 }
             }
@@ -11115,6 +11229,8 @@ fn name_diagnostics(
         codes.sort();
         codes.dedup();
         let defect = own.iter().any(|d| !crate::diag::is_verdict(d));
+        let refutes_contract =
+            own.iter().any(|d| d.check.as_deref() == Some("callback_contract"));
         // A failure of the body's return check against its own
         // `rust::returns` declaration refutes that declaration for every
         // caller that relied on it.
@@ -11131,6 +11247,8 @@ fn name_diagnostics(
             sig.cursor.usr(),
             if defect {
                 format!("not_verified:translator_defect:{}", codes.join(","))
+            } else if refutes_contract {
+                format!("rejected:contract_mismatch:{}", codes.join(","))
             } else if refutes_returns {
                 format!("rejected:returns_refuted:{}", codes.join(","))
             } else if through_const_view {
@@ -11183,11 +11301,11 @@ pub struct FnError {
 fn init_function_signatures<'tu>(
     active_funcs: &[&analyzer::AnalyzedFunc<'tu>],
     module_name: &str,
-    sym_of: &HashMap<String, String>,
+    sym_table: &FuncSymbolTable,
 ) -> Result<(HashMap<String, OxidizedFuncSig<'tu>>, Vec<OxidizedFuncSig<'tu>>), FnError> {
     let mut sig_by_usr: HashMap<String, OxidizedFuncSig<'tu>> = HashMap::new();
     let mut ordered_sigs: Vec<OxidizedFuncSig<'tu>> = Vec::new();
-    let mut seen_symbols: HashMap<String, usize> = HashMap::new();
+    let mut fallback_table = sym_table.clone();
 
     for f in active_funcs {
         let c = f.cursor;
@@ -11240,18 +11358,11 @@ fn init_function_signatures<'tu>(
         }
 
         let u = c.usr();
-        let base_sym = if let Some(s) = sym_of.get(&u) {
-            format!("__oxidized_{module_name}_{s}")
-        } else {
-            format!("__oxidized_{module_name}_{}", sanitize_ident(&f.qname))
-        };
-        let count = seen_symbols.entry(base_sym.clone()).or_insert(0);
-        let rust_sym = if *count == 0 {
-            base_sym
-        } else {
-            format!("{base_sym}_{count}")
-        };
-        *count += 1;
+        let short_sym = sym_table
+            .get(&u)
+            .map(str::to_string)
+            .unwrap_or_else(|| fallback_table.intern(&u, &f.qname));
+        let rust_sym = format!("__oxidized_{module_name}_{short_sym}");
         let has_local_record_slots = get_body(c).is_some_and(|b| {
             b.walk().into_iter().any(|n| {
                 matches!(n.kind(), K::CXX_FOR_RANGE_STMT | K::UNEXPOSED_DECL)
@@ -11333,6 +11444,8 @@ impl NominalMarker {
 #[derive(Clone, Debug)]
 pub struct ContractFn {
     pub qname: String,
+    pub rust_symbol: String,
+    pub cpp_line: u32,
     pub type_name: String,
     /// Parameter index of each slot, in slot order.
     pub slots: Vec<usize>,
@@ -11351,7 +11464,9 @@ pub struct ContractFn {
 fn contract_graph<'tu>(
     ordered_sigs: &[OxidizedFuncSig<'tu>],
     fx: &analyzer::TuEffects,
+    module_name: &str,
 ) -> HashMap<String, ContractFn> {
+    let prefix = format!("__oxidized_{module_name}_");
     let mut graph: HashMap<String, ContractFn> = HashMap::new();
     for sig in ordered_sigs {
         let slots = analyzer::callback_slots(sig.cursor);
@@ -11400,9 +11515,24 @@ fn contract_graph<'tu>(
             leaf.push(bounds);
             edges.push(fwd);
         }
+        let short_sym = sig
+            .rust_symbol
+            .strip_prefix(&prefix)
+            .unwrap_or(&sig.rust_symbol)
+            .to_string();
         graph.insert(
             usr,
-            ContractFn { qname: sig.qname.clone(), type_name, slots, declared, leaf, edges, in_cycle: false },
+            ContractFn {
+                qname: sig.qname.clone(),
+                rust_symbol: short_sym,
+                cpp_line: sig.cursor.location().line,
+                type_name,
+                slots,
+                declared,
+                leaf,
+                edges,
+                in_cycle: false,
+            },
         );
     }
     // Cycles: a function that reaches itself through edges gets no impl.
@@ -11505,6 +11635,8 @@ fn render_contract_graph(graph: &HashMap<String, ContractFn>) -> Vec<String> {
         } else {
             format!(" where {}", where_clauses.join(", "))
         };
+        out.push(format!("    {} {}", crate::diag::OXID_FN_MARKER, f.rust_symbol));
+        out.push(format!("    {} {}", crate::diag::CPP_LINE_MARKER, f.cpp_line));
         out.push(format!(
             "    impl<{}> CanCall<{env}> for {}{where_part} {{ fn verify() {{ {} }} }}",
             header_bounds.join(", "),
@@ -11531,7 +11663,7 @@ fn render_functions_with_sigs<'tu>(
     let mut all_nominal_types = BTreeSet::new();
     let mut all_nominal_markers: BTreeMap<String, NominalMarker> = BTreeMap::new();
     let mut all_upcasts: BTreeSet<(String, String)> = BTreeSet::new();
-    let contracts = analyzer::without_notes(|| contract_graph(ordered_sigs, fx));
+    let contracts = analyzer::without_notes(|| contract_graph(ordered_sigs, fx, module_name));
 
     for (idx, sig) in ordered_sigs.iter().enumerate() {
         let sig_file = sig

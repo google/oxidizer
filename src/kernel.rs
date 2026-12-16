@@ -14,73 +14,22 @@
 
 //! C and Linux kernel analysis and translation rules.
 
-use std::cell::Cell;
 use std::collections::HashSet;
-use std::path::Path;
 
 use clang_sys::{Cursor, CursorKind as K, Type, TypeKind as TK};
 
 use crate::analyzer::{self, AnalyzedFunc};
+use crate::config;
 
-thread_local! {
-    static KERNEL_MODE: Cell<bool> = const { Cell::new(false) };
-}
-
-pub fn set_kernel_mode(enabled: bool) {
-    KERNEL_MODE.with(|m| m.set(enabled));
-}
-
+/// True only when the active profile is explicitly `AnalysisProfile::LinuxKernel`.
+/// Plain C files (`AnalysisProfile::C`) do NOT inherit kernel waivers.
 pub fn is_kernel_mode() -> bool {
-    KERNEL_MODE.with(|m| m.get())
+    config::active_profile().is_linux_kernel()
 }
 
-pub fn is_c_or_kernel_path(abs_path: &str) -> bool {
-    abs_path.ends_with(".c")
-}
-
-pub fn is_c_or_kernel_flags(raw_flags: &[String]) -> bool {
-    let mut i = 0;
-    while i < raw_flags.len() {
-        let a = raw_flags[i].as_str();
-        if a == "-D__KERNEL__" || a == "-D__ANDROID_COMMON_KERNEL__" {
-            return true;
-        }
-        if a == "-x" && raw_flags.get(i + 1).is_some_and(|v| v == "c") {
-            return true;
-        }
-        if let Some(std_val) = a.strip_prefix("-std=") {
-            if std_val.starts_with("gnu89")
-                || std_val.starts_with("gnu99")
-                || std_val.starts_with("gnu11")
-                || std_val.starts_with("gnu17")
-                || std_val.starts_with("gnu23")
-                || std_val.starts_with("c89")
-                || std_val.starts_with("c99")
-                || std_val.starts_with("c11")
-                || std_val.starts_with("c17")
-                || std_val.starts_with("c23")
-            {
-                return true;
-            }
-        }
-        i += 1;
-    }
-    false
-}
-
-pub const KERNEL_CONTRACT_HEADERS: &[&str] = &[
-    "../../tools/oxidizable/oxid_kernel_contracts.h",
-    "tools/oxidizable/oxid_kernel_contracts.h",
-];
-
-pub fn inject_contract_header(out: &mut Vec<String>) {
-    for cand in KERNEL_CONTRACT_HEADERS {
-        if Path::new(cand).exists() {
-            out.push("-include".to_string());
-            out.push((*cand).to_string());
-            break;
-        }
-    }
+/// True for both plain C and Linux kernel C translation units.
+pub fn is_c_mode() -> bool {
+    config::active_profile().is_c_language()
 }
 
 pub fn is_atomic_type(t: Type<'_>) -> bool {
@@ -150,13 +99,10 @@ pub fn is_sync_primitive_type(t: Type<'_>) -> bool {
     false
 }
 
-/// In C / Linux kernel translation units, subsystem state lives in file-scope
-/// or exported globals (`DEFINE_MUTEX`, slab caches, `jiffies`, `init_net`,
-/// per-CPU slots, `WARN_ON_ONCE` guards, lockdep keys, tracepoints) rather than
-/// C++ class instances. Treating these as safe static storage lets the shadow
-/// model verify pointer lifetimes, deallocations, and stack escapes inside the
-/// function body while still rejecting any store of a stack address into a
-/// static or global (`lhs_is_own_storage` remains false for statics).
+/// Under the `LinuxKernel` profile, subsystem state lives in file-scope or
+/// exported globals (`DEFINE_MUTEX`, slab caches, `jiffies`, `init_net`,
+/// per-CPU slots, `WARN_ON_ONCE` guards, lockdep keys, tracepoints).
+/// Under plain `C`, mutable globals remain rejected (fail-closed).
 pub fn is_safe_static_var(_v: Cursor<'_>) -> bool {
     is_kernel_mode()
 }
@@ -167,7 +113,7 @@ pub fn is_safe_static_var(_v: Cursor<'_>) -> bool {
 pub fn collect_reachable_header_inlines<'tu>(
     funcs: &[AnalyzedFunc<'tu>],
 ) -> Vec<AnalyzedFunc<'tu>> {
-    if !is_kernel_mode() {
+    if !is_c_mode() {
         return Vec::new();
     }
     let mut seen_usrs: HashSet<String> = funcs.iter().map(|f| f.cursor.usr()).collect();
@@ -280,22 +226,231 @@ fn is_ref_acquire_call(callee_name: &str) -> bool {
     )
 }
 
-fn body_acquires_ref_on_usr(fn_cursor: Cursor<'_>, target_usr: &str) -> bool {
-    fn_cursor.walk().into_iter().any(|n| {
-        if n.kind() != K::CALL_EXPR {
-            return false;
+fn is_unlink_call_name(name: &str) -> bool {
+    matches!(
+        name,
+        "list_del"
+            | "list_del_init"
+            | "list_del_rcu"
+            | "__list_del_entry"
+            | "hlist_del"
+            | "hlist_del_init"
+            | "hlist_del_rcu"
+            | "finish_wait"
+            | "remove_wait_queue"
+            | "__remove_wait_queue"
+            | "del_timer"
+            | "del_timer_sync"
+            | "timer_delete"
+            | "timer_delete_sync"
+            | "timer_shutdown_sync"
+    )
+}
+
+fn cursor_contains_key(root: Cursor<'_>, target: clang_sys::CursorKey) -> bool {
+    root.key() == target || root.children().into_iter().any(|ch| cursor_contains_key(ch, target))
+}
+
+fn find_cursor_path<'tu>(
+    root: Cursor<'tu>,
+    target: clang_sys::CursorKey,
+    path: &mut Vec<Cursor<'tu>>,
+) -> bool {
+    path.push(root);
+    if root.key() == target {
+        return true;
+    }
+    for ch in root.children() {
+        if find_cursor_path(ch, target, path) {
+            return true;
         }
-        let Some(callee) = n.referenced() else {
-            return false;
-        };
-        if !is_ref_acquire_call(&callee.spelling()) {
-            return false;
-        }
-        n.walk().into_iter().any(|sub| {
-            sub.kind() == K::DECL_REF_EXPR
-                && sub.referenced().is_some_and(|r| r.usr() == target_usr)
-        })
+    }
+    path.pop();
+    false
+}
+
+fn call_mentions_usr(call: Cursor<'_>, target_usr: &str) -> bool {
+    call.walk().into_iter().any(|sub| {
+        sub.kind() == K::DECL_REF_EXPR && sub.referenced().is_some_and(|r| r.usr() == target_usr)
     })
+}
+
+fn stmt_always_exits(stmt: Cursor<'_>) -> bool {
+    match stmt.kind() {
+        K::RETURN_STMT | K::GOTO_STMT => true,
+        K::COMPOUND_STMT => stmt.children().last().is_some_and(|last| stmt_always_exits(*last)),
+        K::IF_STMT => {
+            let ch = stmt.children();
+            ch.len() >= 3 && stmt_always_exits(ch[1]) && stmt_always_exits(ch[2])
+        }
+        K::LABEL_STMT => stmt.children().into_iter().any(stmt_always_exits),
+        _ => false,
+    }
+}
+
+/// Counts ref-acquire calls on `target_usr` that execute unconditionally when
+/// control passes through `stmt` (i.e., skipping conditional branches, loops,
+/// and short-circuiting RHS expressions, while recognizing the idiomatic guard
+/// `if (!refcount_inc_not_zero(...)) return;`).
+fn count_unconditional_acquires_in_stmt(stmt: Cursor<'_>, target_usr: &str) -> usize {
+    match stmt.kind() {
+        K::IF_STMT => {
+            let ch = stmt.children();
+            // `if (!ref_acquire(x)) return/goto;` acquires a reference along the
+            // fallthrough path.
+            if ch.len() == 2 && stmt_always_exits(ch[1]) {
+                let cond = analyzer::strip_implicit(ch[0]);
+                if cond.kind() == K::UNARY_OPERATOR {
+                    let inner_ch = cond.children();
+                    if inner_ch.len() == 1 {
+                        return count_unconditional_acquires_in_expr(inner_ch[0], target_usr);
+                    }
+                }
+            }
+            0
+        }
+        K::SWITCH_STMT | K::WHILE_STMT | K::FOR_STMT | K::DO_STMT => 0,
+        K::COMPOUND_STMT => {
+            let ch = stmt.children();
+            if ch.iter().any(|c| c.kind() == K::LABEL_STMT) {
+                return 0;
+            }
+            ch.into_iter().map(|c| count_unconditional_acquires_in_stmt(c, target_usr)).sum()
+        }
+        K::LABEL_STMT => 0,
+        _ => count_unconditional_acquires_in_expr(stmt, target_usr),
+    }
+}
+
+fn count_unconditional_acquires_in_expr(expr: Cursor<'_>, target_usr: &str) -> usize {
+    let clean = analyzer::strip_implicit(expr);
+    match clean.kind() {
+        K::CALL_EXPR => {
+            let own = usize::from(
+                clean
+                    .referenced()
+                    .is_some_and(|r| is_ref_acquire_call(&r.spelling()))
+                    && call_mentions_usr(clean, target_usr),
+            );
+            let from_args: usize = analyzer::call_args(clean)
+                .into_iter()
+                .map(|a| count_unconditional_acquires_in_expr(a, target_usr))
+                .sum();
+            own + from_args
+        }
+        K::CONDITIONAL_OPERATOR => {
+            clean.children().first().map_or(0, |c| count_unconditional_acquires_in_expr(*c, target_usr))
+        }
+        K::BINARY_OPERATOR => {
+            let ch = clean.children();
+            let op = clean.binary_operator_spelling();
+            if matches!(op.as_str(), "&&" | "||") {
+                ch.first().map_or(0, |lhs| count_unconditional_acquires_in_expr(*lhs, target_usr))
+            } else {
+                ch.into_iter().map(|c| count_unconditional_acquires_in_expr(c, target_usr)).sum()
+            }
+        }
+        K::IF_STMT | K::SWITCH_STMT | K::WHILE_STMT | K::FOR_STMT | K::DO_STMT | K::LAMBDA_EXPR => 0,
+        _ => clean.children().into_iter().map(|c| count_unconditional_acquires_in_expr(c, target_usr)).sum(),
+    }
+}
+
+fn stmt_has_label(stmt: Cursor<'_>) -> bool {
+    stmt.walk().into_iter().any(|n| n.kind() == K::LABEL_STMT)
+}
+
+fn is_ref_put_on_usr(call: Cursor<'_>, target_usr: &str) -> bool {
+    if call.kind() != K::CALL_EXPR {
+        return false;
+    }
+    let Some(callee) = call.referenced() else {
+        return false;
+    };
+    let Some((arg_idx, unconditional)) = dealloc_arg_index(&callee.spelling()) else {
+        return false;
+    };
+    if unconditional {
+        return false;
+    }
+    let args = analyzer::call_args(call);
+    let Some(&arg) = args.get(arg_idx) else {
+        return false;
+    };
+    let arg_clean = peel_c_arg(arg);
+    arg_clean.kind() == K::DECL_REF_EXPR
+        && arg_clean.referenced().is_some_and(|r| r.usr() == target_usr)
+}
+
+/// Counts non-exiting prior ref-puts on `target_usr` that may have executed on
+/// a path reaching `put_call`, ignoring puts inside early-return branches such
+/// as `if (err) { sock_put(sk); return; }`.
+fn count_may_precede_puts_in_stmt(stmt: Cursor<'_>, target_usr: &str, put_key: clang_sys::CursorKey) -> usize {
+    if stmt_always_exits(stmt) && !cursor_contains_key(stmt, put_key) {
+        return 0;
+    }
+    match stmt.kind() {
+        K::CALL_EXPR => {
+            if stmt.key() == put_key {
+                return 0;
+            }
+            usize::from(is_ref_put_on_usr(stmt, target_usr))
+        }
+        K::IF_STMT => {
+            let ch = stmt.children();
+            let cond_puts = ch.first().map_or(0, |c| count_may_precede_puts_in_stmt(*c, target_usr, put_key));
+            let then_puts = ch.get(1).map_or(0, |c| count_may_precede_puts_in_stmt(*c, target_usr, put_key));
+            let else_puts = ch.get(2).map_or(0, |c| count_may_precede_puts_in_stmt(*c, target_usr, put_key));
+            // On any single path, at most one of then/else executes.
+            cond_puts + then_puts.max(else_puts)
+        }
+        _ => stmt
+            .children()
+            .into_iter()
+            .map(|c| count_may_precede_puts_in_stmt(c, target_usr, put_key))
+            .sum(),
+    }
+}
+
+/// Returns true only when `put_call` is strictly dominated by more unconditional
+/// ref-acquires on `target_usr` than the maximum number of prior ref-puts on
+/// any path reaching `put_call` (with no intervening `goto` label that could
+/// skip an acquire).
+fn put_is_balanced_by_dominating_acquire(
+    fn_cursor: Cursor<'_>,
+    put_call: Cursor<'_>,
+    target_usr: &str,
+) -> bool {
+    let mut path = Vec::new();
+    if !find_cursor_path(fn_cursor, put_call.key(), &mut path) {
+        return false;
+    }
+    let mut dominating_acquires = 0usize;
+    let mut prior_puts = 0usize;
+    for win in path.windows(2) {
+        let parent = win[0];
+        let child_on_path = win[1];
+        if parent.kind() != K::COMPOUND_STMT {
+            continue;
+        }
+        let stmts = parent.children();
+        let Some(pos) = stmts.iter().position(|s| s.key() == child_on_path.key()) else {
+            continue;
+        };
+        // Any `LABEL_STMT` between a prior statement and `pos` means a `goto`
+        // could jump past the prior statement and reach `put_call` without
+        // executing that acquire.
+        let mut label_seen_after = stmt_has_label(stmts[pos]);
+        for s in stmts[..pos].iter().rev() {
+            prior_puts += count_may_precede_puts_in_stmt(*s, target_usr, put_call.key());
+            if !label_seen_after {
+                dominating_acquires += count_unconditional_acquires_in_stmt(*s, target_usr);
+            }
+            if stmt_has_label(*s) {
+                label_seen_after = true;
+            }
+        }
+    }
+    dominating_acquires > prior_puts
 }
 
 fn peel_c_arg(mut c: Cursor<'_>) -> Cursor<'_> {
@@ -347,15 +502,15 @@ pub fn expr_deallocates_usr(fn_cursor: Cursor<'_>, expr: Cursor<'_>, target_usr:
     if r.usr() != target_usr {
         return false;
     }
-    if !unconditional && body_acquires_ref_on_usr(fn_cursor, target_usr) {
+    if !unconditional && put_is_balanced_by_dominating_acquire(fn_cursor, clean, target_usr) {
         return false;
     }
     true
 }
 
-/// Whether any top-level call in `fn_cursor` deallocates `target_usr`, so a
-/// `const T*` binding passed to `kfree` is typed as move-only `CppMut` rather
-/// than `Copy` `CppPtr`.
+/// Whether any call in `fn_cursor` deallocates `target_usr`, so a `const T*`
+/// binding passed to `kfree` is typed as move-only `CppMut` rather than `Copy`
+/// `CppPtr`.
 pub fn fn_deallocates_usr(fn_cursor: Cursor<'_>, target_usr: &str) -> bool {
     if !is_kernel_mode() || target_usr.is_empty() {
         return false;
@@ -367,7 +522,8 @@ pub fn fn_deallocates_usr(fn_cursor: Cursor<'_>, target_usr: &str) -> bool {
 }
 
 /// Whether an external kernel function retains its pointer argument beyond the
-/// call (for example, registering a timer, work item, or RCU callback).
+/// call (registering a timer, work item, RCU callback, wait-queue entry, or
+/// intrusive list node).
 pub fn external_callee_retains_arg(callee: Cursor<'_>) -> bool {
     let name = callee.spelling();
     matches!(
@@ -388,41 +544,118 @@ pub fn external_callee_retains_arg(callee: Cursor<'_>) -> bool {
             | "add_timer_on"
             | "mod_timer"
             | "mod_timer_pending"
+            | "timer_setup"
+            | "init_timer_key"
             | "kthread_create_on_node"
             | "kthread_run"
+            | "list_add"
+            | "list_add_tail"
+            | "list_add_rcu"
+            | "list_add_tail_rcu"
+            | "hlist_add_head"
+            | "hlist_add_head_rcu"
+            | "add_wait_queue"
+            | "add_wait_queue_exclusive"
+            | "prepare_to_wait"
+            | "prepare_to_wait_exclusive"
+            | "netif_napi_add"
     )
 }
 
-/// Whether `fn_cursor` removes a stack list/wait node before returning, making
-/// a temporary `list_add(&local, ...)` + `list_del(&local)` pair call-scoped.
-pub fn body_unlinks_local(fn_cursor: Cursor<'_>, local_usr: &str) -> bool {
-    fn_cursor.walk().into_iter().any(|n| {
-        if n.kind() != K::CALL_EXPR {
-            return false;
+fn stmt_unconditionally_unlinks(stmt: Cursor<'_>, local_usr: &str) -> bool {
+    match stmt.kind() {
+        K::CALL_EXPR => {
+            stmt.referenced().is_some_and(|r| is_unlink_call_name(&r.spelling()))
+                && call_mentions_usr(stmt, local_usr)
         }
-        let Some(callee) = n.referenced() else {
-            return false;
+        K::LABEL_STMT => stmt.children().into_iter().any(|c| stmt_unconditionally_unlinks(c, local_usr)),
+        K::COMPOUND_STMT => stmt.children().into_iter().any(|c| stmt_unconditionally_unlinks(c, local_usr)),
+        K::IF_STMT | K::SWITCH_STMT | K::WHILE_STMT | K::FOR_STMT | K::DO_STMT => false,
+        _ => stmt.children().into_iter().any(|c| stmt_unconditionally_unlinks(c, local_usr)),
+    }
+}
+
+fn collect_label_names(stmt: Cursor<'_>, out: &mut HashSet<String>) {
+    for n in stmt.walk() {
+        if n.kind() == K::LABEL_STMT {
+            let name = n.spelling();
+            if !name.is_empty() {
+                out.insert(name);
+            }
+        }
+    }
+}
+
+/// Checks whether `stmt` contains a control-flow exit that can bypass a
+/// subsequent statement in the same enclosing block (`return`, an unenclosed
+/// `break`/`continue`, or a `goto` whose target label is not in `allowed_labels`).
+fn stmt_can_bypass_following(
+    stmt: Cursor<'_>,
+    loop_or_switch_depth: usize,
+    allowed_labels: &HashSet<String>,
+) -> bool {
+    match stmt.kind() {
+        K::RETURN_STMT => true,
+        K::BREAK_STMT => loop_or_switch_depth == 0,
+        K::CONTINUE_STMT => loop_or_switch_depth == 0,
+        K::GOTO_STMT => {
+            let target = stmt.referenced().map(|r| r.spelling()).unwrap_or_else(|| stmt.spelling());
+            target.is_empty() || !allowed_labels.contains(&target)
+        }
+        K::FOR_STMT | K::WHILE_STMT | K::DO_STMT | K::SWITCH_STMT => stmt
+            .children()
+            .into_iter()
+            .any(|c| stmt_can_bypass_following(c, loop_or_switch_depth + 1, allowed_labels)),
+        _ => stmt
+            .children()
+            .into_iter()
+            .any(|c| stmt_can_bypass_following(c, loop_or_switch_depth, allowed_labels)),
+    }
+}
+
+/// Whether `fn_cursor` unconditionally removes a stack list/wait/timer node
+/// after `add_call` on every exit path from `add_call`'s enclosing block,
+/// making a temporary `list_add(&local, ...)` + `list_del(&local)` pair
+/// call-scoped.
+pub fn body_unlinks_local(fn_cursor: Cursor<'_>, add_call: Cursor<'_>, local_usr: &str) -> bool {
+    let mut path = Vec::new();
+    if !find_cursor_path(fn_cursor, add_call.key(), &mut path) {
+        return false;
+    }
+    // Check from innermost enclosing `COMPOUND_STMT` outward.
+    for win in path.windows(2).rev() {
+        let parent = win[0];
+        let child_on_path = win[1];
+        if parent.kind() != K::COMPOUND_STMT {
+            continue;
+        }
+        let stmts = parent.children();
+        let Some(pos) = stmts.iter().position(|s| s.key() == child_on_path.key()) else {
+            continue;
         };
-        let name = callee.spelling();
-        if !matches!(
-            name.as_str(),
-            "list_del"
-                | "list_del_init"
-                | "list_del_rcu"
-                | "__list_del_entry"
-                | "hlist_del"
-                | "hlist_del_init"
-                | "hlist_del_rcu"
-                | "finish_wait"
-                | "remove_wait_queue"
-                | "__remove_wait_queue"
-        ) {
-            return false;
+        let Some(unlink_offset) = stmts[pos + 1..]
+            .iter()
+            .position(|s| stmt_unconditionally_unlinks(*s, local_usr))
+        else {
+            continue;
+        };
+        let unlink_pos = pos + 1 + unlink_offset;
+        // Labels defined inside `(pos + 1)..=unlink_pos` still fall through to
+        // (or land on) the unconditional unlink statement.
+        let mut allowed_labels = HashSet::new();
+        for s in &stmts[pos + 1..=unlink_pos] {
+            collect_label_names(*s, &mut allowed_labels);
         }
-        n.walk().into_iter().any(|sub| {
-            sub.kind() == K::DECL_REF_EXPR && sub.referenced().is_some_and(|r| r.usr() == local_usr)
-        })
-    })
+        // Reject if any statement in `pos..unlink_pos` can exit early and skip
+        // the unlink.
+        let can_bypass = stmts[pos..unlink_pos]
+            .iter()
+            .any(|s| stmt_can_bypass_following(*s, 0, &allowed_labels));
+        if !can_bypass {
+            return true;
+        }
+    }
+    false
 }
 
 /// Whether `expr` loads a pointer stored inside a struct field (`p->next`) or

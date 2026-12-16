@@ -738,13 +738,20 @@ impl<'tu> Cursor<'tu> {
                 match first.spelling.as_str() {
                     "GSL_POINTER" | "PA_GSL_POINTER" => return Some("gsl::Pointer".to_string()),
                     "GSL_OWNER" => return Some("gsl::Owner".to_string()),
-                    "LIFETIME_BOUND" => return Some("clang::lifetimebound".to_string()),
-                    "noescape" | "NOESCAPE" => return Some("clang::noescape".to_string()),
+                    "LIFETIME_BOUND" | "ABSL_ATTRIBUTE_LIFETIME_BOUND" => {
+                        return Some("clang::lifetimebound".to_string());
+                    }
+                    "noescape" | "NOESCAPE" | "ABSL_ATTRIBUTE_NOESCAPE" => {
+                        return Some("clang::noescape".to_string());
+                    }
                     _ => {}
                 }
             }
             if toks.iter().any(|t| t.spelling == "noescape") {
                 return Some("clang::noescape".to_string());
+            }
+            if toks.iter().any(|t| t.spelling == "lifetimebound") {
+                return Some("clang::lifetimebound".to_string());
             }
         }
         None

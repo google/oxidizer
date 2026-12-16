@@ -1,0 +1,994 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Standalone end-to-end integration tests for `oxidizer` covering soundness
+//! invariants, false-positive fixes, CLI flags, profiles, and libstdc++
+//! standard library contract headers.
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "oxidizer_itest_{}_{}_{}",
+            std::process::id(),
+            name,
+            id
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("create temp dir");
+        Self { path }
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+#[derive(Debug, Clone)]
+struct FnVerdict {
+    name: String,
+    rust_symbol: String,
+    verdict: String,
+    verification: String,
+    diag_codes: Vec<String>,
+}
+
+fn find_clang_resource_dir() -> Option<String> {
+    for bin in [
+        "clang-21",
+        "/usr/lib/llvm-21/bin/clang",
+        "clang",
+        "clang-20",
+        "clang-19",
+    ] {
+        if let Ok(out) = Command::new(bin).arg("-print-resource-dir").output() {
+            if out.status.success() {
+                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !s.is_empty() && Path::new(&s).exists() {
+                    return Some(s);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_report(json_text: &str) -> (Vec<String>, Vec<FnVerdict>) {
+    // Minimal parser tailored to oxidizer's deterministic JSON output format.
+    let mut clang_errors = Vec::new();
+    if let Some(start) = json_text.find("\"clang_errors\": [") {
+        let after = &json_text[start + "\"clang_errors\": [".len()..];
+        if let Some(end) = after.find(']') {
+            let inner = after[..end].trim();
+            if !inner.is_empty() {
+                clang_errors.push(inner.to_string());
+            }
+        }
+    }
+    let mut fns = Vec::new();
+    for line in json_text.lines() {
+        let t = line.trim();
+        if !t.starts_with("{\"name\": ") {
+            continue;
+        }
+        let get_str = |key: &str| -> String {
+            let pat = format!("\"{key}\": \"");
+            let Some(pos) = t.find(&pat) else {
+                return String::new();
+            };
+            let rest = &t[pos + pat.len()..];
+            let mut out = String::new();
+            let mut chars = rest.chars();
+            while let Some(c) = chars.next() {
+                if c == '"' {
+                    break;
+                }
+                if c == '\\' {
+                    if let Some(esc) = chars.next() {
+                        out.push(esc);
+                    }
+                } else {
+                    out.push(c);
+                }
+            }
+            out
+        };
+        let mut diag_codes = Vec::new();
+        if let Some(dpos) = t.find("\"diagnostics\": [") {
+            let after = &t[dpos..];
+            let mut scan = after;
+            while let Some(cpos) = scan.find("\"code\": \"") {
+                let rest = &scan[cpos + "\"code\": \"".len()..];
+                if let Some(q) = rest.find('"') {
+                    diag_codes.push(rest[..q].to_string());
+                    scan = &rest[q + 1..];
+                } else {
+                    break;
+                }
+            }
+        }
+        fns.push(FnVerdict {
+            name: get_str("name"),
+            rust_symbol: get_str("rust_symbol"),
+            verdict: get_str("verdict"),
+            verification: get_str("verification"),
+            diag_codes,
+        });
+    }
+    (clang_errors, fns)
+}
+
+fn run_oxidizer(
+    test_name: &str,
+    filename: &str,
+    source: &str,
+    own_args: &[&str],
+    clang_flags: &[&str],
+) -> (Vec<FnVerdict>, String) {
+    let dir = TempDir::new(test_name);
+    let src_path = dir.path.join(filename);
+    let report_path = dir.path.join("report.json");
+    let work_dir = dir.path.join("work");
+    let rust_path = dir.path.join("model.rs");
+    fs::write(&src_path, source).expect("write source");
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_oxidizer"));
+    cmd.arg(&src_path)
+        .arg("--report")
+        .arg(&report_path)
+        .arg("--emit-rust")
+        .arg(&rust_path)
+        .arg("--work-dir")
+        .arg(&work_dir);
+    for a in own_args {
+        cmd.arg(a);
+    }
+    cmd.arg("--");
+    for f in clang_flags {
+        cmd.arg(f);
+    }
+    if let Some(res_dir) = find_clang_resource_dir() {
+        cmd.arg("-resource-dir").arg(res_dir);
+    }
+
+    let output = cmd.output().expect("run oxidizer binary");
+    assert!(
+        output.status.success(),
+        "oxidizer failed for {test_name}:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report = fs::read_to_string(&report_path).expect("read report.json");
+    let (clang_errors, fns) = parse_report(&report);
+    assert!(
+        clang_errors.is_empty(),
+        "unexpected clang parse errors in {test_name}: {clang_errors:?}\nreport:\n{report}"
+    );
+    let rust_code = fs::read_to_string(&rust_path).unwrap_or_default();
+    (fns, rust_code)
+}
+
+fn by_name(fns: &[FnVerdict]) -> HashMap<String, FnVerdict> {
+    fns.iter().map(|f| (f.name.clone(), f.clone())).collect()
+}
+
+#[test]
+fn nominal_type_collision_prevented() {
+    let src = r#"
+#include <optional>
+#include <utility>
+
+template <typename T>
+struct [[clang::annotate("rust::owns_args")]] BoxedOpt {
+  T val;
+};
+
+struct [[clang::annotate("rust::fn_mut")]] Closure {};
+
+template <typename F, typename... Args>
+[[clang::annotate("rust::rc_clone")]] inline Closure Bind(F, Args&&...) {
+  return {};
+}
+
+void PostAsync(Closure cb [[clang::annotate("rust::requires(Send + 'static)")]]);
+
+void post_boxed_int(BoxedOpt<int> x) {
+  PostAsync(Bind([](BoxedOpt<int>) {}, std::move(x)));
+}
+
+void post_boxed_ptr(BoxedOpt<int*> x) {
+  PostAsync(Bind([](BoxedOpt<int*>) {}, std::move(x)));
+}
+
+void post_std_opt_int(std::optional<int> x) {
+  PostAsync(Bind([](std::optional<int>) {}, std::move(x)));
+}
+
+void post_std_opt_ptr(std::optional<int*> x) {
+  PostAsync(Bind([](std::optional<int*>) {}, std::move(x)));
+}
+
+void post_std_pair_int(std::pair<int, int> x) {
+  PostAsync(Bind([](std::pair<int, int>) {}, std::move(x)));
+}
+
+void post_std_pair_ptr(std::pair<int, int*> x) {
+  PostAsync(Bind([](std::pair<int, int*>) {}, std::move(x)));
+}
+"#;
+    let (fns, _) = run_oxidizer("nominal_collision", "nominal.cc", src, &[], &["-std=c++20"]);
+    let map = by_name(&fns);
+    assert_eq!(map["post_boxed_int"].verdict, "oxidizable");
+    assert_eq!(map["post_boxed_ptr"].verdict, "non_oxidizable");
+    assert!(map["post_boxed_ptr"].diag_codes.iter().any(|c| c == "E0277"));
+
+    assert_eq!(map["post_std_opt_int"].verdict, "oxidizable");
+    assert_eq!(map["post_std_opt_ptr"].verdict, "non_oxidizable");
+    assert!(map["post_std_opt_ptr"].diag_codes.iter().any(|c| c == "E0277"));
+
+    assert_eq!(map["post_std_pair_int"].verdict, "oxidizable");
+    assert_eq!(map["post_std_pair_ptr"].verdict, "non_oxidizable");
+    assert!(map["post_std_pair_ptr"].diag_codes.iter().any(|c| c == "E0277"));
+}
+
+#[test]
+fn local_ref_init_rejects_mutation_allows_pure_projection() {
+    let src = r#"
+#include <unordered_map>
+#include <vector>
+
+int param_vec_reads_ok(std::vector<int>& v) {
+  const int& a = v[0];
+  const int& b = v[1];
+  return a + b;
+}
+
+int local_vec_reads_ok() {
+  std::vector<int> v = {1, 2, 3};
+  const int& a = v[0];
+  const int& b = v[1];
+  return a + b;
+}
+
+int param_vec_emplace_uaf(std::vector<int>& v) {
+  const int& first = v[0];
+  const int& added = v.emplace_back(4);
+  return first + added;
+}
+
+int local_vec_emplace_uaf() {
+  std::vector<int> v = {1, 2, 3};
+  const int& first = v[0];
+  const int& added = v.emplace_back(4);
+  return first + added;
+}
+
+struct VecHolder {
+  std::vector<int> v_;
+
+  int member_reads_ok() {
+    const int& a = v_[0];
+    const int& b = v_[1];
+    return a + b;
+  }
+
+  int member_emplace_uaf() {
+    const int& first = v_[0];
+    const int& added = v_.emplace_back(4);
+    return first + added;
+  }
+};
+
+int map_subscript_mutates(std::unordered_map<int, int>& m) {
+  const int& a = m[1];
+  const int& b = m[2];
+  return a + b;
+}
+
+int map_at_reads_ok(std::unordered_map<int, int>& m) {
+  const int& a = m.at(1);
+  const int& b = m.at(2);
+  return a + b;
+}
+
+struct MutBox {
+  std::vector<int> v;
+  const int& push_and_ref(int x);
+};
+
+int user_mut_method_uaf(MutBox& b) {
+  const int& first = b.v[0];
+  const int& added = b.push_and_ref(1);
+  return first + added;
+}
+"#;
+    let (fns, _) = run_oxidizer("ref_init_mut", "ref_init.cc", src, &[], &["-std=c++20"]);
+    let map = by_name(&fns);
+    assert_eq!(map["param_vec_reads_ok"].verdict, "oxidizable");
+    assert_eq!(map["local_vec_reads_ok"].verdict, "oxidizable");
+    assert_eq!(map["VecHolder::member_reads_ok"].verdict, "oxidizable");
+    assert_eq!(map["map_at_reads_ok"].verdict, "oxidizable");
+
+    assert_eq!(map["param_vec_emplace_uaf"].verdict, "non_oxidizable");
+    assert_eq!(map["local_vec_emplace_uaf"].verdict, "non_oxidizable");
+    assert_eq!(map["VecHolder::member_emplace_uaf"].verdict, "non_oxidizable");
+    assert_eq!(map["map_subscript_mutates"].verdict, "non_oxidizable");
+    assert_eq!(map["user_mut_method_uaf"].verdict, "non_oxidizable");
+}
+
+#[test]
+fn unconstrained_output_lifetime_pinned_for_all_arities() {
+    let src = r#"
+struct [[clang::annotate("rust::fn_mut")]] Closure {};
+
+template <typename F, typename... Args>
+[[clang::annotate("rust::rc_clone")]] inline Closure Bind(F, Args&&...) {
+  return {};
+}
+
+void PostAsync(Closure cb [[clang::annotate("rust::requires('static)")]]);
+
+const int* get_ptr_0();
+const int* get_ptr_1(int id);
+
+void escape_0() {
+  const int* p = get_ptr_0();
+  PostAsync(Bind([](const int*) {}, p));
+}
+
+void escape_1(int id) {
+  const int* p = get_ptr_1(id);
+  PostAsync(Bind([](const int*) {}, p));
+}
+
+int local_use_1(int id) {
+  const int* p = get_ptr_1(id);
+  return *p;
+}
+"#;
+    let (fns, _) = run_oxidizer("unconstrained_lt", "lt.cc", src, &[], &["-std=c++20"]);
+    let map = by_name(&fns);
+    assert_eq!(map["escape_0"].verdict, "non_oxidizable");
+    assert_eq!(map["escape_1"].verdict, "non_oxidizable");
+    assert_eq!(map["local_use_1"].verdict, "oxidizable");
+}
+
+#[test]
+fn loop_continue_and_switch_lowering_soundness() {
+    let src = r#"
+#include <memory>
+#include <vector>
+
+bool clear_and_stop(std::vector<int>& v);
+void consume_uptr(std::unique_ptr<int> p);
+
+int for_continue_uaf(std::vector<int>& v) {
+  const int& r = v[0];
+  for (int i = 0; i < 2; v.clear()) {
+    if (i == 0) {
+      continue;
+    }
+  }
+  return r;
+}
+
+int do_while_continue_uaf(std::vector<int>& v) {
+  const int& r = v[0];
+  int i = 0;
+  do {
+    if (i == 0) {
+      continue;
+    }
+  } while (clear_and_stop(v));
+  return r;
+}
+
+int switch_continue_in_loop_ok(int n, int k) {
+  int sum = 0;
+  for (int i = 0; i < n; ++i) {
+    auto p = std::make_unique<int>(i);
+    switch (k) {
+      case 0:
+        continue;
+      case 1:
+        sum += 1;
+        break;
+      default:
+        sum += 2;
+        break;
+    }
+    consume_uptr(std::move(p));
+  }
+  return sum;
+}
+"#;
+    let (fns, _) = run_oxidizer("cfg_lowering", "cfg.cc", src, &[], &["-std=c++20"]);
+    let map = by_name(&fns);
+    assert_eq!(map["for_continue_uaf"].verdict, "non_oxidizable");
+    assert_eq!(map["do_while_continue_uaf"].verdict, "non_oxidizable");
+    assert_eq!(map["switch_continue_in_loop_ok"].verdict, "oxidizable");
+}
+
+#[test]
+fn standalone_lambda_escape_and_sync_stl_algorithms() {
+    let src = r#"
+#include <algorithm>
+#include <functional>
+#include <thread>
+#include <vector>
+
+void thread_ref_capture_bad() {
+  int local = 0;
+  std::thread t([&local]() { local = 1; });
+  t.detach();
+}
+
+void thread_stored_lambda_ref_bad() {
+  int local = 0;
+  auto lam = [&local]() { local = 1; };
+  std::thread t(lam);
+  t.detach();
+}
+
+std::function<void()> return_ref_lambda_bad() {
+  int local = 0;
+  return [&local]() { local = 1; };
+}
+
+void thread_val_capture_ok() {
+  int local = 42;
+  std::thread t([local]() { (void)local; });
+  t.detach();
+}
+
+std::function<void()> return_val_lambda_ok() {
+  int local = 42;
+  return [local]() { (void)local; };
+}
+
+void sort_with_ref_lambda_ok(std::vector<int>& v, int bias) {
+  std::sort(v.begin(), v.end(), [&](int a, int b) { return (a + bias) < (b + bias); });
+}
+
+int local_lambda_ok() {
+  std::vector<int> v = {1, 2, 3};
+  auto f = [&]() { return v[0]; };
+  int x = f();
+  v.clear();
+  return x;
+}
+
+int local_std_function_ok() {
+  int local = 0;
+  std::function<void()> f = [&local]() { local = 1; };
+  f();
+  return local;
+}
+
+int local_std_function_uaf_bad() {
+  std::vector<int> v = {1, 2, 3};
+  std::function<int()> f = [&v]() { return v[0]; };
+  v.clear();
+  return f();
+}
+"#;
+    let (fns, _) = run_oxidizer("standalone_lambda", "lam.cc", src, &[], &["-std=c++20"]);
+    let map = by_name(&fns);
+    assert_eq!(map["thread_ref_capture_bad"].verdict, "non_oxidizable");
+    assert_eq!(map["thread_stored_lambda_ref_bad"].verdict, "non_oxidizable");
+    assert_eq!(map["return_ref_lambda_bad"].verdict, "non_oxidizable");
+    assert_eq!(map["local_std_function_uaf_bad"].verdict, "non_oxidizable");
+
+    assert_eq!(map["thread_val_capture_ok"].verdict, "oxidizable");
+    assert_eq!(map["return_val_lambda_ok"].verdict, "oxidizable");
+    assert_eq!(map["sort_with_ref_lambda_ok"].verdict, "oxidizable");
+    assert_eq!(map["local_lambda_ok"].verdict, "oxidizable");
+    assert_eq!(map["local_std_function_ok"].verdict, "oxidizable");
+}
+
+#[test]
+fn void_pointer_mutability_and_move_precision() {
+    let src = r#"
+#include <memory>
+#include <utility>
+
+void touch_void([[clang::noescape]] void* p);
+void take_uptr(std::unique_ptr<int> p);
+
+struct Pair {
+  std::unique_ptr<int> a;
+  int b;
+};
+
+void take_pair(Pair p);
+
+struct Mover {
+  int x = 0;
+  void move(int v);
+  int get() const;
+};
+
+void pass_void_ptr_ok(void* p) {
+  touch_void(p);
+}
+
+void pass_int_ptr_as_void_ok(int* p) {
+  touch_void(p);
+}
+
+int move_field_ok(Pair p) {
+  take_uptr(std::move(p.a));
+  return p.b;
+}
+
+int method_named_move_ok(Mover m) {
+  m.move(1);
+  return m.get();
+}
+
+int move_whole_bad(Pair p) {
+  take_pair(std::move(p));
+  return p.b;
+}
+"#;
+    let (fns, _) = run_oxidizer("void_and_move", "vm.cc", src, &[], &["-std=c++20"]);
+    let map = by_name(&fns);
+    assert_eq!(map["pass_void_ptr_ok"].verdict, "oxidizable");
+    assert_eq!(map["pass_int_ptr_as_void_ok"].verdict, "oxidizable");
+    assert_eq!(map["move_field_ok"].verdict, "oxidizable");
+    assert_eq!(map["method_named_move_ok"].verdict, "oxidizable");
+    assert_eq!(map["move_whole_bad"].verdict, "non_oxidizable");
+    assert!(map["move_whole_bad"].diag_codes.iter().any(|c| c == "E0382"));
+}
+
+#[test]
+fn thread_safety_guarded_by_arrays_base_locks_and_requires() {
+    let src = r#"
+#define GUARDED_BY(x) __attribute__((guarded_by(x)))
+#define ABSL_GUARDED_BY(x) __attribute__((guarded_by(x)))
+#define REQUIRES(...) __attribute__((requires_capability(__VA_ARGS__)))
+
+class [[clang::annotate("rust::lock")]] Lock {};
+class [[clang::annotate("rust::lock_guard")]] AutoLock {
+ public:
+  explicit AutoLock(Lock& l);
+  ~AutoLock();
+ private:
+  Lock& lock_;
+};
+
+class [[clang::annotate("rust::lock_release")]] AutoUnlock {
+ public:
+  explicit AutoUnlock(Lock& l);
+  ~AutoUnlock();
+ private:
+  Lock& lock_;
+};
+
+void external_notify();
+
+class OwnLocked {
+ public:
+  int const_read_ok() const {
+    AutoLock g(lock_);
+    return counter_;
+  }
+
+  int const_unlock_reacquire_ok() const {
+    AutoLock g(lock_);
+    int x = counter_;
+    {
+      AutoUnlock u(lock_);
+      external_notify();
+    }
+    return x + counter_;
+  }
+
+  const int* const_ptr_escape_bad() const {
+    AutoLock g(lock_);
+    return &counter_;
+  }
+
+ private:
+  mutable Lock lock_;
+  int counter_ GUARDED_BY(lock_) = 0;
+};
+
+class BaseLocked {
+ protected:
+  mutable Lock lock_;
+};
+
+class DerivedLocked : public BaseLocked {
+ public:
+  int array_unlocked_bad() { return arr_[0]; }
+  int array_locked_ok() {
+    AutoLock g(lock_);
+    return arr_[0];
+  }
+
+  int const_method_mutable_lock_ok() const {
+    AutoLock g(lock_);
+    return arr_[0];
+  }
+
+  int prefix_unlocked_bad() { return prefix_val_; }
+  int prefix_locked_ok() {
+    AutoLock g(lock_);
+    return prefix_val_;
+  }
+
+  int helper_locked(int x) REQUIRES(lock_) { return arr_[0] + x; }
+  int helper_locked(int x, int y) { return x + y; }
+
+  int call_requires_ok() {
+    AutoLock g(lock_);
+    return helper_locked(1);
+  }
+
+  int call_requires_bad() { return helper_locked(1); }
+
+ private:
+  int arr_[4] GUARDED_BY(lock_) = {0, 0, 0, 0};
+  ABSL_GUARDED_BY(this->lock_) int prefix_val_ = 0;
+};
+"#;
+    let (fns, _) = run_oxidizer("thread_safety", "ts.cc", src, &[], &["-std=c++20"]);
+    let map = by_name(&fns);
+    assert_eq!(map["OwnLocked::const_read_ok"].verdict, "oxidizable");
+    assert_eq!(map["OwnLocked::const_unlock_reacquire_ok"].verdict, "oxidizable");
+    assert_eq!(map["OwnLocked::const_ptr_escape_bad"].verdict, "non_oxidizable");
+    assert!(
+        map["OwnLocked::const_ptr_escape_bad"]
+            .diag_codes
+            .iter()
+            .any(|c| c == "E0515"),
+        "expected E0515 on guarded pointer escape, got {:?}",
+        map["OwnLocked::const_ptr_escape_bad"].diag_codes
+    );
+    assert_eq!(map["DerivedLocked::array_unlocked_bad"].verdict, "non_oxidizable");
+    assert_eq!(map["DerivedLocked::array_locked_ok"].verdict, "oxidizable");
+    assert_eq!(map["DerivedLocked::const_method_mutable_lock_ok"].verdict, "oxidizable");
+    assert_eq!(map["DerivedLocked::prefix_unlocked_bad"].verdict, "non_oxidizable");
+    assert_eq!(map["DerivedLocked::prefix_locked_ok"].verdict, "oxidizable");
+    assert_eq!(map["DerivedLocked::call_requires_ok"].verdict, "oxidizable");
+    assert_eq!(map["DerivedLocked::call_requires_bad"].verdict, "non_oxidizable");
+}
+
+#[test]
+fn current_sequence_reassignment_and_returns_reach_this_and_lifetimebound() {
+    let src = r#"
+struct [[clang::annotate("rust::fn_mut")]] Closure {};
+template <typename T>
+struct [[clang::annotate("rust::weak")]] WeakPtr {};
+
+template <typename F, typename... Args>
+[[clang::annotate("rust::rc_clone")]] inline Closure Bind(F, Args&&...) {
+  return {};
+}
+
+struct TaskRunner {
+  [[clang::annotate("rust::current_sequence")]]
+  static TaskRunner* GetCurrentDefault();
+
+  void PostTask(
+      Closure cb [[clang::annotate("rust::runs_on_target_sequence")]]
+                 [[clang::annotate("rust::requires(Send + 'static)")]]);
+};
+
+void swap_runners(TaskRunner*& a, TaskRunner*& b);
+
+void post_same_seq_ok(WeakPtr<int> wp) {
+  TaskRunner* r = TaskRunner::GetCurrentDefault();
+  r->PostTask(Bind([](WeakPtr<int>) {}, wp));
+}
+
+void post_swapped_runner_bad(TaskRunner* bg, WeakPtr<int> wp) {
+  TaskRunner* r = TaskRunner::GetCurrentDefault();
+  swap_runners(r, bg);
+  r->PostTask(Bind([](WeakPtr<int>) {}, wp));
+}
+
+void post_aliased_runner_bad(TaskRunner* bg, WeakPtr<int> wp) {
+  TaskRunner* r = TaskRunner::GetCurrentDefault();
+  TaskRunner*& alias = r;
+  alias = bg;
+  r->PostTask(Bind([](WeakPtr<int>) {}, wp));
+}
+
+struct SneakyHolder {
+  int* ptr_;
+  int* sneaky_get() const {
+    int* p = nullptr;
+    p = ptr_;
+    return p;
+  }
+};
+
+void mutate_through_const_view_bad(const SneakyHolder& h) {
+  int* p = h.sneaky_get();
+  *p = 7;
+}
+
+struct OwnedView {
+  int val = 0;
+  ~OwnedView();
+  int read() const { return val; }
+};
+
+struct ViewOwner {
+  OwnedView borrow() const [[clang::lifetimebound]];
+  void clear();
+};
+
+OwnedView pick_view(const ViewOwner& o [[clang::lifetimebound]], int tag);
+
+int lifetimebound_uaf_bad(ViewOwner& o) {
+  OwnedView v = o.borrow();
+  o.clear();
+  return v.read();
+}
+
+int lifetimebound_param_uaf_bad(ViewOwner& o) {
+  OwnedView v = pick_view(o, 1);
+  o.clear();
+  return v.read();
+}
+
+int lifetimebound_ok(ViewOwner& o) {
+  OwnedView v = o.borrow();
+  int x = v.read();
+  o.clear();
+  return x;
+}
+"#;
+    let (fns, _) = run_oxidizer("seq_this_lb", "stl.cc", src, &[], &["-std=c++20"]);
+    let map = by_name(&fns);
+    assert_eq!(map["post_same_seq_ok"].verdict, "oxidizable");
+    assert_eq!(map["post_swapped_runner_bad"].verdict, "non_oxidizable");
+    assert_eq!(map["post_aliased_runner_bad"].verdict, "non_oxidizable");
+    assert_eq!(map["mutate_through_const_view_bad"].verdict, "non_oxidizable");
+    assert_eq!(map["lifetimebound_uaf_bad"].verdict, "non_oxidizable");
+    assert_eq!(map["lifetimebound_param_uaf_bad"].verdict, "non_oxidizable");
+    assert_eq!(map["lifetimebound_ok"].verdict, "oxidizable");
+}
+
+#[test]
+fn symbol_dedup_and_can_call_isolation() {
+    let src = r#"
+#include <vector>
+
+int dup_sym(int a) { return a + 1; }
+
+int dup_sym(std::vector<int>& v, int) {
+  const int& r = v[0];
+  v.clear();
+  return r;
+}
+
+int dup_sym_1(int a) { return a + 2; }
+
+struct [[clang::annotate("rust::fn_mut")]] Closure {};
+void PostAsync(Closure cb [[clang::annotate("rust::requires(Send + 'static)")]]);
+
+void bad_contract(Closure cb [[clang::annotate("rust::requires()")]]) {
+  PostAsync(std::move(cb));
+}
+
+int sibling_ok(int x) { return x * 2; }
+"#;
+    let (fns, _) = run_oxidizer("sym_and_cancall", "sc.cc", src, &[], &["-std=c++20"]);
+    let syms: std::collections::HashSet<&str> =
+        fns.iter().map(|f| f.rust_symbol.as_str()).collect();
+    assert_eq!(syms.len(), fns.len(), "rust symbols must be injective: {fns:?}");
+
+    let dup_entries: Vec<&FnVerdict> = fns.iter().filter(|f| f.name == "dup_sym").collect();
+    assert_eq!(dup_entries.len(), 2);
+    assert_eq!(dup_entries[0].verdict, "oxidizable");
+    assert_eq!(dup_entries[1].verdict, "non_oxidizable");
+    assert!(!dup_entries[1].diag_codes.is_empty());
+
+    let map = by_name(&fns);
+    assert_eq!(map["dup_sym_1"].verdict, "oxidizable");
+    assert_eq!(map["bad_contract"].verdict, "non_oxidizable");
+    assert!(
+        map["bad_contract"].verification.starts_with("rejected:contract_mismatch:"),
+        "expected contract_mismatch, got {:?}",
+        map["bad_contract"]
+    );
+    assert_eq!(map["sibling_ok"].verdict, "oxidizable");
+}
+
+#[test]
+fn plain_c_stays_fail_closed_and_linux_kernel_refcount_unlink_sound() {
+    let plain_c_src = r#"
+int g_counter = 0;
+void ext_sink(int* p);
+
+void mutates_global(void) {
+  g_counter += 1;
+}
+
+void leaks_stack(void) {
+  int local = 42;
+  ext_sink(&local);
+}
+
+int pure_c_ok(int a, int b) {
+  return a + b;
+}
+"#;
+    let (c_fns, _) = run_oxidizer("plain_c", "plain.c", plain_c_src, &[], &["-std=c11"]);
+    let cmap = by_name(&c_fns);
+    assert_eq!(cmap["mutates_global"].verdict, "unknown");
+    assert_eq!(cmap["leaks_stack"].verdict, "non_oxidizable");
+    assert_eq!(cmap["pure_c_ok"].verdict, "oxidizable");
+
+    let kernel_src = r#"
+struct sock { int len; };
+struct list_head { struct list_head *next, *prev; };
+
+void sock_hold(struct sock *sk);
+void sock_put(struct sock *sk);
+void list_add(struct list_head *n, struct list_head *head);
+void list_del(struct list_head *entry);
+
+struct list_head g_head;
+
+int conditional_hold_uaf(struct sock *sk, int cond) {
+  if (cond) {
+    sock_hold(sk);
+  }
+  sock_put(sk);
+  return sk->len;
+}
+
+int double_put_uaf(struct sock *sk) {
+  sock_hold(sk);
+  sock_put(sk);
+  sock_put(sk);
+  return sk->len;
+}
+
+int balanced_hold_ok(struct sock *sk) {
+  sock_hold(sk);
+  sock_put(sk);
+  return sk->len;
+}
+
+int balanced_early_exit_ok(struct sock *sk, int err) {
+  sock_hold(sk);
+  if (err) {
+    sock_put(sk);
+    return -1;
+  }
+  sock_put(sk);
+  return sk->len;
+}
+
+void list_add_no_del_bad(void) {
+  struct list_head local;
+  list_add(&local, &g_head);
+}
+
+void list_add_early_return_bad(int err) {
+  struct list_head local;
+  list_add(&local, &g_head);
+  if (err) {
+    return;
+  }
+  list_del(&local);
+}
+
+void list_add_del_ok(void) {
+  struct list_head local;
+  list_add(&local, &g_head);
+  list_del(&local);
+}
+"#;
+    let (k_fns, _) = run_oxidizer(
+        "linux_kernel",
+        "kern.c",
+        kernel_src,
+        &["--profile=linux-kernel"],
+        &["-std=gnu11"],
+    );
+    let kmap = by_name(&k_fns);
+    assert_eq!(kmap["conditional_hold_uaf"].verdict, "non_oxidizable");
+    assert_eq!(kmap["double_put_uaf"].verdict, "non_oxidizable");
+    assert_eq!(kmap["balanced_hold_ok"].verdict, "oxidizable");
+    assert_eq!(kmap["balanced_early_exit_ok"].verdict, "oxidizable");
+    assert_eq!(kmap["list_add_no_del_bad"].verdict, "non_oxidizable");
+    assert_eq!(kmap["list_add_early_return_bad"].verdict, "non_oxidizable");
+    assert_eq!(kmap["list_add_del_ok"].verdict, "oxidizable");
+}
+
+#[test]
+fn cli_honors_rustc_flag_and_testdata_cpp17_matches_golden() {
+    let dir = TempDir::new("cli_flags");
+    let src_path = dir.path.join("simple.cc");
+    let report_path = dir.path.join("report.json");
+    fs::write(&src_path, "int add(int a, int b) { return a + b; }\n").unwrap();
+
+    // Passing a bogus --rustc must actually attempt to invoke it and mark
+    // functions unknown/rustc_error rather than silently ignoring --rustc.
+    let out = Command::new(env!("CARGO_BIN_EXE_oxidizer"))
+        .arg(&src_path)
+        .arg("--report")
+        .arg(&report_path)
+        .arg("--rustc")
+        .arg("/nonexistent/path/to/rustc")
+        .output()
+        .expect("run oxidizer");
+    assert!(out.status.success());
+    let report = fs::read_to_string(&report_path).unwrap();
+    let (_, fns) = parse_report(&report);
+    assert_eq!(fns.len(), 1);
+    assert_eq!(fns[0].verdict, "unknown");
+    assert!(
+        fns[0].verification.contains("rustc_error"),
+        "expected rustc_error when --rustc is invalid, got {:?}",
+        fns[0]
+    );
+
+    // Run against the checked-in standalone testdata fixture and verify all
+    // verdicts match testdata/VERDICTS.golden.
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let fixture = manifest_dir.join("testdata/cpp17_control_flow_and_bindings.cc");
+    let fixture_report = dir.path.join("cpp17.json");
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_oxidizer"));
+    cmd.arg(&fixture)
+        .arg("--report")
+        .arg(&fixture_report)
+        .arg("--work-dir")
+        .arg(dir.path.join("cpp17_work"))
+        .arg("--")
+        .arg("-std=c++20");
+    if let Some(res_dir) = find_clang_resource_dir() {
+        cmd.arg("-resource-dir").arg(res_dir);
+    }
+    let res = cmd.output().expect("run oxidizer on testdata");
+    assert!(res.status.success());
+    let rep_text = fs::read_to_string(&fixture_report).unwrap();
+    let (errs, fns) = parse_report(&rep_text);
+    assert!(errs.is_empty(), "clang errors: {errs:?}");
+    let map = by_name(&fns);
+    assert_eq!(fns.len(), 9);
+    assert_eq!(
+        map["oxidizable_testdata::BindingHolder::RejectBindingHeldAcrossClear"].verdict,
+        "non_oxidizable"
+    );
+    assert!(
+        map["oxidizable_testdata::BindingHolder::RejectBindingHeldAcrossClear"]
+            .diag_codes
+            .iter()
+            .any(|c| c == "E0502")
+    );
+    let oxidizable_count = fns.iter().filter(|f| f.verdict == "oxidizable").count();
+    assert_eq!(oxidizable_count, 8);
+}

@@ -19,6 +19,7 @@
 use std::collections::BTreeMap;
 
 pub const CPP_LINE_MARKER: &str = "// @cpp:";
+pub const OXID_FN_MARKER: &str = "// @oxid_fn:";
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Json {
@@ -272,6 +273,10 @@ fn build_line_map(rust_code: &str, module_name: &str) -> LineMap {
         let t = line.trim_start();
         if let Some(rest) = t.strip_prefix(CPP_LINE_MARKER) {
             cur_cpp = rest.trim().parse().ok();
+        } else if let Some(rest) = t.strip_prefix(OXID_FN_MARKER) {
+            let sym = rest.trim();
+            cur_fn = sym.strip_prefix(&fn_prefix).unwrap_or(sym).to_string();
+            cur_cpp = None;
         } else if let Some(rest) = t.strip_prefix("pub fn ") {
             let sym: String =
                 rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
@@ -288,9 +293,21 @@ pub fn map_rustc_diagnostics(
     stderr: &str,
     module_name: &str,
     rust_code: &str,
+    crate_root_code: &str,
 ) -> Vec<CppDiagnostic> {
-    let map = build_line_map(rust_code, module_name);
-    let target_suffix = format!("/{module_name}.rs");
+    let mod_map = build_line_map(rust_code, module_name);
+    let root_map = build_line_map(crate_root_code, module_name);
+    let mod_suffix = format!("/{module_name}.rs");
+    let root_suffix = "/__oxid_crate_root.rs";
+    let lookup_file = |file_name: &str| -> Option<(&LineMap, bool)> {
+        if file_name.ends_with(&mod_suffix) || file_name == format!("{module_name}.rs") {
+            Some((&mod_map, false))
+        } else if file_name.ends_with(root_suffix) || file_name == "__oxid_crate_root.rs" {
+            Some((&root_map, true))
+        } else {
+            None
+        }
+    };
     let mut out = Vec::new();
     for line in stderr.lines() {
         let Some(d) = parse_json(line.trim()) else {
@@ -308,27 +325,32 @@ pub fn map_rustc_diagnostics(
             None => continue,
         };
         let mut primary = None;
+        let mut primary_in_root = false;
         let mut secondary = Vec::new();
         let mut function = String::new();
         let spans = d.get("spans").map(Json::as_arr).unwrap_or(&[]);
         for sp in spans {
-            if !sp
-                .get("file_name")
-                .and_then(Json::as_str)
-                .is_some_and(|f| f.ends_with(&target_suffix))
-            {
+            let Some(file_name) = sp.get("file_name").and_then(Json::as_str) else {
                 continue;
-            }
+            };
+            let Some((map, in_root)) = lookup_file(file_name) else {
+                continue;
+            };
             let Some(rl) = sp.get("line_start").and_then(Json::as_u32) else {
                 continue;
             };
             let idx = (rl as usize).min(map.cpp.len() - 1);
+            let mapped_fn = &map.func[idx];
+            if in_root && mapped_fn.is_empty() {
+                continue;
+            }
             let span = CppSpan {
                 cpp_line: map.cpp[idx],
                 label: sp.get("label").and_then(Json::as_str).unwrap_or("").to_string(),
             };
             if sp.get("is_primary").and_then(Json::as_bool) == Some(true) && primary.is_none() {
-                function = map.func[idx].clone();
+                function = mapped_fn.clone();
+                primary_in_root = in_root;
                 primary = Some(span);
             } else {
                 secondary.push(span);
@@ -340,13 +362,12 @@ pub fn map_rustc_diagnostics(
         let children = d.get("children").map(Json::as_arr).unwrap_or(&[]);
         for ch in children {
             for sp in ch.get("spans").map(Json::as_arr).unwrap_or(&[]) {
-                if !sp
-                    .get("file_name")
-                    .and_then(Json::as_str)
-                    .is_some_and(|f| f.ends_with(&target_suffix))
-                {
+                let Some(file_name) = sp.get("file_name").and_then(Json::as_str) else {
                     continue;
-                }
+                };
+                let Some((map, _)) = lookup_file(file_name) else {
+                    continue;
+                };
                 let Some(rl) = sp.get("line_start").and_then(Json::as_u32) else {
                     continue;
                 };
@@ -365,13 +386,16 @@ pub fn map_rustc_diagnostics(
                 }
             }
         }
-        let check = children
+        let mut check = children
             .iter()
             .filter_map(|c| c.get("message").and_then(Json::as_str))
             .find_map(|m| {
                 let rest = m.strip_prefix("required by a bound in `")?;
                 Some(rest.split('`').next()?.rsplit("::").next()?.to_string())
             });
+        if primary_in_root {
+            check = Some("callback_contract".to_string());
+        }
         out.push(CppDiagnostic {
             code,
             message: message.to_string(),
@@ -387,8 +411,8 @@ pub fn map_rustc_diagnostics(
 /// Borrow, move and lifetime errors: the solver's verdict on the encoding.
 /// `lifetime` stands for the code-less region error.
 const VERDICT_CODES: &[&str] = &[
-    "E0133", "E0373", "E0381", "E0382", "E0499", "E0502", "E0503", "E0505", "E0506", "E0515",
-    "E0521", "E0596", "E0597", "E0713", "E0716", "lifetime",
+    "E0133", "E0310", "E0373", "E0381", "E0382", "E0499", "E0502", "E0503", "E0505", "E0506",
+    "E0515", "E0521", "E0596", "E0597", "E0713", "E0716", "lifetime",
 ];
 
 /// Wrapper types whose `E0308` mismatches come from contract encodings
@@ -433,8 +457,11 @@ pub fn is_verdict(d: &CppDiagnostic) -> bool {
         return true;
     }
     // A mutation through the shared view a const method's `T*` result is
-    // (`CppPtr::reborrow` under the bound no type satisfies).
-    if d.code == "E0277" && d.message.contains("CppMutableThroughConstView") {
+    // (`CppPtr::reborrow` under the bound no type satisfies), or a callback
+    // contract trait bound (`CanCall<...>`).
+    if d.code == "E0277"
+        && (d.message.contains("CppMutableThroughConstView") || d.message.contains("CanCall<"))
+    {
         return true;
     }
     if d.code == "E0308" {
@@ -458,5 +485,29 @@ pub fn is_verdict(d: &CppDiagnostic) -> bool {
         return is_view_into_exclusive_slot(d);
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_can_call_error_in_crate_root_to_function() {
+        let root_src = "\
+pub mod demo;
+pub mod demo_ffi {
+    // @oxid_fn:bad_contract
+    // @cpp:42
+    impl<C0> CanCall<(C0,)> for Fn_bad_contract { fn verify() { __leaf_0::<C0>(); } }
+}
+";
+        let stderr = r#"{"level":"error","message":"`C0` cannot be sent between threads safely","code":{"code":"E0277"},"spans":[{"file_name":"/tmp/x/__oxid_crate_root.rs","line_start":5,"is_primary":true,"label":"`C0` cannot be sent"}],"children":[]}"#;
+        let diags = map_rustc_diagnostics(stderr, "demo", "", root_src);
+        assert_eq!(diags.len(), 1);
+        assert_eq!(diags[0].function, "bad_contract");
+        assert_eq!(diags[0].primary.cpp_line, Some(42));
+        assert_eq!(diags[0].check.as_deref(), Some("callback_contract"));
+        assert!(is_verdict(&diags[0]));
+    }
 }
 
