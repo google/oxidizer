@@ -10872,7 +10872,7 @@ pub fn oxidize_file_per_function(
     module_name: &str,
     config: &RunConfig,
 ) -> OxidationResult {
-    crate::config::with_profile(config.profile, || {
+    crate::config::with_run_config(config, || {
         analyzer::take_assumptions();
         let mut res = oxidize_file_per_function_inner(tu, abs_path, module_name, config);
         finish_reports(&mut res);

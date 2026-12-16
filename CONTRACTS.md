@@ -7,9 +7,11 @@ unit boundaries.
 
 Bundled headers (`oxid_std_contracts.h` for C++ libc++/libstdc++,
 `oxid_chrome_contracts.h` for Chromium/Abseil/Blink/Oilpan, and
-`oxid_kernel_contracts.h` for `--profile=linux-kernel`) are pre-included
-automatically unless `--no-default-contracts` is passed. Custom headers can be
-added via `--contracts <path>`.
+`oxid_kernel_contracts.h` for `--profile=linux-kernel`) and built-in
+out-of-line contracts for core Chromium library APIs (`src/chrome.rs`, covering
+type, method, parameter, enum-trait, lock, and Mojo `*Proxy` callback rules)
+are active automatically under `--profile=cpp` unless `--no-default-contracts`
+is passed. Custom headers can be added via `--contracts <path>`.
 
 ## Ownership, Views, and Containers
 

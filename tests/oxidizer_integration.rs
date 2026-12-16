@@ -992,3 +992,283 @@ fn cli_honors_rustc_flag_and_testdata_cpp17_matches_golden() {
     let oxidizable_count = fns.iter().filter(|f| f.verdict == "oxidizable").count();
     assert_eq!(oxidizable_count, 8);
 }
+
+#[test]
+fn out_of_line_chrome_contracts_work_on_unannotated_headers() {
+    let dir = TempDir::new("chrome_out_of_line");
+    let mojom_header = dir.path.join("service.mojom.h");
+    fs::write(
+        &mojom_header,
+        r#"
+#pragma once
+namespace base {
+template <typename Sig>
+class OnceCallback;
+template <typename R, typename... Args>
+class OnceCallback<R(Args...)> {};
+using OnceClosure = OnceCallback<void()>;
+}
+
+namespace demo::mojom {
+class Service {
+ public:
+  using PingCallback = base::OnceCallback<void()>;
+  virtual void Ping(PingCallback callback) = 0;
+};
+
+class ServiceProxy : public Service {
+ public:
+  void Ping(PingCallback callback) final;
+};
+}  // namespace demo::mojom
+"#,
+    )
+    .unwrap();
+
+    let src = r#"
+#include <string>
+#include <string_view>
+#include <tuple>
+#include <utility>
+#include "service.mojom.h"
+
+#define GUARDED_BY(x) __attribute__((guarded_by(x)))
+
+template <class T>
+class scoped_refptr {
+ public:
+  T* get() const;
+  T* operator->() const;
+};
+
+namespace partition_alloc::internal {
+enum class RawPtrTraits : unsigned {
+  kEmpty = 0,
+  kMayDangle = (1 << 0),
+};
+}  // namespace partition_alloc::internal
+
+namespace base {
+using partition_alloc::internal::RawPtrTraits;
+
+template <typename T, RawPtrTraits Traits = RawPtrTraits::kEmpty>
+class raw_ptr {
+ public:
+  T* operator->() const;
+  T* get() const;
+};
+
+class Location {};
+class TimeDelta {};
+
+template <typename T>
+class WeakPtr {
+ public:
+  T* get() const;
+};
+
+template <typename F, typename... Args>
+inline OnceCallback<void()> BindOnce(F&&, Args&&...) {
+  return {};
+}
+
+class Lock {
+ public:
+  void Acquire();
+  void Release();
+};
+
+namespace internal {
+template <class LockType>
+class BasicAutoLock {
+ public:
+  explicit BasicAutoLock(LockType& lock);
+  ~BasicAutoLock();
+ private:
+  LockType& lock_;
+};
+}  // namespace internal
+using AutoLock = internal::BasicAutoLock<Lock>;
+
+class TaskRunner {
+ public:
+  bool PostTask(const Location& from_here, OnceClosure task);
+  bool PostTaskAndReply(const Location& from_here,
+                        OnceClosure task,
+                        OnceClosure reply);
+};
+
+class SequencedTaskRunner : public TaskRunner {
+ public:
+  static const scoped_refptr<SequencedTaskRunner>& GetCurrentDefault();
+};
+
+class OneShotTimer {
+ public:
+  virtual void Start(const Location& posted_from,
+                     TimeDelta delay,
+                     OnceClosure user_task);
+};
+
+class Value {};
+class DictValue {
+ public:
+  Value* Set(std::string_view key, int value) &;
+};
+
+class ThreadPool {
+ public:
+  static bool PostTask(OnceClosure task, const Location& from_here = Location());
+};
+
+template <typename T>
+class SequenceBound {
+ public:
+  SequenceBound() = default;
+  template <typename... Args>
+  explicit SequenceBound(scoped_refptr<SequencedTaskRunner> task_runner,
+                         Args&&... args);
+
+  template <typename ReturnType>
+  class AsyncCallWithBoundArgsBuilder {
+   public:
+    void Then(OnceCallback<void()> then_callback) &&;
+  };
+
+  template <typename MethodRef, typename ReturnType, typename ArgsTuple>
+  class AsyncCallBuilderImpl;
+
+  template <typename MethodRef, typename ReturnType, typename... Args>
+  class AsyncCallBuilderImpl<MethodRef, ReturnType, std::tuple<Args...>> {
+   public:
+    template <typename... BoundArgs>
+    AsyncCallWithBoundArgsBuilder<ReturnType> WithArgs(BoundArgs&&... bound_args);
+  };
+
+  template <typename R, typename C, typename... Args>
+  AsyncCallBuilderImpl<R (C::*)(Args...), R, std::tuple<Args...>> AsyncCall(
+      R (C::*method)(Args...),
+      const Location& location = Location()) const;
+};
+}  // namespace base
+
+struct Target {
+  int v = 0;
+  void Touch(int x);
+  void TouchWeak(base::WeakPtr<int> wp);
+};
+
+struct LockOwner {
+  int read_locked_ok() const {
+    base::AutoLock guard(lock_);
+    return val_;
+  }
+  int read_unlocked_bad() const { return val_; }
+  mutable base::Lock lock_;
+  int val_ GUARDED_BY(lock_) = 0;
+};
+
+void post_weak_same_seq_ok(base::WeakPtr<int> wp) {
+  auto runner = base::SequencedTaskRunner::GetCurrentDefault();
+  runner->PostTask(base::Location(), base::BindOnce([](base::WeakPtr<int>) {}, wp));
+}
+
+void post_weak_foreign_runner_bad(base::TaskRunner* bg, base::WeakPtr<int> wp) {
+  bg->PostTask(base::Location(), base::BindOnce([](base::WeakPtr<int>) {}, wp));
+}
+
+void post_reply_weak_ok(base::TaskRunner* bg, base::WeakPtr<int> wp) {
+  bg->PostTaskAndReply(
+      base::Location(),
+      base::BindOnce([]() {}),
+      base::BindOnce([](base::WeakPtr<int>) {}, wp));
+}
+
+void timer_start_weak_ok(base::OneShotTimer& timer, base::WeakPtr<int> wp) {
+  timer.Start(base::Location(), base::TimeDelta(),
+              base::BindOnce([](base::WeakPtr<int>) {}, wp));
+}
+
+void mojo_proxy_ping_weak_ok(demo::mojom::ServiceProxy* proxy, base::WeakPtr<int> wp) {
+  proxy->Ping(base::BindOnce([](base::WeakPtr<int>) {}, wp));
+}
+
+void thread_pool_weak_bad(base::WeakPtr<int> wp) {
+  base::ThreadPool::PostTask(base::BindOnce([](base::WeakPtr<int>) {}, wp));
+}
+
+void dict_set_local_key_ok(base::DictValue& dict) {
+  std::string local = "k";
+  dict.Set(local, 42);
+}
+
+void sequence_bound_weak_arg_bad(base::SequenceBound<Target>& sb,
+                                 base::WeakPtr<int> wp) {
+  sb.AsyncCall(&Target::TouchWeak).WithArgs(wp);
+}
+
+void sequence_bound_weak_reply_ok(base::SequenceBound<Target>& sb,
+                                  base::WeakPtr<int> wp) {
+  sb.AsyncCall(&Target::Touch)
+      .WithArgs(1)
+      .Then(base::BindOnce([](base::WeakPtr<int>) {}, wp));
+}
+
+struct RawPtrHolder {
+  int read_dangling_bad() const { return dangling_->v; }
+  base::raw_ptr<Target, base::RawPtrTraits::kMayDangle> dangling_;
+};
+"#;
+    let src_path = dir.path.join("chrome_contracts.cc");
+    fs::write(&src_path, src).unwrap();
+
+    let run_with = |extra: &[&str], tag: &str| -> Vec<FnVerdict> {
+        let rep = dir.path.join(format!("{tag}.json"));
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_oxidizer"));
+        cmd.arg(&src_path)
+            .arg("--report")
+            .arg(&rep)
+            .arg("--work-dir")
+            .arg(dir.path.join(format!("{tag}_work")));
+        for a in extra {
+            cmd.arg(a);
+        }
+        cmd.arg("--")
+            .arg("-std=c++20")
+            .arg("-I")
+            .arg(&dir.path);
+        if let Some(res_dir) = find_clang_resource_dir() {
+            cmd.arg("-resource-dir").arg(res_dir);
+        }
+        let out = cmd.output().expect("run oxidizer");
+        assert!(
+            out.status.success(),
+            "oxidizer failed ({tag}): {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let text = fs::read_to_string(&rep).unwrap();
+        let (errs, fns) = parse_report(&text);
+        assert!(errs.is_empty(), "clang errors ({tag}): {errs:?}");
+        fns
+    };
+
+    let fns = run_with(&[], "default");
+    let map = by_name(&fns);
+    assert_eq!(map["LockOwner::read_locked_ok"].verdict, "oxidizable");
+    assert_eq!(map["LockOwner::read_unlocked_bad"].verdict, "non_oxidizable");
+    assert_eq!(map["post_weak_same_seq_ok"].verdict, "oxidizable");
+    assert_eq!(map["post_weak_foreign_runner_bad"].verdict, "non_oxidizable");
+    assert_eq!(map["post_reply_weak_ok"].verdict, "oxidizable");
+    assert_eq!(map["timer_start_weak_ok"].verdict, "oxidizable");
+    assert_eq!(map["mojo_proxy_ping_weak_ok"].verdict, "oxidizable");
+    assert_eq!(map["thread_pool_weak_bad"].verdict, "non_oxidizable");
+    assert_eq!(map["dict_set_local_key_ok"].verdict, "oxidizable");
+    assert_eq!(map["sequence_bound_weak_arg_bad"].verdict, "non_oxidizable");
+    assert_eq!(map["sequence_bound_weak_reply_ok"].verdict, "oxidizable");
+    assert_eq!(map["RawPtrHolder::read_dangling_bad"].verdict, "non_oxidizable");
+
+    // --no-default-contracts disables the built-in out-of-line contracts too.
+    let disabled = run_with(&["--no-default-contracts"], "disabled");
+    let dmap = by_name(&disabled);
+    assert_eq!(dmap["LockOwner::read_unlocked_bad"].verdict, "oxidizable");
+}

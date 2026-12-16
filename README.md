@@ -59,7 +59,8 @@ LIBCLANG_PATH=/usr/lib/llvm-21/lib cargo build --release
 * `--contracts <header>`: Optional, repeatable. Pre-include an additional
   contract header (`-include <header>`).
 * `--no-default-contracts`: Optional. Disable automatic pre-inclusion of
-  `oxid_std_contracts.h` / `oxid_kernel_contracts.h`.
+  `oxid_std_contracts.h` / `oxid_kernel_contracts.h` and built-in out-of-line
+  core library contracts.
 * `-- <clang-flags...>`: Flags forwarded to `libclang`.
 
 ## Running Tests

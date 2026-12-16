@@ -212,6 +212,11 @@ fn collect_decl_annotations(
                 out.push(attr);
             }
         }
+        for attr in crate::chrome::builtin_decl_contracts(cand) {
+            if !out.iter().any(|existing| existing == attr) {
+                out.push((*attr).to_string());
+            }
+        }
     }
     for cand in [Some(d), tmpl_def].into_iter().flatten() {
         for ch in cand.children() {
@@ -315,8 +320,14 @@ pub fn type_has_own_attr(t: Type<'_>, attr: &str) -> bool {
     ]
         .into_iter()
         .flatten()
-        .flat_map(|c| c.children())
-        .any(|ch| ch.attr_name().is_some_and(|a| attr_matches(&a, attr)));
+        .any(|c| {
+            c.children()
+                .into_iter()
+                .any(|ch| ch.attr_name().is_some_and(|a| attr_matches(&a, attr)))
+                || crate::chrome::builtin_decl_contracts(c)
+                    .iter()
+                    .any(|a| attr_matches(a, attr))
+        });
     if found {
         let canonical = crate::attrs::ContractAttr::parse(attr)
             .map(|a| a.canonical_name())
@@ -495,7 +506,9 @@ pub fn locks_required(method: Cursor<'_>) -> Vec<String> {
             }
         }
     }
-    for l in raw {
+    for l in raw.into_iter().chain(
+        crate::chrome::builtin_locks_required(method).iter().map(|s| (*s).to_string()),
+    ) {
         if lock_fields.contains(&l) && !out.contains(&l) {
             out.push(l);
         }
@@ -2062,7 +2075,10 @@ fn unverified_trait_mask(t: Type<'_>) -> i64 {
     decl.children()
         .into_iter()
         .filter(|c| c.kind() == K::ENUM_CONSTANT_DECL)
-        .filter(|c| c.children().iter().any(|a| a.attr_name().as_deref() == Some("rust::unverified_trait")))
+        .filter(|c| {
+            c.children().iter().any(|a| a.attr_name().as_deref() == Some("rust::unverified_trait"))
+                || crate::chrome::builtin_decl_contracts(*c).contains(&"rust::unverified_trait")
+        })
         .fold(0, |m, c| m | c.enum_value())
 }
 

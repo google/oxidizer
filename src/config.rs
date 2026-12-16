@@ -217,23 +217,42 @@ fn find_bundled_header(file_name: &str) -> Option<PathBuf> {
 
 thread_local! {
     static ACTIVE_PROFILE: Cell<AnalysisProfile> = const { Cell::new(AnalysisProfile::Cpp) };
+    static ACTIVE_DEFAULT_CONTRACTS: Cell<bool> = const { Cell::new(true) };
 }
 
 pub fn active_profile() -> AnalysisProfile {
     ACTIVE_PROFILE.with(Cell::get)
 }
 
-struct ProfileGuard(AnalysisProfile);
+pub fn default_contracts_enabled() -> bool {
+    active_profile() == AnalysisProfile::Cpp && ACTIVE_DEFAULT_CONTRACTS.with(Cell::get)
+}
 
-impl Drop for ProfileGuard {
+struct ConfigGuard {
+    profile: AnalysisProfile,
+    default_contracts: bool,
+}
+
+impl Drop for ConfigGuard {
     fn drop(&mut self) {
-        ACTIVE_PROFILE.with(|p| p.set(self.0));
+        ACTIVE_PROFILE.with(|p| p.set(self.profile));
+        ACTIVE_DEFAULT_CONTRACTS.with(|c| c.set(self.default_contracts));
     }
 }
 
+#[allow(dead_code)]
 pub fn with_profile<R>(profile: AnalysisProfile, f: impl FnOnce() -> R) -> R {
-    let prev = ACTIVE_PROFILE.with(|p| p.replace(profile));
-    let _guard = ProfileGuard(prev);
+    let prev_profile = ACTIVE_PROFILE.with(|p| p.replace(profile));
+    let prev_contracts = ACTIVE_DEFAULT_CONTRACTS.with(Cell::get);
+    let _guard = ConfigGuard { profile: prev_profile, default_contracts: prev_contracts };
+    f()
+}
+
+pub fn with_run_config<R>(config: &RunConfig, f: impl FnOnce() -> R) -> R {
+    let prev_profile = ACTIVE_PROFILE.with(|p| p.replace(config.profile));
+    let prev_contracts =
+        ACTIVE_DEFAULT_CONTRACTS.with(|c| c.replace(!config.no_default_contracts));
+    let _guard = ConfigGuard { profile: prev_profile, default_contracts: prev_contracts };
     f()
 }
 
