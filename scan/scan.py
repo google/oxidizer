@@ -51,12 +51,16 @@ import sys
 import tempfile
 import time
 
-SRC = os.path.dirname(
-  os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+_REPO_ROOT = os.path.dirname(_SCRIPT_DIR)
+_FOUR_UP = os.path.dirname(os.path.dirname(_REPO_ROOT))
+SRC = (
+  _FOUR_UP
+  if os.path.exists(os.path.join(_FOUR_UP, 'DEPS'))
+  and os.path.exists(os.path.join(_FOUR_UP, 'third_party'))
+  else _REPO_ROOT
 )
-DEFAULT_SCOPE = os.path.join(
-  os.path.dirname(os.path.abspath(__file__)), 'scope.txt'
-)
+DEFAULT_SCOPE = os.path.join(_SCRIPT_DIR, 'scope.txt')
 OXIDIZER_NINJA_TARGET = 'clang_x64/oxidizer'
 # Flags whose value is a path into the build directory and nothing else; they
 # do not decide a verdict and would defeat the cache across build dirs.
@@ -98,7 +102,14 @@ def in_scope(rules, src_relative_path):
   return included
 
 
-def compile_database(build_dir, compdb_path=None):
+def find_ninja(src_root=SRC):
+  cand = os.path.join(src_root, 'third_party', 'ninja', 'ninja')
+  if os.path.exists(cand):
+    return cand
+  return shutil.which('ninja') or 'ninja'
+
+
+def compile_database(build_dir, compdb_path=None, src_root=SRC):
   if compdb_path:
     with open(compdb_path, encoding='utf-8') as f:
       return json.load(f)
@@ -106,7 +117,7 @@ def compile_database(build_dir, compdb_path=None):
   if os.path.exists(compdb_in_build):
     with open(compdb_in_build, encoding='utf-8') as f:
       return json.load(f)
-  ninja = os.path.join(SRC, 'third_party', 'ninja', 'ninja')
+  ninja = find_ninja(src_root)
   out = subprocess.check_output(
     [ninja, '-C', build_dir, '-t', 'compdb', '-x', 'cxx'],
     stderr=subprocess.DEVNULL,
@@ -148,11 +159,11 @@ def split_command(command, file_in_command=''):
   return flags
 
 
-def recorded_deps(build_dir, outputs):
+def recorded_deps(build_dir, outputs, src_root=SRC):
   """The files each compile read, as the build tool recorded them after
   consuming the compiler's depfile: `ninja -t deps` or `siso query deps`,
   which print the same format. Objects that were never built are absent."""
-  ninja = os.path.join(SRC, 'third_party', 'ninja', 'ninja')
+  ninja = find_ninja(src_root)
   text = ''
   for command in (
     [ninja, '-C', build_dir, '-t', 'deps'],
@@ -184,15 +195,32 @@ def recorded_deps(build_dir, outputs):
   return deps
 
 
-def resource_dir():
+def resource_dir(src_root=SRC):
   dirs = glob.glob(
     os.path.join(
-      SRC, 'third_party', 'llvm-build', 'Release+Asserts', 'lib', 'clang', '*'
+      src_root, 'third_party', 'llvm-build', 'Release+Asserts', 'lib', 'clang', '*'
     )
   )
-  if not dirs:
-    sys.exit('no clang resource dir under third_party/llvm-build')
-  return sorted(dirs)[-1]
+  if dirs:
+    return sorted(dirs)[-1]
+  for clang_bin in (
+    'clang',
+    'clang-21',
+    'clang-20',
+    'clang-19',
+    '/usr/lib/llvm-21/bin/clang',
+  ):
+    resolved = shutil.which(clang_bin) if not os.path.isabs(clang_bin) else clang_bin
+    if resolved and os.path.exists(resolved):
+      proc = subprocess.run(
+        [resolved, '-print-resource-dir'], capture_output=True, text=True
+      )
+      if proc.returncode == 0 and proc.stdout.strip():
+        return proc.stdout.strip()
+  sys_dirs = glob.glob('/usr/lib/llvm-*/lib/clang/*')
+  if sys_dirs:
+    return sorted(sys_dirs)[-1]
+  sys.exit('no clang resource dir found (checked third_party/llvm-build and system clang)')
 
 
 class Scan:
@@ -213,15 +241,26 @@ class Scan:
     if args.oxidizer:
       self.oxidizer = os.path.abspath(args.oxidizer)
     else:
-      self.oxidizer = os.path.join(self.build_dir, OXIDIZER_NINJA_TARGET)
-      if not os.path.exists(self.oxidizer):
-        self.oxidizer = os.path.join(self.build_dir, 'oxidizer')
-      if not os.path.exists(self.oxidizer):
-        self.oxidizer = os.path.join(SRC, 'out', 'Default', OXIDIZER_NINJA_TARGET)
-    self.rustc = os.path.join(
-      SRC, 'third_party', 'rust-toolchain', 'bin', 'rustc'
-    )
-    self.resource_dir = resource_dir()
+      candidates = [
+        os.path.join(self.build_dir, OXIDIZER_NINJA_TARGET),
+        os.path.join(self.build_dir, 'oxidizer'),
+        os.path.join(self.src_root, 'out', 'Default', OXIDIZER_NINJA_TARGET),
+        os.path.join(_REPO_ROOT, 'target', 'release', 'oxidizer'),
+        os.path.join(_REPO_ROOT, 'target', 'debug', 'oxidizer'),
+      ]
+      self.oxidizer = next((c for c in candidates if os.path.exists(c)), candidates[0])
+    if args.rustc:
+      self.rustc = os.path.abspath(args.rustc)
+    else:
+      chrome_rustc = os.path.join(
+        self.src_root, 'third_party', 'rust-toolchain', 'bin', 'rustc'
+      )
+      self.rustc = (
+        chrome_rustc
+        if os.path.exists(chrome_rustc)
+        else (shutil.which('rustc') or 'rustc')
+      )
+    self.resource_dir = resource_dir(self.src_root)
     self.deps = {}
 
   def ensure_translator(self):
@@ -476,6 +515,7 @@ def main():
   parser.add_argument('--compdb', help='explicit compile_commands.json path')
   parser.add_argument('--src-root', help='source root directory (defaults to Chrome src)')
   parser.add_argument('--oxidizer', help='explicit oxidizer binary path')
+  parser.add_argument('--rustc', help='explicit rustc binary path')
   parser.add_argument('--out', required=True, help='directory for this scan')
   parser.add_argument('--scope')
   parser.add_argument('--jobs', type=int)
@@ -500,7 +540,7 @@ def main():
   translator_hash = sha256_file(scan.oxidizer)[:16]
 
   started = time.monotonic()
-  db = compile_database(scan.build_dir, scan.compdb_path)
+  db = compile_database(scan.build_dir, scan.compdb_path, scan.src_root)
   entries = scan.select(db)
   if args.limit:
     entries = entries[: args.limit]
@@ -508,7 +548,9 @@ def main():
   if args.build and entries:
     scan.build_objects(entries)
   if args.cache_dir:
-    scan.deps = recorded_deps(scan.build_dir, [e['output'] for e in entries])
+    scan.deps = recorded_deps(
+      scan.build_dir, [e['output'] for e in entries], scan.src_root
+    )
     print(
       f'{len(scan.deps)} of {len(entries)} objects have recorded dependencies',
       flush=True,
@@ -559,10 +601,12 @@ def main():
     if r['verdict'] == 'unknown':
       bucket = reason_bucket(r['reason'])
       reasons[bucket] = reasons.get(bucket, 0) + 1
+  rev_proc = subprocess.run(
+    ['git', 'rev-parse', 'HEAD'], cwd=scan.src_root, capture_output=True, text=True
+  )
+  revision = rev_proc.stdout.strip() if rev_proc.returncode == 0 else 'unknown'
   summary = {
-    'revision': subprocess.check_output(
-      ['git', 'rev-parse', 'HEAD'], cwd=SRC, text=True
-    ).strip(),
+    'revision': revision,
     'build_dir': scan.build_dir,
     'translator': translator_hash,
     'scope': scan.scope_hash,

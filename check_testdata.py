@@ -25,20 +25,48 @@ import concurrent.futures
 import difflib
 import json
 import os
+import shutil
 import subprocess
 import sys
 
 
+def split_license_header(text):
+  """Splits a leading Apache 2.0 comment block (`#` or `//`) from golden text
+  so checked-in license headers do not cause false golden diffs."""
+  lines = text.splitlines(True)
+  if not lines or 'Copyright' not in lines[0]:
+    return '', text
+  prefix = '//' if lines[0].startswith('//') else '#' if lines[0].startswith('#') else ''
+  if not prefix:
+    return '', text
+  end = 0
+  saw_license = False
+  for i, line in enumerate(lines):
+    if line.startswith(prefix):
+      if 'Apache License' in line or 'limitations under the License' in line:
+        saw_license = True
+      end = i + 1
+    elif line.strip() == '' and saw_license:
+      end = i + 1
+      break
+    else:
+      break
+  if not saw_license:
+    return '', text
+  return ''.join(lines[:end]), ''.join(lines[end:])
+
+
 def compare(path, expected, rebaseline):
-  if rebaseline:
-    with open(path, 'w', encoding='utf-8') as f:
-      f.write(expected)
-    return ''
   try:
     with open(path, encoding='utf-8') as f:
-      actual = f.read()
+      raw_actual = f.read()
   except FileNotFoundError:
-    actual = ''
+    raw_actual = ''
+  existing_header, actual = split_license_header(raw_actual)
+  if rebaseline:
+    with open(path, 'w', encoding='utf-8') as f:
+      f.write(existing_header + expected)
+    return ''
   name = os.path.basename(path)
   return ''.join(
     difflib.unified_diff(
@@ -77,7 +105,7 @@ def run_case(oxidizer, rustc, work_dir, clang_args, source):
 def main():
   parser = argparse.ArgumentParser()
   parser.add_argument('--oxidizer', required=True)
-  parser.add_argument('--rustc', required=True)
+  parser.add_argument('--rustc', default=shutil.which('rustc') or 'rustc')
   parser.add_argument('--work-dir', required=True)
   parser.add_argument('--stamp')
   parser.add_argument('--rebaseline', action='store_true')

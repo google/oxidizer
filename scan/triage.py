@@ -35,8 +35,14 @@ import re
 import subprocess
 import sys
 
-SRC = os.path.dirname(
-  os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+_REPO_ROOT = os.path.dirname(_SCRIPT_DIR)
+_FOUR_UP = os.path.dirname(os.path.dirname(_REPO_ROOT))
+SRC = (
+  _FOUR_UP
+  if os.path.exists(os.path.join(_FOUR_UP, 'DEPS'))
+  and os.path.exists(os.path.join(_FOUR_UP, 'third_party'))
+  else _REPO_ROOT
 )
 
 # Where the non-oxidizability signal is strongest.
