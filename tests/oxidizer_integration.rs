@@ -1025,11 +1025,68 @@ class ServiceProxy : public Service {
     )
     .unwrap();
 
+    fs::write(
+        dir.path.join("java_refs.h"),
+        r#"
+class _jobject {};
+class _jstring : public _jobject {};
+using jobject = _jobject*;
+using jstring = _jstring*;
+
+namespace jni_zero {
+namespace internal {
+template <typename T = jobject>
+class JavaRefBase;
+
+template <>
+class JavaRefBase<jobject> {
+ public:
+  jobject obj() const { return obj_; }
+  bool is_null() const { return obj_ == nullptr; }
+
+ protected:
+  jobject obj_ = nullptr;
+};
+
+template <typename T, typename Base>
+class JavaRefTypedBase : public Base {
+ public:
+  T obj() const { return static_cast<T>(this->obj_); }
+};
+
+template <typename T>
+class JavaRefBase : public JavaRefTypedBase<T, JavaRefBase<jobject>> {};
+}  // namespace internal
+
+template <typename T = jobject>
+class JavaRef;
+
+template <>
+class [[gsl::Pointer]] JavaRef<jobject> : public internal::JavaRefBase<jobject> {};
+
+template <typename T>
+class [[gsl::Pointer]] JavaRef
+    : public internal::JavaRefTypedBase<T, JavaRef<jobject>> {};
+
+template <typename T = jobject>
+class [[gsl::Owner]] ScopedJavaLocalRef : public internal::JavaRefBase<T> {};
+
+template <typename T = jobject>
+class [[gsl::Owner]] ScopedJavaGlobalRef : public internal::JavaRefBase<T> {};
+
+template <typename T = jobject>
+class LeakedJavaGlobalRef : public internal::JavaRefBase<T> {};
+}  // namespace jni_zero
+"#,
+    )
+    .unwrap();
+
     let src = r#"
 #include <string>
 #include <string_view>
 #include <tuple>
 #include <utility>
+#include "java_refs.h"
 #include "service.mojom.h"
 
 #define GUARDED_BY(x) __attribute__((guarded_by(x)))
@@ -1218,6 +1275,48 @@ struct RawPtrHolder {
   int read_dangling_bad() const { return dangling_->v; }
   base::raw_ptr<Target, base::RawPtrTraits::kMayDangle> dangling_;
 };
+
+struct JniHolder {
+  int read_local_ref_during_mut_borrow_ok(
+      const jni_zero::ScopedJavaLocalRef<jstring>& ref) {
+    int& r = val_;
+    if (!ref.is_null() && ref.obj()) {
+      r += 1;
+    }
+    return r;
+  }
+  int read_javaref_during_mut_borrow_ok(jni_zero::JavaRef<jstring> ref) {
+    int& r = val_;
+    if (!ref.is_null() && ref.obj()) {
+      r += 1;
+    }
+    return r;
+  }
+  int read_leaked_ref_during_mut_borrow_ok(
+      const jni_zero::LeakedJavaGlobalRef<jstring>& ref) {
+    int& r = val_;
+    if (!ref.is_null() && ref.obj()) {
+      r += 1;
+    }
+    return r;
+  }
+  int val_ = 0;
+};
+
+void post_jni_local_ref_bad(jni_zero::ScopedJavaLocalRef<jstring> ref) {
+  base::ThreadPool::PostTask(
+      base::BindOnce([](jni_zero::ScopedJavaLocalRef<jstring>) {}, std::move(ref)));
+}
+
+void post_jni_global_ref_ok(jni_zero::ScopedJavaGlobalRef<jstring> ref) {
+  base::ThreadPool::PostTask(
+      base::BindOnce([](jni_zero::ScopedJavaGlobalRef<jstring>) {}, std::move(ref)));
+}
+
+void post_jni_leaked_ref_bad(jni_zero::LeakedJavaGlobalRef<jstring> ref) {
+  base::ThreadPool::PostTask(
+      base::BindOnce([](jni_zero::LeakedJavaGlobalRef<jstring>) {}, std::move(ref)));
+}
 "#;
     let src_path = dir.path.join("chrome_contracts.cc");
     fs::write(&src_path, src).unwrap();
@@ -1266,9 +1365,38 @@ struct RawPtrHolder {
     assert_eq!(map["sequence_bound_weak_arg_bad"].verdict, "non_oxidizable");
     assert_eq!(map["sequence_bound_weak_reply_ok"].verdict, "oxidizable");
     assert_eq!(map["RawPtrHolder::read_dangling_bad"].verdict, "non_oxidizable");
+    assert_eq!(
+        map["JniHolder::read_local_ref_during_mut_borrow_ok"].verdict,
+        "oxidizable"
+    );
+    assert_eq!(
+        map["JniHolder::read_javaref_during_mut_borrow_ok"].verdict,
+        "oxidizable"
+    );
+    assert_eq!(
+        map["JniHolder::read_leaked_ref_during_mut_borrow_ok"].verdict,
+        "oxidizable"
+    );
+    assert_eq!(map["post_jni_local_ref_bad"].verdict, "non_oxidizable");
+    assert!(map["post_jni_local_ref_bad"].diag_codes.iter().any(|c| c == "E0277"));
+    assert_eq!(map["post_jni_global_ref_ok"].verdict, "oxidizable");
+    assert_eq!(map["post_jni_leaked_ref_bad"].verdict, "non_oxidizable");
+    assert!(map["post_jni_leaked_ref_bad"].diag_codes.iter().any(|c| c == "E0277"));
 
     // --no-default-contracts disables the built-in out-of-line contracts too.
     let disabled = run_with(&["--no-default-contracts"], "disabled");
     let dmap = by_name(&disabled);
     assert_eq!(dmap["LockOwner::read_unlocked_bad"].verdict, "oxidizable");
+    assert_eq!(
+        dmap["JniHolder::read_local_ref_during_mut_borrow_ok"].verdict,
+        "non_oxidizable"
+    );
+    assert_eq!(
+        dmap["JniHolder::read_javaref_during_mut_borrow_ok"].verdict,
+        "non_oxidizable"
+    );
+    assert_eq!(
+        dmap["JniHolder::read_leaked_ref_during_mut_borrow_ok"].verdict,
+        "non_oxidizable"
+    );
 }

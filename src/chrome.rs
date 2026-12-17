@@ -211,6 +211,8 @@ fn type_contracts(decl: Cursor<'_>) -> &'static [&'static str] {
             | "SimpleWatcher"
             | "StringImpl"
             | "JavaRef"
+            | "JavaRefBase"
+            | "JavaRefTypedBase"
             | "ScopedJavaGlobalRef"
             | "ScopedJavaGlobalWeakRef"
             | "GURL"
@@ -275,7 +277,9 @@ fn type_contracts(decl: Cursor<'_>) -> &'static [&'static str] {
             &["rust::region(context)", "rust::scoped_to(context)"]
         }
         "blink::StringImpl" => &["rust::rc_atomic", "rust::send", "rust::sync"],
-        "jni_zero::JavaRef" => &["rust::owned_by_peer"],
+        "jni_zero::JavaRef"
+        | "jni_zero::internal::JavaRefBase"
+        | "jni_zero::internal::JavaRefTypedBase" => &["rust::owned_by_peer"],
         "jni_zero::ScopedJavaGlobalRef" => &["rust::owned_by_peer", "rust::send", "rust::sync"],
         "jni_zero::ScopedJavaGlobalWeakRef" => &["rust::owned_by_peer", "rust::weak"],
         _ => &[],
