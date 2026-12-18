@@ -215,44 +215,56 @@ fn find_bundled_header(file_name: &str) -> Option<PathBuf> {
     None
 }
 
-thread_local! {
-    static ACTIVE_PROFILE: Cell<AnalysisProfile> = const { Cell::new(AnalysisProfile::Cpp) };
-    static ACTIVE_DEFAULT_CONTRACTS: Cell<bool> = const { Cell::new(true) };
-}
-
-pub fn active_profile() -> AnalysisProfile {
-    ACTIVE_PROFILE.with(Cell::get)
-}
-
-pub fn default_contracts_enabled() -> bool {
-    active_profile() == AnalysisProfile::Cpp && ACTIVE_DEFAULT_CONTRACTS.with(Cell::get)
-}
-
-struct ConfigGuard {
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct ActiveConfig {
     profile: AnalysisProfile,
     default_contracts: bool,
 }
 
-impl Drop for ConfigGuard {
+impl ActiveConfig {
+    const DEFAULT: Self = Self {
+        profile: AnalysisProfile::Cpp,
+        default_contracts: true,
+    };
+}
+
+thread_local! {
+    static ACTIVE_CONFIG: Cell<ActiveConfig> = const { Cell::new(ActiveConfig::DEFAULT) };
+}
+
+pub fn active_profile() -> AnalysisProfile {
+    ACTIVE_CONFIG.with(Cell::get).profile
+}
+
+pub fn default_contracts_enabled() -> bool {
+    let cfg = ACTIVE_CONFIG.with(Cell::get);
+    cfg.profile == AnalysisProfile::Cpp && cfg.default_contracts
+}
+
+/// RAII scope guard that restores the previous thread-local `ActiveConfig`
+/// when dropped, including across panic unwinds.
+#[must_use]
+pub struct ConfigScope {
+    prev: ActiveConfig,
+}
+
+impl Drop for ConfigScope {
     fn drop(&mut self) {
-        ACTIVE_PROFILE.with(|p| p.set(self.profile));
-        ACTIVE_DEFAULT_CONTRACTS.with(|c| c.set(self.default_contracts));
+        ACTIVE_CONFIG.with(|c| c.set(self.prev));
     }
 }
 
-#[allow(dead_code)]
-pub fn with_profile<R>(profile: AnalysisProfile, f: impl FnOnce() -> R) -> R {
-    let prev_profile = ACTIVE_PROFILE.with(|p| p.replace(profile));
-    let prev_contracts = ACTIVE_DEFAULT_CONTRACTS.with(Cell::get);
-    let _guard = ConfigGuard { profile: prev_profile, default_contracts: prev_contracts };
-    f()
+pub fn enter_run_config(config: &RunConfig) -> ConfigScope {
+    let next = ActiveConfig {
+        profile: config.profile,
+        default_contracts: !config.no_default_contracts,
+    };
+    let prev = ACTIVE_CONFIG.with(|c| c.replace(next));
+    ConfigScope { prev }
 }
 
 pub fn with_run_config<R>(config: &RunConfig, f: impl FnOnce() -> R) -> R {
-    let prev_profile = ACTIVE_PROFILE.with(|p| p.replace(config.profile));
-    let prev_contracts =
-        ACTIVE_DEFAULT_CONTRACTS.with(|c| c.replace(!config.no_default_contracts));
-    let _guard = ConfigGuard { profile: prev_profile, default_contracts: prev_contracts };
+    let _scope = enter_run_config(config);
     f()
 }
 
@@ -299,5 +311,38 @@ mod tests {
 
         let c_plain = RunConfig { profile: AnalysisProfile::C, ..Default::default() };
         assert!(c_plain.resolve_contract_headers().is_empty());
+    }
+
+    #[test]
+    fn config_scope_restores_nested_and_on_unwind() {
+        let orig_profile = active_profile();
+        let orig_contracts = default_contracts_enabled();
+
+        let outer = RunConfig {
+            profile: AnalysisProfile::LinuxKernel,
+            no_default_contracts: true,
+            ..Default::default()
+        };
+        let inner = RunConfig {
+            profile: AnalysisProfile::Cpp,
+            no_default_contracts: false,
+            ..Default::default()
+        };
+        with_run_config(&outer, || {
+            assert_eq!(active_profile(), AnalysisProfile::LinuxKernel);
+            assert!(!default_contracts_enabled());
+            let panicked = std::panic::catch_unwind(|| {
+                let _guard = enter_run_config(&inner);
+                assert_eq!(active_profile(), AnalysisProfile::Cpp);
+                assert!(default_contracts_enabled());
+                panic!("simulated unwind");
+            });
+            assert!(panicked.is_err());
+            assert_eq!(active_profile(), AnalysisProfile::LinuxKernel);
+            assert!(!default_contracts_enabled());
+        });
+
+        assert_eq!(active_profile(), orig_profile);
+        assert_eq!(default_contracts_enabled(), orig_contracts);
     }
 }
