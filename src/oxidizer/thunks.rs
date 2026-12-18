@@ -26,6 +26,66 @@ pub(super) struct ThunkParam {
     pub(super) caller_rust_expr: String,
 }
 
+struct ThunkAnalysis {
+    escaping: HashSet<String>,
+    used_bindings: Vec<(LocalBinding, String)>,
+    seen_usrs: HashSet<String>,
+    mutated_binding_usrs: HashSet<String>,
+    borrowed_scalar_usrs: HashSet<String>,
+    duplicate_call_sources: HashSet<String>,
+    needs_this: bool,
+    has_external_call: bool,
+    has_self_mut_call: bool,
+    has_scott_meyers_mut: bool,
+    accessed_fields: BTreeMap<String, (bool, bool, bool)>,
+    accessed_ptr_fields: HashSet<String>,
+    scalar_fields: HashSet<String>,
+    has_lifted_field_ref: bool,
+    /// `GUARDED_BY` fields read while their non-reentrant lock is held:
+    /// no caller code can reassign them during an external call, since
+    /// doing so needs the same lock.
+    lock_held_fields: HashSet<String>,
+    result_checks: Vec<String>,
+}
+
+struct ThisThunkHazards {
+    has_delete_this: bool,
+    has_escape: bool,
+    has_call_on_reassigned_field: bool,
+    has_unverified_rawptr: bool,
+    ext_call_mutates_this: bool,
+    any_field_mutated: bool,
+    is_pure_read_projection: bool,
+    mut_ret_mutates_this: bool,
+}
+
+struct AssembledThunkParams {
+    extern_p: Vec<String>,
+    wrapper_p: Vec<String>,
+    forward_p: Vec<String>,
+    caller_p: Vec<String>,
+    lts: Vec<String>,
+    used_unified_lt: bool,
+}
+
+fn enclosing_lambda_within<'tu>(
+    parents: &analyzer::Parents<'tu>,
+    node: Cursor<'tu>,
+    limit: Cursor<'tu>,
+) -> Option<Cursor<'tu>> {
+    let mut anc = analyzer::parent_of(parents, node);
+    while let Some(a) = anc {
+        if a.kind() == K::LAMBDA_EXPR {
+            return Some(a);
+        }
+        if a.key() == limit.key() {
+            break;
+        }
+        anc = analyzer::parent_of(parents, a);
+    }
+    None
+}
+
 
 /// A bound value whose captures borrow the frame names `'a_ret` in its
 /// `CppBound<(...)>`; a thunk that takes such a value must declare it. The
@@ -438,21 +498,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         let Some(lock) = analyzer::guarded_by_lock(f) else {
             return Ok(());
         };
-        let enclosing_lam = {
-            let mut anc = analyzer::parent_of(&self.parents, n);
-            let mut found = None;
-            while let Some(a) = anc {
-                if a.kind() == K::LAMBDA_EXPR {
-                    found = Some(a);
-                    break;
-                }
-                if a.key() == expr.key() {
-                    break;
-                }
-                anc = analyzer::parent_of(&self.parents, a);
-            }
-            found
-        };
+        let enclosing_lam = enclosing_lambda_within(&self.parents, n, expr);
         if enclosing_lam.is_some_and(|lam| self.translated_lambdas.contains(&lam.key())) {
             return Ok(());
         }
@@ -751,25 +797,87 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
             )
         };
 
-        let mut used_bindings: Vec<(LocalBinding, String)> = Vec::new();
-        let mut seen_usrs: HashSet<String> = HashSet::new();
-        let mut mutated_binding_usrs: HashSet<String> = HashSet::new();
-        let mut borrowed_scalar_usrs: HashSet<String> = HashSet::new();
-        let mut duplicate_call_sources: HashSet<String> = HashSet::new();
-        let mut needs_this = false;
-        let mut has_external_call = false;
-        let mut has_self_mut_call = false;
-        let mut has_scott_meyers_mut = false;
-        let mut accessed_fields: BTreeMap<String, (bool, bool, bool)> = BTreeMap::new();
-        let mut accessed_ptr_fields: HashSet<String> = HashSet::new();
-        let mut scalar_fields: HashSet<String> = HashSet::new();
+        let mut state = ThunkAnalysis {
+            escaping,
+            used_bindings: Vec::new(),
+            seen_usrs: HashSet::new(),
+            mutated_binding_usrs: HashSet::new(),
+            borrowed_scalar_usrs: HashSet::new(),
+            duplicate_call_sources: HashSet::new(),
+            needs_this: false,
+            has_external_call: false,
+            has_self_mut_call: false,
+            has_scott_meyers_mut: false,
+            accessed_fields: BTreeMap::new(),
+            accessed_ptr_fields: HashSet::new(),
+            scalar_fields: HashSet::new(),
+            has_lifted_field_ref: false,
+            lock_held_fields: HashSet::new(),
+            result_checks: Vec::new(),
+        };
 
-        let mut has_lifted_field_ref = false;
-        // `GUARDED_BY` fields read while their non-reentrant lock is held:
-        // no caller code can reassign them during an external call, since
-        // doing so needs the same lock.
-        let mut lock_held_fields: HashSet<String> = HashSet::new();
-        let mut result_checks: Vec<String> = Vec::new();
+        self.collect_lifted_subexpr_bindings(&lifted_nodes, &mut state)?;
+        self.walk_thunk_effects(expr, &lifted_keys, &mut state)?;
+        let (had_aliased_local_ref, prev_aliased_usrs) =
+            self.update_local_ref_alias_tracking(expr, &mut state);
+        let hazards =
+            self.compute_this_thunk_hazards(expr, &lifted_keys, had_aliased_local_ref, &state);
+
+        if self.sig.has_this
+            && (state.needs_this
+                || hazards.ext_call_mutates_this
+                || hazards.has_delete_this
+                || hazards.has_escape
+                || hazards.has_call_on_reassigned_field
+                || hazards.has_unverified_rawptr)
+        {
+            if let Some(this_b) = self.env.get("__this__") {
+                // Lifted sub-expressions returning owned values evaluate before
+                // the exclusive `this` borrow so their temporary borrows end first.
+                let pos = state
+                    .used_bindings
+                    .iter()
+                    .position(|(b, _)| {
+                        !(b.usr.starts_with("__lifted_sub_")
+                            && !matches!(
+                                b.type_info.category,
+                                TypeCategory::Ptr | TypeCategory::ConstRef | TypeCategory::MutRef
+                            ))
+                    })
+                    .unwrap_or(state.used_bindings.len());
+                state
+                    .used_bindings
+                    .insert(pos, (this_b.clone(), "__oxid_this".to_string()));
+            }
+        }
+
+        let mut thunk_params = Vec::new();
+        let used_bindings = std::mem::take(&mut state.used_bindings);
+        for (b, r_arg) in used_bindings {
+            if b.is_this {
+                self.push_this_thunk_params(&state, &hazards, &mut thunk_params);
+            } else {
+                self.push_binding_thunk_params(
+                    expr,
+                    b,
+                    r_arg,
+                    &state,
+                    &prev_aliased_usrs,
+                    hazards.is_pure_read_projection,
+                    &mut thunk_params,
+                );
+            }
+        }
+
+        self.thunk_result_checks = state.result_checks;
+        Ok(thunk_params)
+    }
+
+    fn collect_lifted_subexpr_bindings(
+        &mut self,
+        lifted_nodes: &[Cursor<'tu>],
+        state: &mut ThunkAnalysis,
+    ) -> Result<(), String> {
         for (idx, &sub_node) in lifted_nodes.iter().enumerate() {
             let mut sub_mutated = analyzer::member_or_deref_mutates(sub_node, &self.parents);
             if let Some(up) = analyzer::strip_up(&self.parents, sub_node) {
@@ -783,197 +891,56 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
             }
             let (sub_ti, sub_rust) =
                 if analyzer::is_capturing_call(sub_node) || sub_node.kind() == K::LAMBDA_EXPR {
-                let is_standalone_lambda = sub_node.kind() == K::LAMBDA_EXPR;
-                let mut ti = classify_type(sub_node.ty())?;
-                ti.category = TypeCategory::Record;
-                ti.bound_captures = Some(if is_standalone_lambda {
-                    self.lambda_capture_tuple(sub_node)
-                } else {
-                    self.bind_capture_tuple(sub_node)?
-                });
-                self.register_type(&ti);
-                // Only the outermost bind meets the boundary; a nested one
-                // contributes its captures to the enclosing tuple. A posting
-                // call's captures always cross to the target sequence.
-                let was_outermost = self.binds_in_progress.is_empty();
-                let posts = !is_standalone_lambda && analyzer::is_args_to_target_call(sub_node);
-                if posts {
-                    analyzer::note_assumption("contract:rust::args_to_target");
-                }
-                let report = (was_outermost && !posts).then(|| {
-                    analyzer::callback_value_is_handed(
-                        self.fn_cursor,
-                        &self.parents,
-                        sub_node,
-                        self.sig.owner,
-                        self.fx,
-                    )
-                });
-                if let Some(e) = report.as_ref().and_then(|r| r.contract_error.clone()) {
-                    return Err(format!("contract_error:{e}"));
-                }
-                let (requirement, consumers) = if posts {
-                    let h = analyzer::HandOff::Escapes("args_to_target".to_string());
-                    (Some(Requirement::of(&h)), vec![(h, None)])
-                } else {
-                    match report {
-                        Some(r) => {
-                            for dep in &r.deps {
-                                analyzer::note_record(dep.record("bind"));
-                            }
-                            (r.requirement, r.consumers)
+                    self.translate_lifted_capturing_subexpr(sub_node)?
+                } else if self.is_direct_oxidized_call(sub_node) {
+                    let mut ti = classify_type(sub_node.ty())?;
+                    if let Some(r) = sub_node.referenced() {
+                        if let Some(tsig) = self.sig_by_usr.get(&r.usr()) {
+                            ti = tsig.ret_info.clone();
                         }
-                        None => (None, Vec::new()),
                     }
+                    self.register_type(&ti);
+                    let rust_expr = self.translate_expr(sub_node)?;
+                    (ti, rust_expr)
+                } else if let Some(mut ti) = Self::call_ref_return_type_info(sub_node) {
+                    // A reference read through a guard temporary is consumed
+                    // within this full expression, where the guard is alive;
+                    // the cell behind it cannot be reset by the consumer.
+                    let through_guard = sub_node
+                        .walk()
+                        .into_iter()
+                        .any(|n| n.kind() == K::CALL_EXPR && Self::is_guard_temporary_call(n));
+                    state.has_lifted_field_ref |= !through_guard;
+                    if !(sub_mutated && ti.category == TypeCategory::MutRef) {
+                        ti.category = TypeCategory::ConstRef;
+                    }
+                    self.register_type(&ti);
+                    let next_ctx = self
+                        .eval_ctx
+                        .with_local_ref_init(true)
+                        .with_lifted_sub(true)
+                        .with_guard_local_init(self.eval_ctx.guard_local_init || through_guard);
+                    let rust_expr =
+                        self.with_eval_ctx(next_ctx, |this| this.emit_value_thunk(sub_node, &ti))?;
+                    (ti, rust_expr)
+                } else {
+                    let mut ti = classify_type(sub_node.ty())?;
+                    if ti.category == TypeCategory::Record
+                        && ti.bound_captures.is_none()
+                        && (ti.is_borrowed_view
+                            || !analyzer::is_provably_self_contained_record(sub_node.ty()))
+                    {
+                        ti.category = TypeCategory::ScopedRecord;
+                    }
+                    self.register_type(&ti);
+                    let rust_expr = self.translate_expr(sub_node)?;
+                    (ti, rust_expr)
                 };
-                self.binds_in_progress.insert(sub_node.key());
-                let rust_expr_res = self.emit_value_thunk(sub_node, &ti);
-                self.binds_in_progress.remove(&sub_node.key());
-                let mut rust_expr = rust_expr_res?;
-                for (h, site) in &consumers {
-                    let consumer = h.consumer();
-                    // A storage or operator consumer (`param x`, `field y`,
-                    // `assignment`, `return`, `<unresolved call>`) names no
-                    // callee.
-                    if !posts
-                        && !matches!(consumer, "return" | "assignment" | "member_initializer")
-                        && consumer.chars().all(|c| c.is_alphanumeric() || matches!(c, ':' | '_' | '~'))
-                    {
-                        analyzer::note_assumption(format!("hand_off:{}({consumer})", h.kind()));
-                        analyzer::note_record(analyzer::requirement_record(
-                            "hand_off",
-                            consumer,
-                            site.as_ref().map_or("", |s| s.callee_usr.as_str()),
-                            site.as_ref().map(|s| s.param_index),
-                            &Requirement::of(h),
-                            if matches!(h, analyzer::HandOff::Declared { .. }) { "declaration" } else { "default" },
-                            "checked",
-                        ));
-                    }
-                }
-                // A bind handed to a TU-local callee with a contract type is
-                // also checked against that callee's `CanCall` impl, which
-                // composes what its own callees need. The capture type is
-                // taken from the value, not spelled, so its lifetimes are
-                // the real ones.
-                for (_, site) in &consumers {
-                    let Some(site) = site else { continue };
-                    let Some(c) = self.contracts.get(&site.callee_usr) else { continue };
-                    if c.in_cycle {
-                        analyzer::note_assumption(format!("unresolved:callback_contract_cycle({})", c.qname));
-                        continue;
-                    }
-                    let Some(j) = c.slots.iter().position(|s| *s == site.param_index) else { continue };
-                    let env: Vec<String> =
-                        (0..c.slots.len()).map(|m| if m == j { "E".to_string() } else { "()".to_string() }).collect();
-                    analyzer::note_assumption(format!("check:callback_contract({})", c.qname));
-                    let ffi = format!("super::{}_ffi", self.module_name);
-                    rust_expr = format!(
-                        "{{ let __cb = {rust_expr}; {{ fn __need<F: {ffi}::CanCall<({},)>, E>(_: &E) {{}} __need::<{ffi}::{}, _>(&__cb); }} __cb }}",
-                        env.join(", "),
-                        c.type_name
-                    );
-                }
-                if let Some(r) = requirement {
-                    analyzer::note_assumption(format!("check:callback_bound({})", r.describe()));
-                    // The capture tuple the check runs on, for reading a
-                    // rejection without the generated module.
-                    analyzer::note_record(format!(
-                        "{{\"subject\": \"bind\", \"shadow\": \"{}\", \"bound\": \"{}\"}}",
-                        ti.rust_type_with_lt("'_").replace('"', "'"),
-                        r.describe()
-                    ));
-                    if r.bounds.static_
-                        && analyzer::direct_consumer_param_has_attr(
-                            &self.parents,
-                            sub_node,
-                            "rust::result_to_origin",
-                        )
-                    {
-                        if let Some(shadow) = self.result_shadow_type(sub_node) {
-                            analyzer::note_assumption("check:result_send");
-                            rust_expr = format!(
-                                "{{ require_send_value::<{shadow}>(); {rust_expr} }}"
-                            );
-                        }
-                    }
-                    if r.origin_reply {
-                        analyzer::note_assumption("contract:rust::reply_on_origin");
-                    }
-                    for receiver_usr in &r.receivers {
-                        let scope = self
-                            .env
-                            .get(receiver_usr)
-                            .map(|b| b.rust_name.clone())
-                            .ok_or_else(|| {
-                                format!("join_on_drop receiver {receiver_usr} is not a translated local")
-                            })?;
-                        analyzer::note_assumption("contract:rust::join_on_drop");
-                        rust_expr = format!("require_send_scoped(&mut {scope}, {rust_expr})");
-                    }
-                    // A return under the function's own `rust::returns`
-                    // declaration is checked by a function of its own name,
-                    // so that the rejection names the contract it refutes.
-                    let returned_declared = consumers
-                        .iter()
-                        .any(|(h, _)| matches!(h, analyzer::HandOff::Declared { consumer, .. } if consumer == "return"));
-                    let check = if returned_declared && r.declared {
-                        r.check_fn().replacen("require_declared_", "require_returns_", 1)
-                    } else {
-                        r.check_fn().to_string()
-                    };
-                    rust_expr = format!("{check}({rust_expr})");
-                }
-                (ti, rust_expr)
-            } else if self.is_direct_oxidized_call(sub_node) {
-                let mut ti = classify_type(sub_node.ty())?;
-                if let Some(r) = sub_node.referenced() {
-                    if let Some(tsig) = self.sig_by_usr.get(&r.usr()) {
-                        ti = tsig.ret_info.clone();
-                    }
-                }
-                self.register_type(&ti);
-                let rust_expr = self.translate_expr(sub_node)?;
-                (ti, rust_expr)
-            } else if let Some(mut ti) = Self::call_ref_return_type_info(sub_node) {
-                // A reference read through a guard temporary is consumed
-                // within this full expression, where the guard is alive;
-                // the cell behind it cannot be reset by the consumer.
-                let through_guard = sub_node
-                    .walk()
-                    .into_iter()
-                    .any(|n| n.kind() == K::CALL_EXPR && Self::is_guard_temporary_call(n));
-                has_lifted_field_ref |= !through_guard;
-                if !(sub_mutated && ti.category == TypeCategory::MutRef) {
-                    ti.category = TypeCategory::ConstRef;
-                }
-                self.register_type(&ti);
-                let next_ctx = self
-                    .eval_ctx
-                    .with_local_ref_init(true)
-                    .with_lifted_sub(true)
-                    .with_guard_local_init(self.eval_ctx.guard_local_init || through_guard);
-                let rust_expr =
-                    self.with_eval_ctx(next_ctx, |this| this.emit_value_thunk(sub_node, &ti))?;
-                (ti, rust_expr)
-            } else {
-                let mut ti = classify_type(sub_node.ty())?;
-                if ti.category == TypeCategory::Record
-                    && ti.bound_captures.is_none()
-                    && (ti.is_borrowed_view
-                        || !analyzer::is_provably_self_contained_record(sub_node.ty()))
-                {
-                    ti.category = TypeCategory::ScopedRecord;
-                }
-                self.register_type(&ti);
-                let rust_expr = self.translate_expr(sub_node)?;
-                (ti, rust_expr)
-            };
             let sub_usr = format!("__lifted_sub_{idx}");
             if sub_mutated {
-                mutated_binding_usrs.insert(sub_usr.clone());
+                state.mutated_binding_usrs.insert(sub_usr.clone());
             }
-            used_bindings.push((
+            state.used_bindings.push((
                 LocalBinding {
                     rust_name: sub_rust.clone(),
                     type_info: sub_ti,
@@ -983,7 +950,163 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                 sub_rust,
             ));
         }
+        Ok(())
+    }
 
+    fn translate_lifted_capturing_subexpr(
+        &mut self,
+        sub_node: Cursor<'tu>,
+    ) -> Result<(TypeInfo, String), String> {
+        let is_standalone_lambda = sub_node.kind() == K::LAMBDA_EXPR;
+        let mut ti = classify_type(sub_node.ty())?;
+        ti.category = TypeCategory::Record;
+        ti.bound_captures = Some(if is_standalone_lambda {
+            self.lambda_capture_tuple(sub_node)
+        } else {
+            self.bind_capture_tuple(sub_node)?
+        });
+        self.register_type(&ti);
+        // Only the outermost bind meets the boundary; a nested one
+        // contributes its captures to the enclosing tuple. A posting
+        // call's captures always cross to the target sequence.
+        let was_outermost = self.binds_in_progress.is_empty();
+        let posts = !is_standalone_lambda && analyzer::is_args_to_target_call(sub_node);
+        if posts {
+            analyzer::note_assumption("contract:rust::args_to_target");
+        }
+        let report = (was_outermost && !posts).then(|| {
+            analyzer::callback_value_is_handed(
+                self.fn_cursor,
+                &self.parents,
+                sub_node,
+                self.sig.owner,
+                self.fx,
+            )
+        });
+        if let Some(e) = report.as_ref().and_then(|r| r.contract_error.clone()) {
+            return Err(format!("contract_error:{e}"));
+        }
+        let (requirement, consumers) = if posts {
+            let h = analyzer::HandOff::Escapes("args_to_target".to_string());
+            (Some(Requirement::of(&h)), vec![(h, None)])
+        } else {
+            match report {
+                Some(r) => {
+                    for dep in &r.deps {
+                        analyzer::note_record(dep.record("bind"));
+                    }
+                    (r.requirement, r.consumers)
+                }
+                None => (None, Vec::new()),
+            }
+        };
+        self.binds_in_progress.insert(sub_node.key());
+        let rust_expr_res = self.emit_value_thunk(sub_node, &ti);
+        self.binds_in_progress.remove(&sub_node.key());
+        let mut rust_expr = rust_expr_res?;
+        for (h, site) in &consumers {
+            let consumer = h.consumer();
+            // A storage or operator consumer (`param x`, `field y`,
+            // `assignment`, `return`, `<unresolved call>`) names no
+            // callee.
+            if !posts
+                && !matches!(consumer, "return" | "assignment" | "member_initializer")
+                && consumer.chars().all(|c| c.is_alphanumeric() || matches!(c, ':' | '_' | '~'))
+            {
+                analyzer::note_assumption(format!("hand_off:{}({consumer})", h.kind()));
+                analyzer::note_record(analyzer::requirement_record(
+                    "hand_off",
+                    consumer,
+                    site.as_ref().map_or("", |s| s.callee_usr.as_str()),
+                    site.as_ref().map(|s| s.param_index),
+                    &Requirement::of(h),
+                    if matches!(h, analyzer::HandOff::Declared { .. }) { "declaration" } else { "default" },
+                    "checked",
+                ));
+            }
+        }
+        // A bind handed to a TU-local callee with a contract type is
+        // also checked against that callee's `CanCall` impl, which
+        // composes what its own callees need. The capture type is
+        // taken from the value, not spelled, so its lifetimes are
+        // the real ones.
+        for (_, site) in &consumers {
+            let Some(site) = site else { continue };
+            let Some(c) = self.contracts.get(&site.callee_usr) else { continue };
+            if c.in_cycle {
+                analyzer::note_assumption(format!("unresolved:callback_contract_cycle({})", c.qname));
+                continue;
+            }
+            let Some(j) = c.slots.iter().position(|s| *s == site.param_index) else { continue };
+            let env: Vec<String> =
+                (0..c.slots.len()).map(|m| if m == j { "E".to_string() } else { "()".to_string() }).collect();
+            analyzer::note_assumption(format!("check:callback_contract({})", c.qname));
+            let ffi = format!("super::{}_ffi", self.module_name);
+            rust_expr = format!(
+                "{{ let __cb = {rust_expr}; {{ fn __need<F: {ffi}::CanCall<({},)>, E>(_: &E) {{}} __need::<{ffi}::{}, _>(&__cb); }} __cb }}",
+                env.join(", "),
+                c.type_name
+            );
+        }
+        if let Some(r) = requirement {
+            analyzer::note_assumption(format!("check:callback_bound({})", r.describe()));
+            // The capture tuple the check runs on, for reading a
+            // rejection without the generated module.
+            analyzer::note_record(format!(
+                "{{\"subject\": \"bind\", \"shadow\": \"{}\", \"bound\": \"{}\"}}",
+                ti.rust_type_with_lt("'_").replace('"', "'"),
+                r.describe()
+            ));
+            if r.bounds.static_
+                && analyzer::direct_consumer_param_has_attr(
+                    &self.parents,
+                    sub_node,
+                    "rust::result_to_origin",
+                )
+            {
+                if let Some(shadow) = self.result_shadow_type(sub_node) {
+                    analyzer::note_assumption("check:result_send");
+                    rust_expr = format!(
+                        "{{ require_send_value::<{shadow}>(); {rust_expr} }}"
+                    );
+                }
+            }
+            if r.origin_reply {
+                analyzer::note_assumption("contract:rust::reply_on_origin");
+            }
+            for receiver_usr in &r.receivers {
+                let scope = self
+                    .env
+                    .get(receiver_usr)
+                    .map(|b| b.rust_name.clone())
+                    .ok_or_else(|| {
+                        format!("join_on_drop receiver {receiver_usr} is not a translated local")
+                    })?;
+                analyzer::note_assumption("contract:rust::join_on_drop");
+                rust_expr = format!("require_send_scoped(&mut {scope}, {rust_expr})");
+            }
+            // A return under the function's own `rust::returns`
+            // declaration is checked by a function of its own name,
+            // so that the rejection names the contract it refutes.
+            let returned_declared = consumers
+                .iter()
+                .any(|(h, _)| matches!(h, analyzer::HandOff::Declared { consumer, .. } if consumer == "return"));
+            let check = if returned_declared && r.declared {
+                r.check_fn().replacen("require_declared_", "require_returns_", 1)
+            } else {
+                r.check_fn().to_string()
+            };
+            rust_expr = format!("{check}({rust_expr})");
+        }
+        Ok((ti, rust_expr))
+    }
+
+    fn walk_thunk_effects(
+        &mut self,
+        expr: Cursor<'tu>,
+        lifted_keys: &HashSet<CursorKey>,
+        state: &mut ThunkAnalysis,
+    ) -> Result<(), String> {
         for n in expr.walk() {
             let access = match n.kind() {
                 K::CALL_EXPR => analyzer::shared_owner_mutable_access(n),
@@ -1007,18 +1130,18 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                     self.saw_guard_temporary = true;
                 }
                 if let Some((kind, _)) = analyzer::classify_call(n, self.sig.owner, self.fx) {
-                    has_external_call = true;
+                    state.has_external_call = true;
                     if kind == "self_mut" {
-                        has_self_mut_call = true;
+                        state.has_self_mut_call = true;
                     }
                 }
                 for dup_src in self.call_duplicate_mut_sources(n) {
-                    duplicate_call_sources.insert(dup_src.clone());
+                    state.duplicate_call_sources.insert(dup_src.clone());
                     if dup_src == "__this__" {
-                        has_self_mut_call = true;
-                        needs_this = true;
+                        state.has_self_mut_call = true;
+                        state.needs_this = true;
                     } else {
-                        mutated_binding_usrs.insert(dup_src);
+                        state.mutated_binding_usrs.insert(dup_src);
                     }
                 }
                 // A callable handed to a `rust::result_to_origin` parameter
@@ -1033,178 +1156,35 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                     analyzer::note_assumption("contract:rust::result_to_origin");
                     if let Some(shadow) = self.result_shadow_type(arg) {
                         analyzer::note_assumption("check:result_send");
-                        result_checks.push(format!("require_send_value::<{shadow}>();"));
+                        state
+                            .result_checks
+                            .push(format!("require_send_value::<{shadow}>();"));
                     }
                 }
             }
             if n.kind() == K::STMT_EXPR {
-                let mut local_scalar_usrs: HashSet<String> = HashSet::new();
-                for inner in walk_without_lambda_bodies(n) {
-                    if inner.kind() == K::VAR_DECL
-                        && inner.storage_class() != StorageClass::STATIC
-                        && !inner.is_thread_local()
-                        && !self.env.contains_key(&inner.usr())
-                    {
-                        let ck = inner.ty().canonical().kind();
-                        if matches!(
-                            ck,
-                            TK::RECORD
-                                | TK::CONSTANTARRAY
-                                | TK::VARIABLEARRAY
-                                | TK::INCOMPLETEARRAY
-                        ) && !analyzer::is_non_owning_type(inner.ty())
-                        {
-                            self.saw_guard_temporary = true;
-                        } else if !matches!(ck, TK::POINTER | TK::NULLPTR) {
-                            local_scalar_usrs.insert(inner.usr());
-                        } else {
-                            let du = inner.usr();
-                            if walk_without_lambda_bodies(n).into_iter().any(|rn| {
-                                rn.kind() == K::DECL_REF_EXPR
-                                    && rn.referenced().is_some_and(|r| r.usr() == du)
-                                    && analyzer::scalar_decl_ref_is_borrowed(rn, &self.parents)
-                            }) {
-                                self.saw_guard_temporary = true;
-                            }
-                        }
-                    }
-                }
-                if !local_scalar_usrs.is_empty()
-                    && walk_without_lambda_bodies(n).into_iter().any(|rn| {
-                        rn.kind() == K::DECL_REF_EXPR
-                            && rn.referenced().is_some_and(|r| local_scalar_usrs.contains(&r.usr()))
-                            && (analyzer::scalar_decl_ref_is_borrowed(rn, &self.parents)
-                                || analyzer::strip_up(&self.parents, rn).is_some_and(|up| {
-                                    up.ty().canonical().kind() == TK::LVALUEREFERENCE
-                                        || up.kind() == K::COMPOUND_STMT
-                                }))
-                    })
-                {
-                    self.saw_guard_temporary = true;
-                }
+                self.check_thunk_stmt_expr_temps(n);
             }
             if n.kind() == K::CXX_CONST_CAST_EXPR {
                 match self.check_scott_meyers_const_cast(n)? {
                     None => {}
                     Some(true) => {
-                        needs_this = true;
-                        has_self_mut_call = true;
-                        has_scott_meyers_mut = true;
+                        state.needs_this = true;
+                        state.has_self_mut_call = true;
+                        state.has_scott_meyers_mut = true;
                     }
                     Some(false) => {
-                        result_checks.push("require_const_cast_mutable::<()>();".to_string());
+                        state
+                            .result_checks
+                            .push("require_const_cast_mutable::<()>();".to_string());
                     }
                 }
             }
             if n.kind() == K::CXX_THIS_EXPR {
-                needs_this = true;
+                state.needs_this = true;
             } else if n.kind() == K::MEMBER_REF_EXPR && self.sig.has_this {
                 if let Some(f) = analyzer::own_field_ref(n, self.sig.owner) {
-                    needs_this = true;
-                    let fname = f.spelling();
-                    if let Some(lock) = analyzer::guarded_by_lock(f) {
-                        let enclosing_lam = {
-                            let mut anc = analyzer::parent_of(&self.parents, n);
-                            let mut found = None;
-                            while let Some(a) = anc {
-                                if a.kind() == K::LAMBDA_EXPR {
-                                    found = Some(a);
-                                    break;
-                                }
-                                if a.key() == expr.key() {
-                                    break;
-                                }
-                                anc = analyzer::parent_of(&self.parents, a);
-                            }
-                            found
-                        };
-                        if let Some(lam) = enclosing_lam {
-                            if self.translated_lambdas.contains(&lam.key()) {
-                                if self.lambda_runs_synchronously_on_caller(lam) {
-                                    if let Some((_, guard)) = self
-                                        .lock_guards
-                                        .iter()
-                                        .rev()
-                                        .find(|(l, _)| *l == lock)
-                                        .filter(|(_, g)| !g.is_empty())
-                                    {
-                                        lock_held_fields.insert(fname.clone());
-                                        if !self.lock_guards_for_result.contains(guard) {
-                                            self.lock_guards_for_result.push(guard.clone());
-                                        }
-                                    }
-                                }
-                            } else {
-                                if !self.lambda_runs_synchronously_on_caller(lam) {
-                                    return Err(format!(
-                                        "thread_safety:guarded_field_without_lock:{fname}"
-                                    ));
-                                }
-                                if self.lock_untracked.contains(&lock) {
-                                    return Err(format!(
-                                        "thread_safety:lock_state_not_tracked:{fname}"
-                                    ));
-                                }
-                                let Some((_, guard)) = self
-                                    .lock_guards
-                                    .iter()
-                                    .rev()
-                                    .find(|(l, _)| *l == lock)
-                                    .filter(|(_, g)| !g.is_empty())
-                                else {
-                                    return Err(format!(
-                                        "thread_safety:guarded_field_without_lock:{fname}"
-                                    ));
-                                };
-                                analyzer::note_assumption(format!("lock_held:{lock}"));
-                                lock_held_fields.insert(fname.clone());
-                                if !self.lock_guards_for_result.contains(guard) {
-                                    self.lock_guards_for_result.push(guard.clone());
-                                }
-                            }
-                        } else if matches!(self.fn_cursor.kind(), K::CONSTRUCTOR | K::DESTRUCTOR) {
-                            analyzer::note_assumption("lock_exclusive:ctor_dtor");
-                            lock_held_fields.insert(fname.clone());
-                        } else {
-                            if self.lock_untracked.contains(&lock) {
-                                return Err(format!(
-                                    "thread_safety:lock_state_not_tracked:{fname}"
-                                ));
-                            }
-                            let Some((_, guard)) = self
-                                .lock_guards
-                                .iter()
-                                .rev()
-                                .find(|(l, _)| *l == lock)
-                                .filter(|(_, g)| !g.is_empty())
-                            else {
-                                return Err(format!(
-                                    "thread_safety:guarded_field_without_lock:{fname}"
-                                ));
-                            };
-                            analyzer::note_assumption(format!("lock_held:{lock}"));
-                            lock_held_fields.insert(fname.clone());
-                            if !self.lock_guards_for_result.contains(guard) {
-                                self.lock_guards_for_result.push(guard.clone());
-                            }
-                        }
-                    }
-                    let (mutate, reassign, deref) = analyzer::field_use(n, f, &self.parents);
-                    let is_ptr_slot =
-                        analyzer::non_owning_ptr(f) || analyzer::is_unique_ptr_type(f.ty());
-                    if is_ptr_slot {
-                        accessed_ptr_fields.insert(fname.clone());
-                    }
-                    let fk = f.ty().canonical().kind();
-                    if (2..=23).contains(&fk.0) || fk == TK::ENUM {
-                        scalar_fields.insert(fname.clone());
-                    }
-                    let entry = accessed_fields
-                        .entry(fname)
-                        .or_insert((false, false, false));
-                    entry.0 |= mutate;
-                    entry.1 |= reassign;
-                    entry.2 |= deref;
+                    self.record_thunk_own_field_access(expr, n, f, state)?;
                 } else {
                     let mc = n.children();
                     let is_member = n.referenced().is_some_and(|r| {
@@ -1212,10 +1192,10 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                             || r.kind() == K::FIELD_DECL
                     });
                     if mc.is_empty() && is_member {
-                        needs_this = true;
+                        state.needs_this = true;
                     } else if let Some(&mc0) = mc.first() {
                         if analyzer::strip_implicit(mc0).kind() == K::CXX_THIS_EXPR {
-                            needs_this = true;
+                            state.needs_this = true;
                         }
                     }
                     self.check_other_guarded_field(expr, n)?;
@@ -1229,189 +1209,310 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                 if let Some(r) = n.referenced() {
                     let u = r.usr();
                     if let Some(b) = self.env.get(&u) {
-                        if seen_usrs.insert(u.clone()) {
-                            used_bindings.push((b.clone(), b.rust_name.clone()));
+                        if state.seen_usrs.insert(u.clone()) {
+                            state.used_bindings.push((b.clone(), b.rust_name.clone()));
                         }
                         let by_ref = analyzer::strip_up(&self.parents, n)
                             .filter(|l| l.kind() == K::LAMBDA_EXPR)
                             .is_some_and(|l| analyzer::lambda_captures_decl_by_ref(l, r));
                         if by_ref && !analyzer::is_const_type(r.ty()) {
-                            mutated_binding_usrs.insert(u.clone());
-                            borrowed_scalar_usrs.insert(u);
+                            state.mutated_binding_usrs.insert(u.clone());
+                            state.borrowed_scalar_usrs.insert(u);
                         }
                     }
                 }
             } else if n.kind() == K::DECL_REF_EXPR {
                 if let Some(r) = n.referenced() {
-                    let u = r.usr();
-                    if let Some(b) = self.env.get(&u) {
-                        if seen_usrs.insert(u.clone()) {
-                            used_bindings.push((b.clone(), b.rust_name.clone()));
-                        }
-                        let is_borrowed_scalar_here =
-                            analyzer::scalar_decl_ref_is_borrowed(n, &self.parents)
-                                || ((self.eval_ctx.local_ref_init || self.eval_ctx.return_expr)
-                                    && analyzer::strip_implicit(expr).key() == n.key());
-                        let enclosing_lam = {
-                            let mut anc = analyzer::parent_of(&self.parents, n);
-                            let mut found = None;
-                            while let Some(a) = anc {
-                                if a.kind() == K::LAMBDA_EXPR {
-                                    found = Some(a);
-                                    break;
-                                }
-                                if a.key() == expr.key() {
-                                    break;
-                                }
-                                anc = analyzer::parent_of(&self.parents, a);
-                            }
-                            found
-                        };
-                        let captured_mut_by_ref = enclosing_lam.is_some_and(|lam| {
-                            analyzer::lambda_captures_decl_by_ref(lam, r)
-                                && !analyzer::is_const_type(r.ty())
-                        });
-                        if is_borrowed_scalar_here || captured_mut_by_ref {
-                            borrowed_scalar_usrs.insert(u.clone());
-                        }
-                        let is_scalar_cat = matches!(
-                            b.type_info.category,
-                            TypeCategory::Bool
-                                | TypeCategory::Int
-                                | TypeCategory::Uint
-                                | TypeCategory::Float
-                                | TypeCategory::Enum
-                        );
-                        let mut decl_mutated = captured_mut_by_ref
-                            || analyzer::member_or_deref_mutates(n, &self.parents)
-                            || (self.eval_ctx.mut_ret_thunk
-                                && !b.type_info.is_cpp_const_ref
-                                && (!is_scalar_cat || is_borrowed_scalar_here));
-                        if let Some(up) = analyzer::strip_up(&self.parents, n) {
-                            if up.kind() == K::MEMBER_REF_EXPR {
-                                if let Some(m) = up.referenced() {
-                                    if self
-                                        .sig_by_usr
-                                        .get(&m.usr())
-                                        .is_some_and(|msig| msig.this_is_mut)
-                                    {
-                                        decl_mutated = true;
-                                    }
-                                }
-                            }
-                        }
-                        if decl_mutated {
-                            mutated_binding_usrs.insert(u);
-                        }
-                    } else if analyzer::is_nonlocal_var_decl(r)
-                        && !r.is_thread_local()
-                        && !analyzer::is_safe_static_var(r)
-                    {
-                        let (mentions_local, acc, is_local_static) =
-                            if let Some(&(ml, la)) = self.local_static_info.get(&u) {
-                                (ml, la, true)
-                            } else if r
-                                .semantic_parent()
-                                .is_some_and(|p| analyzer::is_func_kind(p.kind()))
-                            {
-                                (
-                                    false,
-                                    analyzer::var_static_access_in_scope(
-                                        self.fn_cursor,
-                                        Some(self.fn_cursor),
-                                        r,
-                                    ),
-                                    true,
-                                )
-                            } else {
-                                (
-                                    false,
-                                    self.tu_static_access
-                                        .get(&u)
-                                        .copied()
-                                        .unwrap_or(analyzer::StaticAccess::Uncertain),
-                                    false,
-                                )
-                            };
-                        let returns_mut_from_static = self.sig.ret_info.category
-                            == TypeCategory::MutRef
-                            && Self::expr_projects_from_decl(self.fn_cursor, expr, &u)
-                            && (self.eval_ctx.return_expr
-                                || Self::fn_returns_projection_from_decl(self.fn_cursor, &u));
-                        let r_in_main_cc = r
-                            .location()
-                            .file
-                            .as_deref()
-                            .map(analyzer::lex_normpath)
-                            .as_deref()
-                            == Some(self.abs_path);
-                        if returns_mut_from_static {
-                            result_checks
-                                .push("require_const_cast_mutable::<()>();".to_string());
-                        } else if !is_local_static
-                            && !analyzer::is_const_type(r.ty())
-                            && (!r.is_tu_local_linkage() || !r_in_main_cc)
-                        {
-                            return Err(format!(
-                                "external_mutable_static:{}",
-                                r.spelling()
-                            ));
-                        } else if matches!(
-                            acc,
-                            analyzer::StaticAccess::SlotMutable
-                                | analyzer::StaticAccess::PointeeMutable
-                        ) {
-                            if analyzer::is_provably_unsync_static_mutation(r.ty(), acc) {
-                                result_checks.push(
-                                    "{ static mut __OXID_MUTABLE_STATIC: u8 = 0; let _ = __OXID_MUTABLE_STATIC; }"
-                                        .to_string(),
-                                );
-                            } else {
-                                return Err(format!("unverified_sync_static:{}", r.spelling()));
-                            }
-                        } else if acc == analyzer::StaticAccess::ReadOnly {
-                            let sr = analyzer::strip_ref(r.ty());
-                            let inner_ty = if analyzer::type_has_attr(sr, "rust::lazy_lock")
-                                && sr.canonical().num_template_arguments() > 0
-                            {
-                                sr.canonical().template_argument_type(0).unwrap_or(sr)
-                            } else {
-                                sr
-                            };
-                            match analyzer::decide_lazy_lock_sync(inner_ty, mentions_local, false) {
-                                analyzer::StaticSyncCheck::Sync => {
-                                    analyzer::note_assumption(format!(
-                                        "sync_static:{}",
-                                        r.spelling()
-                                    ));
-                                }
-                                analyzer::StaticSyncCheck::NotSync => {
-                                    result_checks
-                                        .push("require_sync_value::<*mut ()>();".to_string());
-                                }
-                                analyzer::StaticSyncCheck::Undecided => {
-                                    return Err(format!(
-                                        "unverified_sync_static:{}",
-                                        r.spelling()
-                                    ));
-                                }
-                            }
-                        } else {
-                            return Err(format!("uncertain_static_access:{}", r.spelling()));
-                        }
+                    self.record_thunk_decl_ref(expr, n, r, state)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn check_thunk_stmt_expr_temps(&mut self, stmt_expr: Cursor<'tu>) {
+        let mut local_scalar_usrs: HashSet<String> = HashSet::new();
+        for inner in walk_without_lambda_bodies(stmt_expr) {
+            if inner.kind() == K::VAR_DECL
+                && inner.storage_class() != StorageClass::STATIC
+                && !inner.is_thread_local()
+                && !self.env.contains_key(&inner.usr())
+            {
+                let ck = inner.ty().canonical().kind();
+                if matches!(
+                    ck,
+                    TK::RECORD | TK::CONSTANTARRAY | TK::VARIABLEARRAY | TK::INCOMPLETEARRAY
+                ) && !analyzer::is_non_owning_type(inner.ty())
+                {
+                    self.saw_guard_temporary = true;
+                } else if !matches!(ck, TK::POINTER | TK::NULLPTR) {
+                    local_scalar_usrs.insert(inner.usr());
+                } else {
+                    let du = inner.usr();
+                    if walk_without_lambda_bodies(stmt_expr).into_iter().any(|rn| {
+                        rn.kind() == K::DECL_REF_EXPR
+                            && rn.referenced().is_some_and(|r| r.usr() == du)
+                            && analyzer::scalar_decl_ref_is_borrowed(rn, &self.parents)
+                    }) {
+                        self.saw_guard_temporary = true;
                     }
                 }
             }
         }
+        if !local_scalar_usrs.is_empty()
+            && walk_without_lambda_bodies(stmt_expr).into_iter().any(|rn| {
+                rn.kind() == K::DECL_REF_EXPR
+                    && rn.referenced().is_some_and(|r| local_scalar_usrs.contains(&r.usr()))
+                    && (analyzer::scalar_decl_ref_is_borrowed(rn, &self.parents)
+                        || analyzer::strip_up(&self.parents, rn).is_some_and(|up| {
+                            up.ty().canonical().kind() == TK::LVALUEREFERENCE
+                                || up.kind() == K::COMPOUND_STMT
+                        }))
+            })
+        {
+            self.saw_guard_temporary = true;
+        }
+    }
 
+    fn record_thunk_own_field_access(
+        &mut self,
+        expr: Cursor<'tu>,
+        n: Cursor<'tu>,
+        f: Cursor<'tu>,
+        state: &mut ThunkAnalysis,
+    ) -> Result<(), String> {
+        state.needs_this = true;
+        let fname = f.spelling();
+        if let Some(lock) = analyzer::guarded_by_lock(f) {
+            let enclosing_lam = enclosing_lambda_within(&self.parents, n, expr);
+            if let Some(lam) = enclosing_lam {
+                if self.translated_lambdas.contains(&lam.key()) {
+                    if self.lambda_runs_synchronously_on_caller(lam) {
+                        if let Some((_, guard)) = self
+                            .lock_guards
+                            .iter()
+                            .rev()
+                            .find(|(l, _)| *l == lock)
+                            .filter(|(_, g)| !g.is_empty())
+                        {
+                            state.lock_held_fields.insert(fname.clone());
+                            if !self.lock_guards_for_result.contains(guard) {
+                                self.lock_guards_for_result.push(guard.clone());
+                            }
+                        }
+                    }
+                } else {
+                    if !self.lambda_runs_synchronously_on_caller(lam) {
+                        return Err(format!("thread_safety:guarded_field_without_lock:{fname}"));
+                    }
+                    if self.lock_untracked.contains(&lock) {
+                        return Err(format!("thread_safety:lock_state_not_tracked:{fname}"));
+                    }
+                    let Some((_, guard)) = self
+                        .lock_guards
+                        .iter()
+                        .rev()
+                        .find(|(l, _)| *l == lock)
+                        .filter(|(_, g)| !g.is_empty())
+                    else {
+                        return Err(format!("thread_safety:guarded_field_without_lock:{fname}"));
+                    };
+                    analyzer::note_assumption(format!("lock_held:{lock}"));
+                    state.lock_held_fields.insert(fname.clone());
+                    if !self.lock_guards_for_result.contains(guard) {
+                        self.lock_guards_for_result.push(guard.clone());
+                    }
+                }
+            } else if matches!(self.fn_cursor.kind(), K::CONSTRUCTOR | K::DESTRUCTOR) {
+                analyzer::note_assumption("lock_exclusive:ctor_dtor");
+                state.lock_held_fields.insert(fname.clone());
+            } else {
+                if self.lock_untracked.contains(&lock) {
+                    return Err(format!("thread_safety:lock_state_not_tracked:{fname}"));
+                }
+                let Some((_, guard)) = self
+                    .lock_guards
+                    .iter()
+                    .rev()
+                    .find(|(l, _)| *l == lock)
+                    .filter(|(_, g)| !g.is_empty())
+                else {
+                    return Err(format!("thread_safety:guarded_field_without_lock:{fname}"));
+                };
+                analyzer::note_assumption(format!("lock_held:{lock}"));
+                state.lock_held_fields.insert(fname.clone());
+                if !self.lock_guards_for_result.contains(guard) {
+                    self.lock_guards_for_result.push(guard.clone());
+                }
+            }
+        }
+        let (mutate, reassign, deref) = analyzer::field_use(n, f, &self.parents);
+        let is_ptr_slot = analyzer::non_owning_ptr(f) || analyzer::is_unique_ptr_type(f.ty());
+        if is_ptr_slot {
+            state.accessed_ptr_fields.insert(fname.clone());
+        }
+        let fk = f.ty().canonical().kind();
+        if (2..=23).contains(&fk.0) || fk == TK::ENUM {
+            state.scalar_fields.insert(fname.clone());
+        }
+        let entry = state.accessed_fields.entry(fname).or_insert((false, false, false));
+        entry.0 |= mutate;
+        entry.1 |= reassign;
+        entry.2 |= deref;
+        Ok(())
+    }
+
+    fn record_thunk_decl_ref(
+        &self,
+        expr: Cursor<'tu>,
+        n: Cursor<'tu>,
+        r: Cursor<'tu>,
+        state: &mut ThunkAnalysis,
+    ) -> Result<(), String> {
+        let u = r.usr();
+        if let Some(b) = self.env.get(&u) {
+            if state.seen_usrs.insert(u.clone()) {
+                state.used_bindings.push((b.clone(), b.rust_name.clone()));
+            }
+            let is_borrowed_scalar_here = analyzer::scalar_decl_ref_is_borrowed(n, &self.parents)
+                || ((self.eval_ctx.local_ref_init || self.eval_ctx.return_expr)
+                    && analyzer::strip_implicit(expr).key() == n.key());
+            let enclosing_lam = enclosing_lambda_within(&self.parents, n, expr);
+            let captured_mut_by_ref = enclosing_lam.is_some_and(|lam| {
+                analyzer::lambda_captures_decl_by_ref(lam, r) && !analyzer::is_const_type(r.ty())
+            });
+            if is_borrowed_scalar_here || captured_mut_by_ref {
+                state.borrowed_scalar_usrs.insert(u.clone());
+            }
+            let is_scalar_cat = matches!(
+                b.type_info.category,
+                TypeCategory::Bool
+                    | TypeCategory::Int
+                    | TypeCategory::Uint
+                    | TypeCategory::Float
+                    | TypeCategory::Enum
+            );
+            let mut decl_mutated = captured_mut_by_ref
+                || analyzer::member_or_deref_mutates(n, &self.parents)
+                || (self.eval_ctx.mut_ret_thunk
+                    && !b.type_info.is_cpp_const_ref
+                    && (!is_scalar_cat || is_borrowed_scalar_here));
+            if let Some(up) = analyzer::strip_up(&self.parents, n) {
+                if up.kind() == K::MEMBER_REF_EXPR {
+                    if let Some(m) = up.referenced() {
+                        if self.sig_by_usr.get(&m.usr()).is_some_and(|msig| msig.this_is_mut) {
+                            decl_mutated = true;
+                        }
+                    }
+                }
+            }
+            if decl_mutated {
+                state.mutated_binding_usrs.insert(u);
+            }
+        } else if analyzer::is_nonlocal_var_decl(r)
+            && !r.is_thread_local()
+            && !analyzer::is_safe_static_var(r)
+        {
+            self.check_thunk_nonlocal_static(expr, r, &u, &mut state.result_checks)?;
+        }
+        Ok(())
+    }
+
+    fn check_thunk_nonlocal_static(
+        &self,
+        expr: Cursor<'tu>,
+        r: Cursor<'tu>,
+        u: &str,
+        result_checks: &mut Vec<String>,
+    ) -> Result<(), String> {
+        let (mentions_local, acc, is_local_static) =
+            if let Some(&(ml, la)) = self.local_static_info.get(u) {
+                (ml, la, true)
+            } else if r.semantic_parent().is_some_and(|p| analyzer::is_func_kind(p.kind())) {
+                (
+                    false,
+                    analyzer::var_static_access_in_scope(self.fn_cursor, Some(self.fn_cursor), r),
+                    true,
+                )
+            } else {
+                (
+                    false,
+                    self.tu_static_access
+                        .get(u)
+                        .copied()
+                        .unwrap_or(analyzer::StaticAccess::Uncertain),
+                    false,
+                )
+            };
+        let returns_mut_from_static = self.sig.ret_info.category == TypeCategory::MutRef
+            && Self::expr_projects_from_decl(self.fn_cursor, expr, u)
+            && (self.eval_ctx.return_expr
+                || Self::fn_returns_projection_from_decl(self.fn_cursor, u));
+        let r_in_main_cc = r
+            .location()
+            .file
+            .as_deref()
+            .map(analyzer::lex_normpath)
+            .as_deref()
+            == Some(self.abs_path);
+        if returns_mut_from_static {
+            result_checks.push("require_const_cast_mutable::<()>();".to_string());
+        } else if !is_local_static
+            && !analyzer::is_const_type(r.ty())
+            && (!r.is_tu_local_linkage() || !r_in_main_cc)
+        {
+            return Err(format!("external_mutable_static:{}", r.spelling()));
+        } else if matches!(
+            acc,
+            analyzer::StaticAccess::SlotMutable | analyzer::StaticAccess::PointeeMutable
+        ) {
+            if analyzer::is_provably_unsync_static_mutation(r.ty(), acc) {
+                result_checks.push(
+                    "{ static mut __OXID_MUTABLE_STATIC: u8 = 0; let _ = __OXID_MUTABLE_STATIC; }"
+                        .to_string(),
+                );
+            } else {
+                return Err(format!("unverified_sync_static:{}", r.spelling()));
+            }
+        } else if acc == analyzer::StaticAccess::ReadOnly {
+            let sr = analyzer::strip_ref(r.ty());
+            let inner_ty = if analyzer::type_has_attr(sr, "rust::lazy_lock")
+                && sr.canonical().num_template_arguments() > 0
+            {
+                sr.canonical().template_argument_type(0).unwrap_or(sr)
+            } else {
+                sr
+            };
+            match analyzer::decide_lazy_lock_sync(inner_ty, mentions_local, false) {
+                analyzer::StaticSyncCheck::Sync => {
+                    analyzer::note_assumption(format!("sync_static:{}", r.spelling()));
+                }
+                analyzer::StaticSyncCheck::NotSync => {
+                    result_checks.push("require_sync_value::<*mut ()>();".to_string());
+                }
+                analyzer::StaticSyncCheck::Undecided => {
+                    return Err(format!("unverified_sync_static:{}", r.spelling()));
+                }
+            }
+        } else {
+            return Err(format!("uncertain_static_access:{}", r.spelling()));
+        }
+        Ok(())
+    }
+
+    fn update_local_ref_alias_tracking(
+        &mut self,
+        expr: Cursor<'tu>,
+        state: &mut ThunkAnalysis,
+    ) -> (bool, BTreeSet<String>) {
         let had_aliased_local_ref = self.has_aliased_local_ref;
         let prev_aliased_usrs = self.aliased_ref_binding_usrs.clone();
 
         if self.eval_ctx.local_ref_init {
-            if needs_this && !self.eval_ctx.guard_local_init {
+            if state.needs_this && !self.eval_ctx.guard_local_init {
                 self.borrowed_source_rust_names.insert("__oxid_this".to_string());
             }
-            for (b, _) in &used_bindings {
+            for (b, _) in &state.used_bindings {
                 if !b.is_this
                     && !b.usr.is_empty()
                     && matches!(
@@ -1424,18 +1525,17 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
             }
             let has_any_call = expr.walk().into_iter().any(|n| n.kind() == K::CALL_EXPR);
             let is_pure_readonly_own_field_ref = !has_any_call
-                && !accessed_fields.is_empty()
-                && accessed_ptr_fields.is_empty()
-                && accessed_fields.keys().all(|f| {
-                    !self.sig.mutated_fields.contains(f)
-                        && !self.sig.reassigned_fields.contains(f)
+                && !state.accessed_fields.is_empty()
+                && state.accessed_ptr_fields.is_empty()
+                && state.accessed_fields.keys().all(|f| {
+                    !self.sig.mutated_fields.contains(f) && !self.sig.reassigned_fields.contains(f)
                 });
             if !is_pure_readonly_own_field_ref {
-                if needs_this && !self.eval_ctx.guard_local_init {
+                if state.needs_this && !self.eval_ctx.guard_local_init {
                     self.has_aliased_local_ref = true;
                 }
                 if self.eval_ctx.interior_ref_init {
-                    for (b, _) in &used_bindings {
+                    for (b, _) in &state.used_bindings {
                         if !b.is_this
                             && !b.usr.is_empty()
                             && matches!(
@@ -1450,35 +1550,47 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
             }
         }
 
-        if has_external_call && (had_aliased_local_ref || !prev_aliased_usrs.is_empty()) {
+        if state.has_external_call && (had_aliased_local_ref || !prev_aliased_usrs.is_empty()) {
             for u in &prev_aliased_usrs {
                 if let Some(b) = self.env.get(u) {
-                    if seen_usrs.insert(u.clone()) {
-                        used_bindings.push((b.clone(), b.rust_name.clone()));
+                    if state.seen_usrs.insert(u.clone()) {
+                        state.used_bindings.push((b.clone(), b.rust_name.clone()));
                     }
                     if matches!(
                         b.type_info.category,
                         TypeCategory::MutRef | TypeCategory::ScopedRecord
                     ) {
-                        mutated_binding_usrs.insert(u.clone());
+                        state.mutated_binding_usrs.insert(u.clone());
                     }
                 }
             }
         }
 
-        let has_delete_this_hazard = expr.kind() == K::CXX_DELETE_EXPR && needs_this;
-        let has_escape_hazard = self.sig.has_this && escaping.contains("__this__");
-        let has_call_on_reassigned_field = has_external_call
-            && accessed_fields.iter().any(|(f, &(mutate, reassign, _))| {
-                !scalar_fields.contains(f)
+        (had_aliased_local_ref, prev_aliased_usrs)
+    }
+
+    fn compute_this_thunk_hazards(
+        &self,
+        expr: Cursor<'tu>,
+        lifted_keys: &HashSet<CursorKey>,
+        had_aliased_local_ref: bool,
+        state: &ThunkAnalysis,
+    ) -> ThisThunkHazards {
+        let has_delete_this = expr.kind() == K::CXX_DELETE_EXPR && state.needs_this;
+        let has_escape = self.sig.has_this && state.escaping.contains("__this__");
+        let has_call_on_reassigned_field = state.has_external_call
+            && state.accessed_fields.iter().any(|(f, &(mutate, reassign, _))| {
+                !state.scalar_fields.contains(f)
                     && self.sig.reassigned_fields.contains(f)
-                    && !lock_held_fields.contains(f)
-                    && ((accessed_ptr_fields.contains(f) && !reassign) || (!mutate && !reassign))
+                    && !state.lock_held_fields.contains(f)
+                    && ((state.accessed_ptr_fields.contains(f) && !reassign)
+                        || (!mutate && !reassign))
             });
-        let has_unverified_rawptr = accessed_fields
+        let has_unverified_rawptr = state
+            .accessed_fields
             .iter()
             .any(|(fname, (_, _, deref))| *deref && self.sig.unverified_rawptr_fields.contains(fname));
-        for (fname, (_, _, deref)) in &accessed_fields {
+        for (fname, (_, _, deref)) in &state.accessed_fields {
             if let (true, Some(basis)) = (*deref, self.sig.rawptr_field_basis.get(fname)) {
                 analyzer::note_assumption(*basis);
             }
@@ -1486,446 +1598,514 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
 
         let has_active_this_borrow = had_aliased_local_ref
             || self.borrowed_source_rust_names.contains("__oxid_this")
-            || has_lifted_field_ref;
-        let ext_call_mutates_this = has_self_mut_call
-            || (has_external_call
+            || state.has_lifted_field_ref;
+        let ext_call_mutates_this = state.has_self_mut_call
+            || (state.has_external_call
                 && has_active_this_borrow
                 && (!self.sig.mutated_fields.is_empty()
                     || !self.sig.reassigned_fields.is_empty()
                     || had_aliased_local_ref
-                    || has_lifted_field_ref));
+                    || state.has_lifted_field_ref));
 
-        if self.sig.has_this
-            && (needs_this
-                || ext_call_mutates_this
-                || has_delete_this_hazard
-                || has_escape_hazard
-                || has_call_on_reassigned_field
-                || has_unverified_rawptr)
-        {
-            if let Some(this_b) = self.env.get("__this__") {
-                // Lifted sub-expressions returning owned values evaluate before
-                // the exclusive `this` borrow so their temporary borrows end first.
-                let pos = used_bindings
-                    .iter()
-                    .position(|(b, _)| {
-                        !(b.usr.starts_with("__lifted_sub_")
-                            && !matches!(
-                                b.type_info.category,
-                                TypeCategory::Ptr | TypeCategory::ConstRef | TypeCategory::MutRef
-                            ))
-                    })
-                    .unwrap_or(used_bindings.len());
-                used_bindings.insert(pos, (this_b.clone(), "__oxid_this".to_string()));
-            }
-        }
-
-        let any_field_mutated = accessed_fields.values().any(|&(m, r, _)| m || r);
+        let any_field_mutated = state.accessed_fields.values().any(|&(m, r, _)| m || r);
         let is_pure_read_projection = self.eval_ctx.local_ref_init
-            && Self::expr_is_pure_read_projection(expr, &lifted_keys);
+            && Self::expr_is_pure_read_projection(expr, lifted_keys);
         let mut_ret_mutates_this = self.eval_ctx.mut_ret_thunk
             && (any_field_mutated
-                || has_scott_meyers_mut
+                || state.has_scott_meyers_mut
                 || !self.eval_ctx.local_ref_init
-                || accessed_ptr_fields.is_empty());
+                || state.accessed_ptr_fields.is_empty());
 
-        let mut thunk_params = Vec::new();
+        ThisThunkHazards {
+            has_delete_this,
+            has_escape,
+            has_call_on_reassigned_field,
+            has_unverified_rawptr,
+            ext_call_mutates_this,
+            any_field_mutated,
+            is_pure_read_projection,
+            mut_ret_mutates_this,
+        }
+    }
 
-        for (b, r_arg) in used_bindings {
-            let idx = thunk_params.len();
-            let ti = &b.type_info;
-            if b.is_this {
-                if has_delete_this_hazard {
-                    thunk_params.push(ThunkParam {
-                        extern_rust_ty: "usize".to_string(),
-                        wrapper_rust_ty: format!("CppOwned<{}>", self.sig.this_nominal),
-                        wrapper_to_raw: format!("p{idx}.into_raw()"),
-                        caller_rust_expr: "__oxid_this.reborrow()".to_string(),
-                    });
-                } else if has_escape_hazard {
-                    thunk_params.push(ThunkParam {
-                        extern_rust_ty: "usize".to_string(),
-                        wrapper_rust_ty: format!("CppMut<'static, {}>", self.sig.this_nominal),
-                        wrapper_to_raw: format!("p{idx}.raw()"),
-                        caller_rust_expr: "__oxid_this.reborrow()".to_string(),
-                    });
-                } else if has_call_on_reassigned_field {
-                    thunk_params.push(ThunkParam {
-                        extern_rust_ty: "usize".to_string(),
-                        wrapper_rust_ty: format!("CppRef<'a{idx}, {}>", self.sig.this_nominal),
-                        wrapper_to_raw: format!("p{idx}.raw()"),
-                        caller_rust_expr: "__oxid_this.as_const()".to_string(),
-                    });
-                    let idx2 = thunk_params.len();
-                    if self.sig.this_is_mut {
-                        let reborrow_expr = self.wrap_with_same_type_aliases(
-                            "__oxid_this",
-                            &self.sig.this_nominal,
-                            "__oxid_this.reborrow()".to_string(),
-                        );
-                        thunk_params.push(ThunkParam {
-                            extern_rust_ty: "usize".to_string(),
-                            wrapper_rust_ty: format!("CppMut<'a{idx2}, {}>", self.sig.this_nominal),
-                            wrapper_to_raw: format!("p{idx2}.raw()"),
-                            caller_rust_expr: reborrow_expr,
-                        });
-                    } else {
-                        thunk_params.push(Self::reentrant_const_this_param(idx2, &self.sig.this_nominal));
-                    }
-                } else if !self.sig.this_is_mut
-                    && ext_call_mutates_this
-                    && !any_field_mutated
-                    && !mut_ret_mutates_this
-                {
-                    thunk_params.push(Self::reentrant_const_this_param(idx, &self.sig.this_nominal));
-                } else if self.eval_ctx.local_ref_init
-                    && !mut_ret_mutates_this
-                    && !(self.eval_ctx.guard_local_init && any_field_mutated)
-                    && ((!any_field_mutated && !ext_call_mutates_this) || is_pure_read_projection)
-                {
-                    let caller_expr = if self.eval_ctx.return_expr {
-                        "__oxid_this.as_const()".to_string()
-                    } else {
-                        "__oxid_this.borrow_const()".to_string()
-                    };
-                    thunk_params.push(ThunkParam {
-                        extern_rust_ty: "usize".to_string(),
-                        wrapper_rust_ty: format!("CppRef<'a{idx}, {}>", self.sig.this_nominal),
-                        wrapper_to_raw: format!("p{idx}.raw()"),
-                        caller_rust_expr: caller_expr,
-                    });
-                } else if self.eval_ctx.lock_guard_init
-                    && !self.sig.this_is_mut
-                    && any_field_mutated
-                    && !ext_call_mutates_this
-                    && !mut_ret_mutates_this
-                    && accessed_fields.iter().filter(|(_, (m, r, _))| *m || *r).all(|(fname, _)| {
-                        self.sig.owner.is_some_and(|o| analyzer::class_has_lock_field(o, fname))
-                    })
-                {
-                    // A guard over a `mutable` lock member taken in a const
-                    // method (C++ admits the acquisition only through
-                    // `mutable`): the lock contract encapsulates the
-                    // acquisition's state, so the shared `this` is enough;
-                    // it is taken exclusively as a binding so a borrow still
-                    // derived from it conflicts, without asserting mutation.
-                    analyzer::note_assumption("contract:rust::lock:mutable_in_const_method");
-                    thunk_params.push(Self::reentrant_const_this_param(idx, &self.sig.this_nominal));
-                } else if any_field_mutated || ext_call_mutates_this || mut_ret_mutates_this {
-                    let caller_expr = if self.eval_ctx.return_expr && self.sig.this_is_mut {
-                        "__oxid_this.into_mut()".to_string()
-                    } else {
-                        self.wrap_with_same_type_aliases(
-                            "__oxid_this",
-                            &self.sig.this_nominal,
-                            "__oxid_this.reborrow()".to_string(),
-                        )
-                    };
-                    thunk_params.push(ThunkParam {
-                        extern_rust_ty: "usize".to_string(),
-                        wrapper_rust_ty: format!("CppMut<'a{idx}, {}>", self.sig.this_nominal),
-                        wrapper_to_raw: format!("p{idx}.raw()"),
-                        caller_rust_expr: caller_expr,
-                    });
-                } else {
-                    let caller_expr = if self.eval_ctx.return_expr && self.sig.this_is_mut {
-                        "__oxid_this.into_const()".to_string()
-                    } else {
-                        "__oxid_this.as_const()".to_string()
-                    };
-                    thunk_params.push(ThunkParam {
-                        extern_rust_ty: "usize".to_string(),
-                        wrapper_rust_ty: format!("CppRef<'a{idx}, {}>", self.sig.this_nominal),
-                        wrapper_to_raw: format!("p{idx}.raw()"),
-                        caller_rust_expr: caller_expr,
-                    });
-                }
-
-                if duplicate_call_sources.contains("__this__") {
-                    let idx_d = thunk_params.len();
-                    thunk_params.push(ThunkParam {
-                        extern_rust_ty: "usize".to_string(),
-                        wrapper_rust_ty: format!("CppMut<'a{idx_d}, {}>", self.sig.this_nominal),
-                        wrapper_to_raw: format!("p{idx_d}.raw()"),
-                        caller_rust_expr: "__oxid_this.reborrow()".to_string(),
-                    });
-                }
-
-                if has_unverified_rawptr {
-                    let idx_u = thunk_params.len();
-                    thunk_params.push(ThunkParam {
-                        extern_rust_ty: "usize".to_string(),
-                        wrapper_rust_ty: format!("CppPtr<'a{idx_u}, {}>", self.sig.this_nominal),
-                        wrapper_to_raw: format!("p{idx_u}.raw()"),
-                        caller_rust_expr: "__oxid_this.unverified_rawptr()".to_string(),
-                    });
-                }
-            } else {
-                let is_mutated_binding = !b.usr.is_empty() && mutated_binding_usrs.contains(&b.usr);
-                let is_borrowed_scalar = !b.usr.is_empty()
-                    && !b.usr.starts_with("__lifted_sub_")
-                    && borrowed_scalar_usrs.contains(&b.usr);
-                let is_invalidated_alias =
-                    has_external_call && !b.usr.is_empty() && prev_aliased_usrs.contains(&b.usr);
-                let is_escaping = !b.usr.is_empty() && escaping.contains(&b.usr);
-                let (wrapper_rust_ty, wrapper_to_raw, caller_rust_expr) = match ti.category {
-                    _ if is_escaping => {
-                        self.register_type(ti);
-                        Self::escaping_thunk_param(ti, &b, idx, &r_arg, is_mutated_binding)
-                    }
-                    TypeCategory::Bool
-                    | TypeCategory::Int
-                    | TypeCategory::Uint
-                    | TypeCategory::Float
-                    | TypeCategory::Enum => {
-                        let is_local_scalar =
-                            !b.usr.is_empty() && !b.usr.starts_with("__lifted_sub_");
-                        if is_local_scalar && is_mutated_binding {
-                            (
-                                format!("&'a{idx} mut {}", ti.rust_scalar_ty),
-                                format!("*p{idx}"),
-                                format!("&mut {r_arg}"),
-                            )
-                        } else if is_local_scalar && is_borrowed_scalar {
-                            (
-                                format!("&'a{idx} {}", ti.rust_scalar_ty),
-                                format!("*p{idx}"),
-                                format!("&{r_arg}"),
-                            )
-                        } else {
-                            (
-                                ti.rust_scalar_ty.clone(),
-                                format!("p{idx}"),
-                                r_arg,
-                            )
-                        }
-                    }
-                    TypeCategory::Ptr => {
-                        if is_mutated_binding {
-                            let reborrow_expr = format!("{r_arg}.reborrow()");
-                            (
-                                format!("CppMut<'a{idx}, {}>", ti.nominal_ty),
-                                format!("p{idx}.raw()"),
-                                self.wrap_with_same_type_aliases(
-                                    &b.rust_name,
-                                    &ti.nominal_ty,
-                                    reborrow_expr,
-                                ),
-                            )
-                        } else if is_invalidated_alias {
-                            (
-                                format!("CppRef<'a{idx}, {}>", ti.nominal_ty),
-                                format!("p{idx}.raw()"),
-                                format!("{r_arg}.borrow_exclusive()"),
-                            )
-                        } else if self.eval_ctx.local_ref_init {
-                            let const_expr = if self.eval_ctx.return_expr {
-                                format!("{r_arg}.as_const()")
-                            } else {
-                                format!("{r_arg}.borrow_const()")
-                            };
-                            (
-                                format!("CppRef<'a{idx}, {}>", ti.nominal_ty),
-                                format!("p{idx}.raw()"),
-                                const_expr,
-                            )
-                        } else {
-                            (
-                                format!("CppPtr<'a{idx}, {}>", ti.nominal_ty),
-                                format!("p{idx}.raw()"),
-                                r_arg,
-                            )
-                        }
-                    }
-                    TypeCategory::ConstRef => {
-                        if is_mutated_binding {
-                            let reborrow_expr = format!("{r_arg}.reborrow()");
-                            (
-                                format!("CppMut<'a{idx}, {}>", ti.nominal_ty),
-                                format!("p{idx}.raw()"),
-                                self.wrap_with_same_type_aliases(
-                                    &b.rust_name,
-                                    &ti.nominal_ty,
-                                    reborrow_expr,
-                                ),
-                            )
-                        } else if is_invalidated_alias {
-                            (
-                                format!("CppRef<'a{idx}, {}>", ti.nominal_ty),
-                                format!("p{idx}.raw()"),
-                                format!("{r_arg}.borrow_exclusive()"),
-                            )
-                        } else {
-                            let const_expr = if self.eval_ctx.local_ref_init && !self.eval_ctx.return_expr {
-                                format!("{r_arg}.borrow_const()")
-                            } else {
-                                format!("{r_arg}.as_const()")
-                            };
-                            (
-                                format!("CppRef<'a{idx}, {}>", ti.nominal_ty),
-                                format!("p{idx}.raw()"),
-                                const_expr,
-                            )
-                        }
-                    }
-                    TypeCategory::MutRef => {
-                        let is_lifted_rval = b.usr.starts_with("__lifted_sub_");
-                        let is_mut_binding = !is_lifted_rval;
-                        let is_deallocated = !b.usr.is_empty()
-                            && crate::kernel::expr_deallocates_usr(self.fn_cursor, expr, &b.usr);
-                        if (!is_mutated_binding
-                            || (self.eval_ctx.local_ref_init && is_pure_read_projection))
-                            && !self.eval_ctx.mut_ret_thunk
-                            && !is_lifted_rval
-                            && !is_deallocated
-                        {
-                            let caller_expr = if self.eval_ctx.return_expr && is_mut_binding {
-                                format!("{r_arg}.into_const()")
-                            } else {
-                                format!("{r_arg}.as_const()")
-                            };
-                            (
-                                format!("CppRef<'a{idx}, {}>", ti.nominal_ty),
-                                format!("p{idx}.raw()"),
-                                caller_expr,
-                            )
-                        } else if is_lifted_rval {
-                            (
-                                format!("CppMut<'a{idx}, {}>", ti.nominal_ty),
-                                format!("p{idx}.raw()"),
-                                r_arg,
-                            )
-                        } else if (self.eval_ctx.return_expr || is_deallocated) && is_mut_binding {
-                            (
-                                format!("CppMut<'a{idx}, {}>", ti.nominal_ty),
-                                format!("p{idx}.raw()"),
-                                format!("{r_arg}.into_mut()"),
-                            )
-                        } else {
-                            let reborrow_expr = format!("{r_arg}.reborrow()");
-                            (
-                                format!("CppMut<'a{idx}, {}>", ti.nominal_ty),
-                                format!("p{idx}.raw()"),
-                                self.wrap_with_same_type_aliases(
-                                    &b.rust_name,
-                                    &ti.nominal_ty,
-                                    reborrow_expr,
-                                ),
-                            )
-                        }
-                    }
-                    TypeCategory::RvalueRef | TypeCategory::Record | TypeCategory::ScopedRecord
-                        if ti.bound_captures.is_some() && b.usr.starts_with("__lifted_sub_") =>
-                    {
-                        (ti.rust_type_with_lt(""), format!("p{idx}.into_raw()"), r_arg)
-                    }
-                    TypeCategory::RvalueRef | TypeCategory::Record => {
-                        if expr_moves_usr(expr, &b.usr) {
-                            (
-                                format!("CppOwned<{}>", ti.nominal_ty),
-                                format!("p{idx}.into_raw()"),
-                                r_arg,
-                            )
-                        } else if is_mutated_binding
-                            && !(self.eval_ctx.local_ref_init
-                                && !self.eval_ctx.mut_ret_thunk
-                                && is_pure_read_projection)
-                        {
-                            (
-                                format!("CppMut<'a{idx}, {}>", ti.nominal_ty),
-                                format!("p{idx}.raw()"),
-                                format!("{r_arg}.as_mut()"),
-                            )
-                        } else {
-                            (
-                                format!("CppRef<'a{idx}, {}>", ti.nominal_ty),
-                                format!("p{idx}.raw()"),
-                                format!("{r_arg}.as_ref()"),
-                            )
-                        }
-                    }
-                    TypeCategory::ScopedRecord => {
-                        if expr_moves_usr(expr, &b.usr) && !ti.is_borrowed_view {
-                            (
-                                format!("CppOwned<{}>", ti.nominal_ty),
-                                format!("p{idx}.into_raw()"),
-                                format!("{r_arg}.into_owned()"),
-                            )
-                        } else if ti.is_borrowed_view
-                            && (!is_mutated_binding
-                                || (self.eval_ctx.local_ref_init && is_pure_read_projection)
-                                || self.eval_ctx.return_expr)
-                        {
-                            (
-                                format!("CppRef<'a{idx}, {}>", ti.nominal_ty),
-                                format!("p{idx}.raw()"),
-                                format!("{r_arg}.view_ref()"),
-                            )
-                        } else if is_mutated_binding
-                            && !(self.eval_ctx.local_ref_init
-                                && !self.eval_ctx.mut_ret_thunk
-                                && is_pure_read_projection)
-                        {
-                            (
-                                format!("CppMut<'a{idx}, {}>", ti.nominal_ty),
-                                format!("p{idx}.raw()"),
-                                format!("{r_arg}.as_mut()"),
-                            )
-                        } else {
-                            (
-                                format!("CppRef<'a{idx}, {}>", ti.nominal_ty),
-                                format!("p{idx}.raw()"),
-                                format!("{r_arg}.as_ref()"),
-                            )
-                        }
-                    }
-                    TypeCategory::Void => ("()".to_string(), "()".to_string(), r_arg),
-                };
-
+    fn push_this_thunk_params(
+        &self,
+        state: &ThunkAnalysis,
+        hazards: &ThisThunkHazards,
+        thunk_params: &mut Vec<ThunkParam>,
+    ) {
+        let idx = thunk_params.len();
+        if hazards.has_delete_this {
+            thunk_params.push(ThunkParam {
+                extern_rust_ty: "usize".to_string(),
+                wrapper_rust_ty: format!("CppOwned<{}>", self.sig.this_nominal),
+                wrapper_to_raw: format!("p{idx}.into_raw()"),
+                caller_rust_expr: "__oxid_this.reborrow()".to_string(),
+            });
+        } else if hazards.has_escape {
+            thunk_params.push(ThunkParam {
+                extern_rust_ty: "usize".to_string(),
+                wrapper_rust_ty: format!("CppMut<'static, {}>", self.sig.this_nominal),
+                wrapper_to_raw: format!("p{idx}.raw()"),
+                caller_rust_expr: "__oxid_this.reborrow()".to_string(),
+            });
+        } else if hazards.has_call_on_reassigned_field {
+            thunk_params.push(ThunkParam {
+                extern_rust_ty: "usize".to_string(),
+                wrapper_rust_ty: format!("CppRef<'a{idx}, {}>", self.sig.this_nominal),
+                wrapper_to_raw: format!("p{idx}.raw()"),
+                caller_rust_expr: "__oxid_this.as_const()".to_string(),
+            });
+            let idx2 = thunk_params.len();
+            if self.sig.this_is_mut {
+                let reborrow_expr = self.wrap_with_same_type_aliases(
+                    "__oxid_this",
+                    &self.sig.this_nominal,
+                    "__oxid_this.reborrow()".to_string(),
+                );
                 thunk_params.push(ThunkParam {
-                    extern_rust_ty: ti.rust_scalar_ty.clone(),
-                    wrapper_rust_ty,
-                    wrapper_to_raw,
-                    caller_rust_expr,
+                    extern_rust_ty: "usize".to_string(),
+                    wrapper_rust_ty: format!("CppMut<'a{idx2}, {}>", self.sig.this_nominal),
+                    wrapper_to_raw: format!("p{idx2}.raw()"),
+                    caller_rust_expr: reborrow_expr,
                 });
+            } else {
+                thunk_params.push(Self::reentrant_const_this_param(idx2, &self.sig.this_nominal));
+            }
+        } else if !self.sig.this_is_mut
+            && hazards.ext_call_mutates_this
+            && !hazards.any_field_mutated
+            && !hazards.mut_ret_mutates_this
+        {
+            thunk_params.push(Self::reentrant_const_this_param(idx, &self.sig.this_nominal));
+        } else if self.eval_ctx.local_ref_init
+            && !hazards.mut_ret_mutates_this
+            && !(self.eval_ctx.guard_local_init && hazards.any_field_mutated)
+            && ((!hazards.any_field_mutated && !hazards.ext_call_mutates_this)
+                || hazards.is_pure_read_projection)
+        {
+            let caller_expr = if self.eval_ctx.return_expr {
+                "__oxid_this.as_const()".to_string()
+            } else {
+                "__oxid_this.borrow_const()".to_string()
+            };
+            thunk_params.push(ThunkParam {
+                extern_rust_ty: "usize".to_string(),
+                wrapper_rust_ty: format!("CppRef<'a{idx}, {}>", self.sig.this_nominal),
+                wrapper_to_raw: format!("p{idx}.raw()"),
+                caller_rust_expr: caller_expr,
+            });
+        } else if self.eval_ctx.lock_guard_init
+            && !self.sig.this_is_mut
+            && hazards.any_field_mutated
+            && !hazards.ext_call_mutates_this
+            && !hazards.mut_ret_mutates_this
+            && state.accessed_fields.iter().filter(|(_, (m, r, _))| *m || *r).all(|(fname, _)| {
+                self.sig.owner.is_some_and(|o| analyzer::class_has_lock_field(o, fname))
+            })
+        {
+            // A guard over a `mutable` lock member taken in a const
+            // method (C++ admits the acquisition only through
+            // `mutable`): the lock contract encapsulates the
+            // acquisition's state, so the shared `this` is enough;
+            // it is taken exclusively as a binding so a borrow still
+            // derived from it conflicts, without asserting mutation.
+            analyzer::note_assumption("contract:rust::lock:mutable_in_const_method");
+            thunk_params.push(Self::reentrant_const_this_param(idx, &self.sig.this_nominal));
+        } else if hazards.any_field_mutated
+            || hazards.ext_call_mutates_this
+            || hazards.mut_ret_mutates_this
+        {
+            let caller_expr = if self.eval_ctx.return_expr && self.sig.this_is_mut {
+                "__oxid_this.into_mut()".to_string()
+            } else {
+                self.wrap_with_same_type_aliases(
+                    "__oxid_this",
+                    &self.sig.this_nominal,
+                    "__oxid_this.reborrow()".to_string(),
+                )
+            };
+            thunk_params.push(ThunkParam {
+                extern_rust_ty: "usize".to_string(),
+                wrapper_rust_ty: format!("CppMut<'a{idx}, {}>", self.sig.this_nominal),
+                wrapper_to_raw: format!("p{idx}.raw()"),
+                caller_rust_expr: caller_expr,
+            });
+        } else {
+            let caller_expr = if self.eval_ctx.return_expr && self.sig.this_is_mut {
+                "__oxid_this.into_const()".to_string()
+            } else {
+                "__oxid_this.as_const()".to_string()
+            };
+            thunk_params.push(ThunkParam {
+                extern_rust_ty: "usize".to_string(),
+                wrapper_rust_ty: format!("CppRef<'a{idx}, {}>", self.sig.this_nominal),
+                wrapper_to_raw: format!("p{idx}.raw()"),
+                caller_rust_expr: caller_expr,
+            });
+        }
 
-                if !b.usr.is_empty() && duplicate_call_sources.contains(&b.usr) {
-                    let idx_d = thunk_params.len();
-                    let (dup_wrap_ty, dup_to_raw, dup_caller_expr) = match ti.category {
-                        TypeCategory::Bool
-                        | TypeCategory::Int
-                        | TypeCategory::Uint
-                        | TypeCategory::Float
-                        | TypeCategory::Enum => (
-                            format!("&'a{idx_d} mut {}", ti.rust_scalar_ty),
-                            format!("*p{idx_d}"),
-                            format!("&mut {}", b.rust_name),
-                        ),
-                        TypeCategory::ScopedRecord
-                        | TypeCategory::Record
-                        | TypeCategory::RvalueRef => (
-                            format!("CppMut<'a{idx_d}, {}>", ti.nominal_ty),
-                            format!("p{idx_d}.raw()"),
-                            format!("{}.as_mut()", b.rust_name),
-                        ),
-                        _ => (
-                            format!("CppMut<'a{idx_d}, {}>", ti.nominal_ty),
-                            format!("p{idx_d}.raw()"),
-                            format!("{}.reborrow()", b.rust_name),
-                        ),
-                    };
-                    thunk_params.push(ThunkParam {
-                        extern_rust_ty: ti.rust_scalar_ty.clone(),
-                        wrapper_rust_ty: dup_wrap_ty,
-                        wrapper_to_raw: dup_to_raw,
-                        caller_rust_expr: dup_caller_expr,
-                    });
+        if state.duplicate_call_sources.contains("__this__") {
+            let idx_d = thunk_params.len();
+            thunk_params.push(ThunkParam {
+                extern_rust_ty: "usize".to_string(),
+                wrapper_rust_ty: format!("CppMut<'a{idx_d}, {}>", self.sig.this_nominal),
+                wrapper_to_raw: format!("p{idx_d}.raw()"),
+                caller_rust_expr: "__oxid_this.reborrow()".to_string(),
+            });
+        }
+
+        if hazards.has_unverified_rawptr {
+            let idx_u = thunk_params.len();
+            thunk_params.push(ThunkParam {
+                extern_rust_ty: "usize".to_string(),
+                wrapper_rust_ty: format!("CppPtr<'a{idx_u}, {}>", self.sig.this_nominal),
+                wrapper_to_raw: format!("p{idx_u}.raw()"),
+                caller_rust_expr: "__oxid_this.unverified_rawptr()".to_string(),
+            });
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_binding_thunk_params(
+        &mut self,
+        expr: Cursor<'tu>,
+        b: LocalBinding,
+        r_arg: String,
+        state: &ThunkAnalysis,
+        prev_aliased_usrs: &BTreeSet<String>,
+        is_pure_read_projection: bool,
+        thunk_params: &mut Vec<ThunkParam>,
+    ) {
+        let idx = thunk_params.len();
+        let ti = &b.type_info;
+        let is_mutated_binding = !b.usr.is_empty() && state.mutated_binding_usrs.contains(&b.usr);
+        let is_borrowed_scalar = !b.usr.is_empty()
+            && !b.usr.starts_with("__lifted_sub_")
+            && state.borrowed_scalar_usrs.contains(&b.usr);
+        let is_invalidated_alias =
+            state.has_external_call && !b.usr.is_empty() && prev_aliased_usrs.contains(&b.usr);
+        let is_escaping = !b.usr.is_empty() && state.escaping.contains(&b.usr);
+        let (wrapper_rust_ty, wrapper_to_raw, caller_rust_expr) = match ti.category {
+            _ if is_escaping => {
+                self.register_type(ti);
+                Self::escaping_thunk_param(ti, &b, idx, &r_arg, is_mutated_binding)
+            }
+            TypeCategory::Bool
+            | TypeCategory::Int
+            | TypeCategory::Uint
+            | TypeCategory::Float
+            | TypeCategory::Enum => {
+                let is_local_scalar = !b.usr.is_empty() && !b.usr.starts_with("__lifted_sub_");
+                if is_local_scalar && is_mutated_binding {
+                    (
+                        format!("&'a{idx} mut {}", ti.rust_scalar_ty),
+                        format!("*p{idx}"),
+                        format!("&mut {r_arg}"),
+                    )
+                } else if is_local_scalar && is_borrowed_scalar {
+                    (
+                        format!("&'a{idx} {}", ti.rust_scalar_ty),
+                        format!("*p{idx}"),
+                        format!("&{r_arg}"),
+                    )
+                } else {
+                    (ti.rust_scalar_ty.clone(), format!("p{idx}"), r_arg)
                 }
+            }
+            TypeCategory::Ptr => {
+                if is_mutated_binding {
+                    let reborrow_expr = format!("{r_arg}.reborrow()");
+                    (
+                        format!("CppMut<'a{idx}, {}>", ti.nominal_ty),
+                        format!("p{idx}.raw()"),
+                        self.wrap_with_same_type_aliases(&b.rust_name, &ti.nominal_ty, reborrow_expr),
+                    )
+                } else if is_invalidated_alias {
+                    (
+                        format!("CppRef<'a{idx}, {}>", ti.nominal_ty),
+                        format!("p{idx}.raw()"),
+                        format!("{r_arg}.borrow_exclusive()"),
+                    )
+                } else if self.eval_ctx.local_ref_init {
+                    let const_expr = if self.eval_ctx.return_expr {
+                        format!("{r_arg}.as_const()")
+                    } else {
+                        format!("{r_arg}.borrow_const()")
+                    };
+                    (
+                        format!("CppRef<'a{idx}, {}>", ti.nominal_ty),
+                        format!("p{idx}.raw()"),
+                        const_expr,
+                    )
+                } else {
+                    (
+                        format!("CppPtr<'a{idx}, {}>", ti.nominal_ty),
+                        format!("p{idx}.raw()"),
+                        r_arg,
+                    )
+                }
+            }
+            TypeCategory::ConstRef => {
+                if is_mutated_binding {
+                    let reborrow_expr = format!("{r_arg}.reborrow()");
+                    (
+                        format!("CppMut<'a{idx}, {}>", ti.nominal_ty),
+                        format!("p{idx}.raw()"),
+                        self.wrap_with_same_type_aliases(&b.rust_name, &ti.nominal_ty, reborrow_expr),
+                    )
+                } else if is_invalidated_alias {
+                    (
+                        format!("CppRef<'a{idx}, {}>", ti.nominal_ty),
+                        format!("p{idx}.raw()"),
+                        format!("{r_arg}.borrow_exclusive()"),
+                    )
+                } else {
+                    let const_expr = if self.eval_ctx.local_ref_init && !self.eval_ctx.return_expr {
+                        format!("{r_arg}.borrow_const()")
+                    } else {
+                        format!("{r_arg}.as_const()")
+                    };
+                    (
+                        format!("CppRef<'a{idx}, {}>", ti.nominal_ty),
+                        format!("p{idx}.raw()"),
+                        const_expr,
+                    )
+                }
+            }
+            TypeCategory::MutRef => {
+                let is_lifted_rval = b.usr.starts_with("__lifted_sub_");
+                let is_mut_binding = !is_lifted_rval;
+                let is_deallocated = !b.usr.is_empty()
+                    && crate::kernel::expr_deallocates_usr(self.fn_cursor, expr, &b.usr);
+                if (!is_mutated_binding
+                    || (self.eval_ctx.local_ref_init && is_pure_read_projection))
+                    && !self.eval_ctx.mut_ret_thunk
+                    && !is_lifted_rval
+                    && !is_deallocated
+                {
+                    let caller_expr = if self.eval_ctx.return_expr && is_mut_binding {
+                        format!("{r_arg}.into_const()")
+                    } else {
+                        format!("{r_arg}.as_const()")
+                    };
+                    (
+                        format!("CppRef<'a{idx}, {}>", ti.nominal_ty),
+                        format!("p{idx}.raw()"),
+                        caller_expr,
+                    )
+                } else if is_lifted_rval {
+                    (
+                        format!("CppMut<'a{idx}, {}>", ti.nominal_ty),
+                        format!("p{idx}.raw()"),
+                        r_arg,
+                    )
+                } else if (self.eval_ctx.return_expr || is_deallocated) && is_mut_binding {
+                    (
+                        format!("CppMut<'a{idx}, {}>", ti.nominal_ty),
+                        format!("p{idx}.raw()"),
+                        format!("{r_arg}.into_mut()"),
+                    )
+                } else {
+                    let reborrow_expr = format!("{r_arg}.reborrow()");
+                    (
+                        format!("CppMut<'a{idx}, {}>", ti.nominal_ty),
+                        format!("p{idx}.raw()"),
+                        self.wrap_with_same_type_aliases(&b.rust_name, &ti.nominal_ty, reborrow_expr),
+                    )
+                }
+            }
+            TypeCategory::RvalueRef | TypeCategory::Record | TypeCategory::ScopedRecord
+                if ti.bound_captures.is_some() && b.usr.starts_with("__lifted_sub_") =>
+            {
+                (ti.rust_type_with_lt(""), format!("p{idx}.into_raw()"), r_arg)
+            }
+            TypeCategory::RvalueRef | TypeCategory::Record => {
+                if expr_moves_usr(expr, &b.usr) {
+                    (
+                        format!("CppOwned<{}>", ti.nominal_ty),
+                        format!("p{idx}.into_raw()"),
+                        r_arg,
+                    )
+                } else if is_mutated_binding
+                    && !(self.eval_ctx.local_ref_init
+                        && !self.eval_ctx.mut_ret_thunk
+                        && is_pure_read_projection)
+                {
+                    (
+                        format!("CppMut<'a{idx}, {}>", ti.nominal_ty),
+                        format!("p{idx}.raw()"),
+                        format!("{r_arg}.as_mut()"),
+                    )
+                } else {
+                    (
+                        format!("CppRef<'a{idx}, {}>", ti.nominal_ty),
+                        format!("p{idx}.raw()"),
+                        format!("{r_arg}.as_ref()"),
+                    )
+                }
+            }
+            TypeCategory::ScopedRecord => {
+                if expr_moves_usr(expr, &b.usr) && !ti.is_borrowed_view {
+                    (
+                        format!("CppOwned<{}>", ti.nominal_ty),
+                        format!("p{idx}.into_raw()"),
+                        format!("{r_arg}.into_owned()"),
+                    )
+                } else if ti.is_borrowed_view
+                    && (!is_mutated_binding
+                        || (self.eval_ctx.local_ref_init && is_pure_read_projection)
+                        || self.eval_ctx.return_expr)
+                {
+                    (
+                        format!("CppRef<'a{idx}, {}>", ti.nominal_ty),
+                        format!("p{idx}.raw()"),
+                        format!("{r_arg}.view_ref()"),
+                    )
+                } else if is_mutated_binding
+                    && !(self.eval_ctx.local_ref_init
+                        && !self.eval_ctx.mut_ret_thunk
+                        && is_pure_read_projection)
+                {
+                    (
+                        format!("CppMut<'a{idx}, {}>", ti.nominal_ty),
+                        format!("p{idx}.raw()"),
+                        format!("{r_arg}.as_mut()"),
+                    )
+                } else {
+                    (
+                        format!("CppRef<'a{idx}, {}>", ti.nominal_ty),
+                        format!("p{idx}.raw()"),
+                        format!("{r_arg}.as_ref()"),
+                    )
+                }
+            }
+            TypeCategory::Void => ("()".to_string(), "()".to_string(), r_arg),
+        };
+
+        thunk_params.push(ThunkParam {
+            extern_rust_ty: ti.rust_scalar_ty.clone(),
+            wrapper_rust_ty,
+            wrapper_to_raw,
+            caller_rust_expr,
+        });
+
+        if !b.usr.is_empty() && state.duplicate_call_sources.contains(&b.usr) {
+            let idx_d = thunk_params.len();
+            let (dup_wrap_ty, dup_to_raw, dup_caller_expr) = match ti.category {
+                TypeCategory::Bool
+                | TypeCategory::Int
+                | TypeCategory::Uint
+                | TypeCategory::Float
+                | TypeCategory::Enum => (
+                    format!("&'a{idx_d} mut {}", ti.rust_scalar_ty),
+                    format!("*p{idx_d}"),
+                    format!("&mut {}", b.rust_name),
+                ),
+                TypeCategory::ScopedRecord | TypeCategory::Record | TypeCategory::RvalueRef => (
+                    format!("CppMut<'a{idx_d}, {}>", ti.nominal_ty),
+                    format!("p{idx_d}.raw()"),
+                    format!("{}.as_mut()", b.rust_name),
+                ),
+                _ => (
+                    format!("CppMut<'a{idx_d}, {}>", ti.nominal_ty),
+                    format!("p{idx_d}.raw()"),
+                    format!("{}.reborrow()", b.rust_name),
+                ),
+            };
+            thunk_params.push(ThunkParam {
+                extern_rust_ty: ti.rust_scalar_ty.clone(),
+                wrapper_rust_ty: dup_wrap_ty,
+                wrapper_to_raw: dup_to_raw,
+                caller_rust_expr: dup_caller_expr,
+            });
+        }
+    }
+
+    fn push_borrowed_result_guard_params(
+        &self,
+        params: &mut Vec<ThunkParam>,
+        lock_guards: Vec<String>,
+        saw_guard_temporary: bool,
+    ) {
+        for guard in lock_guards {
+            let idx = params.len();
+            params.push(ThunkParam {
+                extern_rust_ty: "usize".to_string(),
+                wrapper_rust_ty: format!("CppRef<'a{idx}, CppLockHeld>"),
+                wrapper_to_raw: format!("p{idx}.raw()"),
+                caller_rust_expr: format!("{guard}.lock_held()"),
+            });
+        }
+        if saw_guard_temporary && !self.eval_ctx.lifted_sub {
+            // The result borrows a guard that dies with this expression:
+            // a block-scoped stand-in makes `rustc` say so (E0597) at the
+            // first use of the result outside it.
+            let idx = params.len();
+            params.push(ThunkParam {
+                extern_rust_ty: "usize".to_string(),
+                wrapper_rust_ty: format!("CppMut<'a{idx}, CppGuardTemporary>"),
+                wrapper_to_raw: format!("p{idx}.raw()"),
+                caller_rust_expr:
+                    "{ let mut __oxid_guard_tmp = CppGuardTemporary; __oxid_guard_tmp.borrow_mut() }"
+                        .to_string(),
+            });
+        }
+    }
+
+    fn assemble_thunk_params(
+        &mut self,
+        params: &[ThunkParam],
+        thunk_idx: usize,
+        unified_lt: &'static str,
+        unify_param: impl Fn(usize) -> bool,
+    ) -> AssembledThunkParams {
+        let mut extern_p = Vec::new();
+        let mut wrapper_p = Vec::new();
+        let mut forward_p = Vec::new();
+        let mut caller_p = Vec::new();
+        let mut lts = Vec::new();
+        let mut used_unified_lt = false;
+
+        for (i, p) in params.iter().enumerate() {
+            extern_p.push(format!("p{i}: {}", p.extern_rust_ty));
+            let w_ty = if unify_param(i) {
+                p.wrapper_rust_ty.replace(&format!("'a{i}"), unified_lt)
+            } else {
+                p.wrapper_rust_ty.clone()
+            };
+            if w_ty.contains(unified_lt) {
+                used_unified_lt = true;
+                if !lts.iter().any(|x| x == unified_lt) {
+                    lts.push(unified_lt.to_string());
+                }
+            } else if w_ty.contains(&format!("'a{i}")) {
+                lts.push(format!("'a{i}"));
+            }
+            wrapper_p.push(format!("p{i}: {w_ty}"));
+            forward_p.push(p.wrapper_to_raw.clone());
+            if i > 0
+                && crate::kernel::is_c_mode()
+                && !w_ty.contains('\'')
+                && p.caller_rust_expr.contains("__oxidized_")
+            {
+                let sub_var = format!("__oxid_sub_{thunk_idx}_{i}");
+                self.thunk_result_checks
+                    .push(format!("let {sub_var} = {};", p.caller_rust_expr));
+                caller_p.push(sub_var);
+            } else {
+                caller_p.push(p.caller_rust_expr.clone());
             }
         }
 
-        self.thunk_result_checks = result_checks;
-        Ok(thunk_params)
+        AssembledThunkParams {
+            extern_p,
+            wrapper_p,
+            forward_p,
+            caller_p,
+            lts,
+            used_unified_lt,
+        }
     }
 
     /// Prefixes the result checks collected for the thunk just built.
@@ -1977,36 +2157,14 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
             TypeCategory::Ptr | TypeCategory::ConstRef | TypeCategory::MutRef
         ) || scoped_rec_ret;
         if lt_result {
-            for guard in lock_guards_for_result {
-                let idx = params.len();
-                params.push(ThunkParam {
-                    extern_rust_ty: "usize".to_string(),
-                    wrapper_rust_ty: format!("CppRef<'a{idx}, CppLockHeld>"),
-                    wrapper_to_raw: format!("p{idx}.raw()"),
-                    caller_rust_expr: format!("{guard}.lock_held()"),
-                });
-            }
-        }
-        if saw_guard_temporary && !self.eval_ctx.lifted_sub && lt_result {
-            // The result borrows a guard that dies with this expression:
-            // a block-scoped stand-in makes `rustc` say so (E0597) at the
-            // first use of the result outside it.
-            let idx = params.len();
-            params.push(ThunkParam {
-                extern_rust_ty: "usize".to_string(),
-                wrapper_rust_ty: format!("CppMut<'a{idx}, CppGuardTemporary>"),
-                wrapper_to_raw: format!("p{idx}.raw()"),
-                caller_rust_expr: "{ let mut __oxid_guard_tmp = CppGuardTemporary; __oxid_guard_tmp.borrow_mut() }".to_string(),
-            });
+            self.push_borrowed_result_guard_params(
+                &mut params,
+                lock_guards_for_result,
+                saw_guard_temporary,
+            );
         }
         let thunk_idx = self.next_thunk_idx();
         let thunk_name = format!("__oxid_thunk_{}_{thunk_idx}", self.mod_prefix);
-
-        let mut extern_p = Vec::new();
-        let mut wrapper_p = Vec::new();
-        let mut forward_p = Vec::new();
-        let mut caller_p = Vec::new();
-        let mut lts = Vec::new();
 
         // A bound value whose captures borrow the frame carries the
         // thunk's lifetime the same way a returned reference does: every
@@ -2021,38 +2179,14 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         ) || scoped_rec_ret
             || bound_borrows;
         let tie_params_to_ret = is_lt_ret && !crate::kernel::is_independent_ptr_load(expr);
-        let mut params_carry_ret_lt = false;
-
-        for (i, p) in params.iter().enumerate() {
-            extern_p.push(format!("p{i}: {}", p.extern_rust_ty));
-            let w_ty = if tie_params_to_ret {
-                p.wrapper_rust_ty.replace(&format!("'a{i}"), "'a_ret")
-            } else {
-                p.wrapper_rust_ty.clone()
-            };
-            if w_ty.contains(&format!("'a{i}")) {
-                lts.push(format!("'a{i}"));
-            } else if w_ty.contains("'a_ret") {
-                params_carry_ret_lt = true;
-                if !lts.iter().any(|x| x == "'a_ret") {
-                    lts.push("'a_ret".to_string());
-                }
-            }
-            wrapper_p.push(format!("p{i}: {w_ty}"));
-            forward_p.push(p.wrapper_to_raw.clone());
-            if i > 0
-                && crate::kernel::is_c_mode()
-                && !w_ty.contains('\'')
-                && p.caller_rust_expr.contains("__oxidized_")
-            {
-                let sub_var = format!("__oxid_sub_{thunk_idx}_{i}");
-                self.thunk_result_checks
-                    .push(format!("let {sub_var} = {};", p.caller_rust_expr));
-                caller_p.push(sub_var);
-            } else {
-                caller_p.push(p.caller_rust_expr.clone());
-            }
-        }
+        let AssembledThunkParams {
+            extern_p,
+            wrapper_p,
+            forward_p,
+            caller_p,
+            mut lts,
+            used_unified_lt: params_carry_ret_lt,
+        } = self.assemble_thunk_params(&params, thunk_idx, "'a_ret", |_| tie_params_to_ret);
 
         if is_lt_ret && !lts.iter().any(|x| x == "'a_ret") {
             lts.push("'a_ret".to_string());
@@ -2179,26 +2313,11 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
             });
         let mut params = params_res?;
         if is_borrowed_ret {
-            for guard in lock_guards_for_result {
-                let idx = params.len();
-                params.push(ThunkParam {
-                    extern_rust_ty: "usize".to_string(),
-                    wrapper_rust_ty: format!("CppRef<'a{idx}, CppLockHeld>"),
-                    wrapper_to_raw: format!("p{idx}.raw()"),
-                    caller_rust_expr: format!("{guard}.lock_held()"),
-                });
-            }
-            if saw_guard_temporary && !self.eval_ctx.lifted_sub {
-                let idx = params.len();
-                params.push(ThunkParam {
-                    extern_rust_ty: "usize".to_string(),
-                    wrapper_rust_ty: format!("CppMut<'a{idx}, CppGuardTemporary>"),
-                    wrapper_to_raw: format!("p{idx}.raw()"),
-                    caller_rust_expr:
-                        "{ let mut __oxid_guard_tmp = CppGuardTemporary; __oxid_guard_tmp.borrow_mut() }"
-                            .to_string(),
-                });
-            }
+            self.push_borrowed_result_guard_params(
+                &mut params,
+                lock_guards_for_result,
+                saw_guard_temporary,
+            );
         }
         let thunk_idx = self.next_thunk_idx();
         let thunk_name = format!("__oxid_thunk_{}_{thunk_idx}", self.mod_prefix);
@@ -2216,41 +2335,16 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
             caller_rust_expr: out_rust_var.to_string(),
         });
 
-        let mut extern_p = Vec::new();
-        let mut wrapper_p = Vec::new();
-        let mut forward_p = Vec::new();
-        let mut caller_p = Vec::new();
-        let mut lts = Vec::new();
-
-        for (i, p) in params.iter().enumerate() {
-            extern_p.push(format!("p{i}: {}", p.extern_rust_ty));
-            let w_ty = if is_borrowed_ret && i < out_idx {
-                p.wrapper_rust_ty.replace(&format!("'a{i}"), "'a_out")
-            } else {
-                p.wrapper_rust_ty.clone()
-            };
-            if w_ty.contains("'a_out") {
-                if !lts.iter().any(|x| x == "'a_out") {
-                    lts.push("'a_out".to_string());
-                }
-            } else if w_ty.contains(&format!("'a{i}")) {
-                lts.push(format!("'a{i}"));
-            }
-            wrapper_p.push(format!("p{i}: {w_ty}"));
-            forward_p.push(p.wrapper_to_raw.clone());
-            if i > 0
-                && crate::kernel::is_c_mode()
-                && !w_ty.contains('\'')
-                && p.caller_rust_expr.contains("__oxidized_")
-            {
-                let sub_var = format!("__oxid_sub_{thunk_idx}_{i}");
-                self.thunk_result_checks
-                    .push(format!("let {sub_var} = {};", p.caller_rust_expr));
-                caller_p.push(sub_var);
-            } else {
-                caller_p.push(p.caller_rust_expr.clone());
-            }
-        }
+        let AssembledThunkParams {
+            extern_p,
+            wrapper_p,
+            forward_p,
+            caller_p,
+            mut lts,
+            ..
+        } = self.assemble_thunk_params(&params, thunk_idx, "'a_out", |i| {
+            is_borrowed_ret && i < out_idx
+        });
         push_bound_capture_lt(&mut lts, &params);
         let lt_decl = if lts.is_empty() { String::new() } else { format!("<{}>", lts.join(", ")) };
 
@@ -2322,43 +2416,16 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
             caller_rust_expr: format!("{slot_name}.borrow_slot()"),
         });
 
-        let mut extern_p = Vec::new();
-        let mut wrapper_p = Vec::new();
-        let mut forward_p = Vec::new();
-        let mut caller_p = Vec::new();
-        let mut lts = Vec::new();
-        let mut has_borrow_lt = false;
-
-        for (i, p) in params.iter().enumerate() {
-            extern_p.push(format!("p{i}: {}", p.extern_rust_ty));
-            let w_ty = if (is_non_owning_record && i < slot_idx) || release_param_idx == Some(i) {
-                p.wrapper_rust_ty.replace(&format!("'a{i}"), "'a_borrow")
-            } else {
-                p.wrapper_rust_ty.clone()
-            };
-            if w_ty.contains("'a_borrow") {
-                if !has_borrow_lt {
-                    has_borrow_lt = true;
-                    lts.push("'a_borrow".to_string());
-                }
-            } else if w_ty.contains(&format!("'a{i}")) {
-                lts.push(format!("'a{i}"));
-            }
-            wrapper_p.push(format!("p{i}: {w_ty}"));
-            forward_p.push(p.wrapper_to_raw.clone());
-            if i > 0
-                && crate::kernel::is_c_mode()
-                && !w_ty.contains('\'')
-                && p.caller_rust_expr.contains("__oxidized_")
-            {
-                let sub_var = format!("__oxid_sub_{thunk_idx}_{i}");
-                self.thunk_result_checks
-                    .push(format!("let {sub_var} = {};", p.caller_rust_expr));
-                caller_p.push(sub_var);
-            } else {
-                caller_p.push(p.caller_rust_expr.clone());
-            }
-        }
+        let AssembledThunkParams {
+            extern_p,
+            wrapper_p,
+            forward_p,
+            caller_p,
+            mut lts,
+            used_unified_lt: has_borrow_lt,
+        } = self.assemble_thunk_params(&params, thunk_idx, "'a_borrow", |i| {
+            (is_non_owning_record && i < slot_idx) || release_param_idx == Some(i)
+        });
         push_bound_capture_lt(&mut lts, &params);
         let lt_decl = if lts.is_empty() { String::new() } else { format!("<{}>", lts.join(", ")) };
         let scoped_rec_lt = if has_borrow_lt {
