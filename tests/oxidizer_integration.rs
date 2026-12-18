@@ -1400,3 +1400,83 @@ void post_jni_leaked_ref_bad(jni_zero::LeakedJavaGlobalRef<jstring> ref) {
         "non_oxidizable"
     );
 }
+
+#[test]
+fn nested_bounded_bind_in_lambda_not_clobbered() {
+    let src = r#"
+#include <functional>
+
+struct [[clang::annotate("rust::fn_mut")]] Closure {};
+
+[[clang::annotate("rust::rc_clone")]] Closure BindPtr(void (*fn)(int*), int* p);
+void TouchInt(int* p);
+
+void RunSync(Closure cb [[clang::annotate("rust::runs_on_caller")]]);
+void PostAsync(Closure cb [[clang::annotate("rust::requires('static)")]]);
+void CallSync(std::function<void()> f [[clang::annotate("rust::runs_on_caller")]]);
+
+int nested_sync_bind_ok() {
+  int local = 0;
+  CallSync([&]() {
+    RunSync(BindPtr(&TouchInt, &local));
+  });
+  return local;
+}
+
+int nested_async_bind_bad() {
+  int local = 0;
+  CallSync([&]() {
+    PostAsync(BindPtr(&TouchInt, &local));
+  });
+  return local;
+}
+"#;
+    let (fns, _) = run_oxidizer("nested_bounded_bind", "nbind.cc", src, &[], &["-std=c++20"]);
+    let map = by_name(&fns);
+    assert_eq!(map["nested_sync_bind_ok"].verdict, "oxidizable");
+    assert_eq!(map["nested_async_bind_bad"].verdict, "non_oxidizable");
+}
+
+#[test]
+fn mixed_goto_labels_emit_deterministically() {
+    let src = r#"
+int mixed_gotos_ok(int x) {
+  int acc = 0;
+  if (x == 1) goto beta;
+  if (x == 2) goto alpha;
+alpha:
+  acc += 1;
+  if (acc < 3) goto alpha;
+beta:
+  acc += 10;
+  if (acc < 20) goto beta;
+  return acc;
+}
+"#;
+    let mut outputs = Vec::new();
+    for i in 0..6 {
+        let (fns, rust_code) = run_oxidizer(
+            &format!("mixed_goto_det_{i}"),
+            "mgoto.cc",
+            src,
+            &[],
+            &["-std=c++20"],
+        );
+        let map = by_name(&fns);
+        assert_eq!(map["mixed_gotos_ok"].verdict, "oxidizable");
+        let pos_alpha = rust_code
+            .find("let mut __oxid_jmp_alpha: bool = false;")
+            .expect("expected __oxid_jmp_alpha declaration");
+        let pos_beta = rust_code
+            .find("let mut __oxid_jmp_beta: bool = false;")
+            .expect("expected __oxid_jmp_beta declaration");
+        assert!(
+            pos_alpha < pos_beta,
+            "expected sorted mixed goto flags, got:\n{rust_code}"
+        );
+        outputs.push(rust_code);
+    }
+    for out in &outputs[1..] {
+        assert_eq!(out, &outputs[0], "emitted Rust must be deterministic across runs");
+    }
+}

@@ -442,9 +442,12 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         } else {
             Vec::new()
         };
-        self.bounded_bind_calls.extend(keys.iter().copied());
+        let added: Vec<CursorKey> = keys
+            .into_iter()
+            .filter(|k| self.bounded_bind_calls.insert(*k))
+            .collect();
         let result = self.build_thunk_components_inner(expr);
-        for k in &keys {
+        for k in &added {
             self.bounded_bind_calls.remove(k);
         }
         result

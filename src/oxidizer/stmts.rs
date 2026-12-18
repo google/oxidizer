@@ -76,7 +76,7 @@ fn push_stmt_children<'tu>(
     }
 }
 
-fn widen_goto_intervals(ivs: &mut Vec<GotoInterval>, mixed: &mut HashSet<String>) {
+fn widen_goto_intervals(ivs: &mut Vec<GotoInterval>, mixed: &mut BTreeSet<String>) {
     loop {
         let mut changed = false;
         let mut newly_promoted = Vec::new();
@@ -979,8 +979,8 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
     fn build_goto_intervals(
         &self,
         items: &[(Vec<(String, u32)>, CompoundItem<'tu>)],
-    ) -> Result<(HashMap<String, (usize, u32)>, Vec<GotoInterval>, HashSet<String>), String> {
-        let mut label_pos: HashMap<String, (usize, u32)> = HashMap::new();
+    ) -> Result<(BTreeMap<String, (usize, u32)>, Vec<GotoInterval>, BTreeSet<String>), String> {
+        let mut label_pos: BTreeMap<String, (usize, u32)> = BTreeMap::new();
         for (idx, (lbls, _)) in items.iter().enumerate() {
             for (l, off) in lbls {
                 if label_pos.insert(l.clone(), (idx, *off)).is_some() {
@@ -1034,7 +1034,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
 
         let mut fwd_labels: Vec<(String, usize, usize)> = Vec::new();
         let mut bwd_labels: Vec<(String, usize, usize, bool)> = Vec::new();
-        let mut mixed_labels: HashSet<String> = HashSet::new();
+        let mut mixed_labels: BTreeSet<String> = BTreeSet::new();
         for (lbl, &(l_pos, _)) in &label_pos {
             let Some(g_idxs) = gotos_for_label.get(lbl) else {
                 continue;
@@ -1213,7 +1213,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         &mut self,
         items: &[(Vec<(String, u32)>, CompoundItem<'tu>)],
         intervals: &[GotoInterval],
-        mixed_labels: &HashSet<String>,
+        mixed_labels: &BTreeSet<String>,
         indent: usize,
         labeled_depth_at_entry: usize,
         lines: &mut Vec<String>,
