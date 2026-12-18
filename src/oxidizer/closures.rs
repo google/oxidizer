@@ -612,8 +612,8 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         });
         let locks_required = if lam_has_this && self.lambda_runs_synchronously_on_caller(lambda) {
             let mut held = Vec::new();
-            for (l, g) in &self.lock_guards {
-                if !g.is_empty() && !self.lock_untracked.contains(l) && !held.contains(l) {
+            for (l, _) in &self.lock_guards {
+                if !held.contains(l) && self.active_lock_guard(l).is_some() {
                     held.push(l.clone());
                 }
             }

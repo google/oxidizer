@@ -1692,3 +1692,108 @@ struct Counter {
     assert_eq!(map["Counter::add_post_inc"].verdict, "oxidizable", "rs:\n{rs}");
     assert!(rs.contains("let __oxid_arg_0 ="), "expected hoisted arg in:\n{rs}");
 }
+
+#[test]
+fn requires_lock_direct_call_honors_unlock_and_untracked() {
+    let src = r#"
+#define GUARDED_BY(x) __attribute__((guarded_by(x)))
+#define REQUIRES(...) __attribute__((requires_capability(__VA_ARGS__)))
+
+class [[clang::annotate("rust::lock")]] Lock {
+ public:
+  void Acquire();
+  void Release();
+};
+class [[clang::annotate("rust::lock_guard")]] AutoLock {
+ public:
+  struct AlreadyAcquired {};
+  explicit AutoLock(Lock& l);
+  AutoLock(Lock& l, AlreadyAcquired);
+  ~AutoLock();
+ private:
+  Lock& lock_;
+};
+class [[clang::annotate("rust::lock_release")]] AutoUnlock {
+ public:
+  explicit AutoUnlock(Lock& l);
+  ~AutoUnlock();
+ private:
+  Lock& lock_;
+};
+
+struct LockCallee {
+  Lock lock_;
+  int guarded GUARDED_BY(lock_) = 0;
+
+  void write_locked() REQUIRES(lock_) { guarded += 1; }
+
+  void ok_held() {
+    AutoLock g(lock_);
+    write_locked();
+  }
+  void ok_after_unlock_scope() {
+    AutoLock g(lock_);
+    { AutoUnlock u(lock_); }
+    write_locked();
+  }
+  void bad_while_unlocked() {
+    AutoLock g(lock_);
+    {
+      AutoUnlock u(lock_);
+      write_locked();
+    }
+  }
+  void bad_after_manual_release() {
+    AutoLock g(lock_);
+    lock_.Release();
+    write_locked();
+  }
+  void bad_already_acquired() {
+    AutoLock g(lock_, AutoLock::AlreadyAcquired{});
+    write_locked();
+  }
+  int bad_sync_lambda_while_unlocked() {
+    AutoLock g(lock_);
+    {
+      AutoUnlock u(lock_);
+      return ([&]() { return guarded; })();
+    }
+  }
+};
+"#;
+    let (fns, rs) = run_oxidizer("lock_guard_active", "lock_guard.cc", src, &[], &["-std=c++20"]);
+    let map = by_name(&fns);
+    assert_eq!(map["LockCallee::ok_held"].verdict, "oxidizable", "rs:\n{rs}");
+    assert_eq!(map["LockCallee::ok_after_unlock_scope"].verdict, "oxidizable", "rs:\n{rs}");
+    assert_eq!(map["LockCallee::bad_while_unlocked"].verdict, "non_oxidizable", "rs:\n{rs}");
+    assert!(
+        map["LockCallee::bad_while_unlocked"]
+            .verification
+            .contains("call_without_required_lock"),
+        "verification: {}",
+        map["LockCallee::bad_while_unlocked"].verification
+    );
+    assert_eq!(
+        map["LockCallee::bad_after_manual_release"].verdict, "non_oxidizable",
+        "rs:\n{rs}"
+    );
+    assert!(
+        map["LockCallee::bad_after_manual_release"]
+            .verification
+            .contains("lock_state_not_tracked"),
+        "verification: {}",
+        map["LockCallee::bad_after_manual_release"].verification
+    );
+    assert_eq!(map["LockCallee::bad_already_acquired"].verdict, "non_oxidizable", "rs:\n{rs}");
+    assert!(
+        map["LockCallee::bad_already_acquired"]
+            .verification
+            .contains("lock_state_not_tracked"),
+        "verification: {}",
+        map["LockCallee::bad_already_acquired"].verification
+    );
+    assert_eq!(
+        map["LockCallee::bad_sync_lambda_while_unlocked"].verdict, "non_oxidizable",
+        "rs:\n{rs}"
+    );
+}

@@ -2547,10 +2547,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                 // suspend and is left to the lock-state check.
                 self.releasing_lock_guard = self
                     .lock_field_named_by(decl)
-                    .and_then(|lock| {
-                        self.lock_guards.iter().rev().find(|(l, g)| *l == lock && !g.is_empty())
-                    })
-                    .map(|(_, g)| g.clone());
+                    .and_then(|lock| self.active_lock_guard(&lock).map(str::to_string));
             }
             next_ctx = next_ctx.with_lock_guard_init(is_lock_guard || is_lock_release);
             let init_res = self.with_eval_ctx(next_ctx, |this| {

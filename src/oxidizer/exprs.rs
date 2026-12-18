@@ -1586,16 +1586,20 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                     target_sig.qname
                 ));
             }
-            let Some((_, guard)) =
-                self.lock_guards.iter().rev().find(|(l, g)| l == lock && !g.is_empty())
-            else {
+            if self.lock_untracked.contains(lock) {
+                return Err(format!(
+                    "thread_safety:lock_state_not_tracked:{}:{lock}",
+                    target_sig.qname
+                ));
+            }
+            let Some(guard) = self.active_lock_guard(lock) else {
                 return Err(format!(
                     "thread_safety:call_without_required_lock:{}:{lock}",
                     target_sig.qname
                 ));
             };
             analyzer::note_assumption(format!("check:lock_passed({}:{lock})", target_sig.qname));
-            r_args.push(RustExpr::ident(guard.clone()).method("held_section"));
+            r_args.push(RustExpr::ident(guard.to_string()).method("held_section"));
         }
         if target_sig.has_this && target_sig.this_is_mut && num_val_args > 0 {
             let recv_rendered = r_args[0].to_string();

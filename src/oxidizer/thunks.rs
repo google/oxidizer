@@ -527,18 +527,12 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         if self.lock_untracked.contains(&lock) || self.lock_untracked.contains(&lock_key) {
             return Err(format!("thread_safety:lock_state_not_tracked:{fname}"));
         }
-        let Some((_, guard)) = self
-            .lock_guards
-            .iter()
-            .rev()
-            .find(|(l, _)| *l == lock_key)
-            .filter(|(_, g)| !g.is_empty())
-        else {
+        let Some(guard) = self.active_lock_guard(&lock_key).map(str::to_string) else {
             return Err(format!("thread_safety:guarded_field_without_lock:{fname}"));
         };
         analyzer::note_assumption(format!("lock_held:{lock}"));
-        if !self.lock_guards_for_result.contains(guard) {
-            self.lock_guards_for_result.push(guard.clone());
+        if !self.lock_guards_for_result.contains(&guard) {
+            self.lock_guards_for_result.push(guard);
         }
         Ok(())
     }
@@ -1130,7 +1124,8 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                 _ => None,
             };
             if let Some(access) = access {
-                let under_lock = self.lock_guards.iter().any(|(_, g)| !g.is_empty());
+                let under_lock =
+                    self.lock_guards.iter().any(|(l, _)| self.active_lock_guard(l).is_some());
                 analyzer::note_assumption(format!(
                     "shared_owner_exclusive_access:{access}{}",
                     if under_lock { ":under_lock" } else { "" }
@@ -1304,16 +1299,10 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
             if let Some(lam) = enclosing_lam {
                 if self.translated_lambdas.contains(&lam.key()) {
                     if self.lambda_runs_synchronously_on_caller(lam) {
-                        if let Some((_, guard)) = self
-                            .lock_guards
-                            .iter()
-                            .rev()
-                            .find(|(l, _)| *l == lock)
-                            .filter(|(_, g)| !g.is_empty())
-                        {
+                        if let Some(guard) = self.active_lock_guard(&lock).map(str::to_string) {
                             state.lock_held_fields.insert(fname.clone());
-                            if !self.lock_guards_for_result.contains(guard) {
-                                self.lock_guards_for_result.push(guard.clone());
+                            if !self.lock_guards_for_result.contains(&guard) {
+                                self.lock_guards_for_result.push(guard);
                             }
                         }
                     }
@@ -1324,19 +1313,13 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                     if self.lock_untracked.contains(&lock) {
                         return Err(format!("thread_safety:lock_state_not_tracked:{fname}"));
                     }
-                    let Some((_, guard)) = self
-                        .lock_guards
-                        .iter()
-                        .rev()
-                        .find(|(l, _)| *l == lock)
-                        .filter(|(_, g)| !g.is_empty())
-                    else {
+                    let Some(guard) = self.active_lock_guard(&lock).map(str::to_string) else {
                         return Err(format!("thread_safety:guarded_field_without_lock:{fname}"));
                     };
                     analyzer::note_assumption(format!("lock_held:{lock}"));
                     state.lock_held_fields.insert(fname.clone());
-                    if !self.lock_guards_for_result.contains(guard) {
-                        self.lock_guards_for_result.push(guard.clone());
+                    if !self.lock_guards_for_result.contains(&guard) {
+                        self.lock_guards_for_result.push(guard);
                     }
                 }
             } else if matches!(self.fn_cursor.kind(), K::CONSTRUCTOR | K::DESTRUCTOR) {
@@ -1346,19 +1329,13 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                 if self.lock_untracked.contains(&lock) {
                     return Err(format!("thread_safety:lock_state_not_tracked:{fname}"));
                 }
-                let Some((_, guard)) = self
-                    .lock_guards
-                    .iter()
-                    .rev()
-                    .find(|(l, _)| *l == lock)
-                    .filter(|(_, g)| !g.is_empty())
-                else {
+                let Some(guard) = self.active_lock_guard(&lock).map(str::to_string) else {
                     return Err(format!("thread_safety:guarded_field_without_lock:{fname}"));
                 };
                 analyzer::note_assumption(format!("lock_held:{lock}"));
                 state.lock_held_fields.insert(fname.clone());
-                if !self.lock_guards_for_result.contains(guard) {
-                    self.lock_guards_for_result.push(guard.clone());
+                if !self.lock_guards_for_result.contains(&guard) {
+                    self.lock_guards_for_result.push(guard);
                 }
             }
         }

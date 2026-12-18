@@ -714,6 +714,20 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         res
     }
 
+    /// Innermost active guard name for `lock`, or `None` if untracked,
+    /// not held, or currently suspended by a `rust::lock_release`.
+    pub(super) fn active_lock_guard(&self, lock: &str) -> Option<&str> {
+        if self.lock_untracked.contains(lock) {
+            return None;
+        }
+        self.lock_guards
+            .iter()
+            .rev()
+            .find(|(l, _)| l == lock)
+            .filter(|(_, g)| !g.is_empty())
+            .map(|(_, g)| g.as_str())
+    }
+
     fn with_loop_target<R>(
         &mut self,
         target: LoopTarget,
