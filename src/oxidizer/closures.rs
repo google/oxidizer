@@ -678,6 +678,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
             0,
             self.contracts,
             self.tu_static_access,
+            self.bounded_bind_calls,
         );
         child.local_static_info = self.local_static_info.clone();
         child.is_companion = true;

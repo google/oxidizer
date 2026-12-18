@@ -469,6 +469,10 @@ struct FunctionTranslator<'a, 'tu> {
     /// Bind calls whose own thunk is being built; they are not lifted again
     /// inside themselves, while binds nested in them are.
     binds_in_progress: HashSet<CursorKey>,
+    /// Bind calls whose argument retention is bounded by the hand-off of the
+    /// bound value, shared across companion lambda translators for the active
+    /// thunk construction.
+    bounded_bind_calls: &'a mut HashSet<CursorKey>,
     /// `require_send_value::<S>()` checks collected while building the
     /// current thunk's components, for results that cross back to the
     /// origin (`rust::result_to_origin` on a non-bind argument).
@@ -536,6 +540,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         fn_idx: usize,
         contracts: &'a HashMap<String, ContractFn>,
         tu_static_access: &'a HashMap<String, analyzer::StaticAccess>,
+        bounded_bind_calls: &'a mut HashSet<CursorKey>,
     ) -> Self {
         let fn_cursor = sig.cursor;
         let parents = analyzer::build_parents(fn_cursor);
@@ -638,6 +643,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
             aliased_ref_binding_usrs: BTreeSet::new(),
             borrowed_source_rust_names: HashSet::new(),
             binds_in_progress: HashSet::new(),
+            bounded_bind_calls,
             thunk_result_checks: Vec::new(),
             local_callback_shadows: HashMap::new(),
             local_callbacks_in_progress: HashSet::new(),
@@ -1280,6 +1286,7 @@ fn render_functions_with_sigs<'tu>(
             .unwrap_or_default();
         let is_in_main_cc = sig_file == abs_path;
         analyzer::begin_function_notes(&sig.cursor.usr());
+        let mut bounded_bind_calls = HashSet::new();
         let translator = FunctionTranslator::new(
             tu,
             abs_path,
@@ -1290,6 +1297,7 @@ fn render_functions_with_sigs<'tu>(
             idx,
             &contracts,
             tu_static_access,
+            &mut bounded_bind_calls,
         );
         let (
             rust_fn_code,

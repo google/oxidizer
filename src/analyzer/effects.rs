@@ -683,7 +683,16 @@ pub fn compute_tu_effects<'tu>(funcs: &[AnalyzedFunc<'tu>]) -> TuEffects {
             if !is_inert && fx.inert_fns.remove(usr) {
                 changed = true;
             }
-            let escaping = escaping_sources(*cursor, *cursor, *owner, &parents, &fx, &|u| params.iter().any(|p| p == u));
+            let empty_bounded_binds = HashSet::new();
+            let escaping = escaping_sources(
+                *cursor,
+                *cursor,
+                *owner,
+                &parents,
+                &fx,
+                &empty_bounded_binds,
+                &|u| params.iter().any(|p| p == u),
+            );
             if let Some(flags) = fx.param_escapes.get_mut(usr) {
                 for (i, p) in params.iter().enumerate() {
                     if escaping.contains(p) && !flags[i] {

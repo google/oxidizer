@@ -442,9 +442,11 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         } else {
             Vec::new()
         };
-        analyzer::set_bounded_bind_calls(&keys);
+        self.bounded_bind_calls.extend(keys.iter().copied());
         let result = self.build_thunk_components_inner(expr);
-        analyzer::clear_bounded_bind_calls(&keys);
+        for k in &keys {
+            self.bounded_bind_calls.remove(k);
+        }
         result
     }
 
@@ -793,6 +795,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                 self.sig.owner,
                 &self.parents,
                 self.fx,
+                self.bounded_bind_calls,
                 &|u| env.contains_key(u),
             )
         };

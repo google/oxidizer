@@ -17,32 +17,6 @@
 
 use super::*;
 
-thread_local! {
-    /// Bind calls whose retention of their arguments is bounded by the
-    /// hand-off of the bound value (`HandOff::Call`, `HandOff::Scoped`):
-    /// the capture type carries the borrow's lifetime, so passing a
-    /// pointer to them is not an escape. Set by the translator around the
-    /// bind's thunk.
-    static BOUNDED_BIND_CALLS: RefCell<HashSet<CursorKey>> = RefCell::new(HashSet::new());
-}
-
-pub fn set_bounded_bind_calls(keys: &[CursorKey]) {
-    BOUNDED_BIND_CALLS.with(|b| b.borrow_mut().extend(keys.iter().copied()));
-}
-
-pub fn clear_bounded_bind_calls(keys: &[CursorKey]) {
-    BOUNDED_BIND_CALLS.with(|b| {
-        let mut b = b.borrow_mut();
-        for k in keys {
-            b.remove(k);
-        }
-    });
-}
-
-pub(super) fn bind_retention_is_bounded(call: Cursor<'_>) -> bool {
-    BOUNDED_BIND_CALLS.with(|b| b.borrow().contains(&call.key()))
-}
-
 pub(super) fn call_retains_refcounted_this(r: Option<Cursor<'_>>) -> bool {
     if decl_has_attr(r, "rust::rc_clone") {
         return true;
@@ -231,6 +205,7 @@ pub(super) fn arg_pointer_is_retained(
     pointer_ty: Type<'_>,
     fx: &TuEffects,
     owner: Option<Cursor<'_>>,
+    bounded_binds: &HashSet<CursorKey>,
     is_tracked: &dyn Fn(&str) -> bool,
 ) -> Result<bool, ()> {
     let Some(callee) = call.referenced() else {
@@ -239,7 +214,7 @@ pub(super) fn arg_pointer_is_retained(
     if param_retention_is_contracted(callee, param) {
         return Ok(false);
     }
-    if decl_has_attr(Some(callee), "rust::rc_clone") && bind_retention_is_bounded(call) {
+    if decl_has_attr(Some(callee), "rust::rc_clone") && bounded_binds.contains(&call.key()) {
         return Ok(false);
     }
     // A handle derived during the walk (`JavaRef::obj()`) is checked here;
@@ -360,6 +335,7 @@ pub fn escaping_sources<'tu>(
     owner: Option<Cursor<'tu>>,
     parents: &Parents<'tu>,
     fx: &TuEffects,
+    bounded_binds: &HashSet<CursorKey>,
     is_tracked: &dyn Fn(&str) -> bool,
 ) -> HashSet<String> {
     let mut out = HashSet::new();
@@ -481,6 +457,7 @@ pub fn escaping_sources<'tu>(
             src_owns_local_storage,
             parents,
             fx,
+            bounded_binds,
             is_tracked,
         };
         if ctx.flow_is_retained(n, flow, ty, &src) {
@@ -498,6 +475,7 @@ pub(super) struct EscapeCtx<'a, 'tu> {
     src_owns_local_storage: bool,
     parents: &'a Parents<'tu>,
     fx: &'a TuEffects,
+    bounded_binds: &'a HashSet<CursorKey>,
     is_tracked: &'a dyn Fn(&str) -> bool,
 }
 
@@ -637,7 +615,16 @@ impl<'tu> EscapeCtx<'_, 'tu> {
                             {
                                 return false;
                             }
-                            match arg_pointer_is_retained(up, i, param, ty, self.fx, self.owner, self.is_tracked) {
+                            match arg_pointer_is_retained(
+                                up,
+                                i,
+                                param,
+                                ty,
+                                self.fx,
+                                self.owner,
+                                self.bounded_binds,
+                                self.is_tracked,
+                            ) {
                                 Ok(retained) => {
                                     if retained
                                         && crate::kernel::is_kernel_mode()

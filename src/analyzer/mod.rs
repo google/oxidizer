@@ -25,7 +25,6 @@ pub use effects::*;
 pub use escape::*;
 pub use statics::*;
 
-use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
