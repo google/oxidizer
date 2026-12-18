@@ -21,8 +21,8 @@ use std::cell::Cell;
 use std::path::{Path, PathBuf};
 
 /// Target language and domain profile governing translation and verification
-/// rules. Pure C++ (`Cpp`) loads only standard library contracts; Chromium
-/// (`Chromium`) additionally enables Chromium/Blink/Abseil/JNI rules and
+/// rules. Pure C++ (`Cpp`) loads standard library and Abseil contracts;
+/// Chromium (`Chromium`) additionally enables Chromium/Blink/JNI rules and
 /// out-of-line contracts. Standard C (`C`) stays fail-closed on globals and
 /// external escapes; Linux kernel assumptions apply only under `LinuxKernel`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -240,6 +240,11 @@ pub fn chrome_rules_enabled() -> bool {
     active_profile().is_chromium()
 }
 
+pub fn cpp_default_contracts_enabled() -> bool {
+    let cfg = ACTIVE_CONFIG.with(Cell::get);
+    !cfg.profile.is_c_language() && cfg.default_contracts
+}
+
 pub fn chrome_contracts_enabled() -> bool {
     let cfg = ACTIVE_CONFIG.with(Cell::get);
     cfg.profile.is_chromium() && cfg.default_contracts
@@ -344,19 +349,46 @@ mod tests {
         with_run_config(&outer, || {
             assert_eq!(active_profile(), AnalysisProfile::LinuxKernel);
             assert!(!chrome_rules_enabled());
+            assert!(!cpp_default_contracts_enabled());
             assert!(!chrome_contracts_enabled());
             let panicked = std::panic::catch_unwind(|| {
                 let _guard = enter_run_config(&inner);
                 assert_eq!(active_profile(), AnalysisProfile::Chromium);
                 assert!(chrome_rules_enabled());
+                assert!(cpp_default_contracts_enabled());
                 assert!(chrome_contracts_enabled());
                 panic!("simulated unwind");
             });
             assert!(panicked.is_err());
             assert_eq!(active_profile(), AnalysisProfile::LinuxKernel);
             assert!(!chrome_rules_enabled());
+            assert!(!cpp_default_contracts_enabled());
             assert!(!chrome_contracts_enabled());
         });
+
+        with_run_config(
+            &RunConfig { profile: AnalysisProfile::Cpp, ..Default::default() },
+            || {
+                assert!(cpp_default_contracts_enabled());
+                assert!(!chrome_contracts_enabled());
+            },
+        );
+        with_run_config(
+            &RunConfig {
+                profile: AnalysisProfile::Cpp,
+                no_default_contracts: true,
+                ..Default::default()
+            },
+            || {
+                assert!(!cpp_default_contracts_enabled());
+            },
+        );
+        with_run_config(
+            &RunConfig { profile: AnalysisProfile::C, ..Default::default() },
+            || {
+                assert!(!cpp_default_contracts_enabled());
+            },
+        );
 
         assert_eq!(active_profile(), orig_profile);
         assert_eq!(chrome_contracts_enabled(), orig_contracts);

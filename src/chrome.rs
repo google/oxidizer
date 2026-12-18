@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Chromium, Blink, Oilpan, Abseil, and JNI contract rules separated from the
+//! Chromium, Blink, Oilpan, and JNI contract rules separated from the
 //! target-agnostic C/C++ analyzer and Rust shadow emitter.
 
 use std::collections::{BTreeSet, HashMap};
@@ -24,18 +24,6 @@ pub fn is_callback_container(first_ns: Option<&str>, name: &str) -> bool {
     crate::config::chrome_rules_enabled()
         && first_ns == Some("base")
         && name == "circular_deque"
-}
-
-pub fn is_sync_primitive(last_ns: Option<&str>, name: &str) -> bool {
-    crate::config::chrome_rules_enabled()
-        && last_ns == Some("absl")
-        && matches!(name, "once_flag" | "Mutex" | "CondVar")
-}
-
-pub fn is_lock_guard(last_ns: Option<&str>, name: &str) -> bool {
-    crate::config::chrome_rules_enabled()
-        && last_ns == Some("absl")
-        && matches!(name, "MutexLock" | "ReaderMutexLock" | "WriterMutexLock")
 }
 
 pub fn is_projection_accessor(qn: &str, method_name: &str) -> bool {
@@ -99,32 +87,10 @@ pub fn is_sync_trace_callback_callee(qname: &str) -> bool {
     )
 }
 
-fn chrome_qualified_name(cursor: Cursor<'_>) -> String {
-    let sp = cursor.spelling();
-    let mut parts = vec![if sp.is_empty() { "?".to_string() } else { sp }];
-    let mut c = cursor.semantic_parent();
-    while let Some(cur) = c {
-        if cur.kind() == K::TRANSLATION_UNIT {
-            break;
-        }
-        if cur.kind() == K::NAMESPACE && cur.is_inline_namespace() {
-            c = cur.semantic_parent();
-            continue;
-        }
-        let s = cur.spelling();
-        if !s.is_empty() {
-            parts.push(s);
-        }
-        c = cur.semantic_parent();
-    }
-    parts.reverse();
-    parts.join("::")
-}
-
 fn type_decl_qname(t: Type<'_>) -> Option<String> {
     let ct = t.canonical();
     let decl = ct.declaration().filter(|d| d.kind() != K::NO_DECL_FOUND)?;
-    Some(chrome_qualified_name(decl))
+    Some(crate::analyzer::canonical_qualified_name(decl))
 }
 
 fn is_base_callback_type(t: Type<'_>) -> bool {
@@ -204,7 +170,7 @@ fn lookup_static_rule(
 ) -> Option<(&'static str, &'static [&'static str])> {
     let sp = decl.spelling();
     let entries = index.get(sp.as_str())?;
-    let qn = chrome_qualified_name(decl);
+    let qn = crate::analyzer::canonical_qualified_name(decl);
     entries.iter().find(|(q, _)| *q == qn).copied()
 }
 
@@ -312,13 +278,6 @@ const TYPE_CONTRACTS: &[(&str, &[&str])] = &[
     ("content::WebContentsObserver", &["rust::scoped_to(context)"]),
     ("KeyedService", &["rust::region(context)", "rust::scoped_to(context)"]),
     ("RefcountedKeyedService", &["rust::region(context)", "rust::scoped_to(context)"]),
-    ("absl::InlinedVector", &["rust::owns_args"]),
-    ("absl::flat_hash_map", &["rust::owns_args"]),
-    ("absl::flat_hash_set", &["rust::owns_args"]),
-    ("absl::node_hash_map", &["rust::owns_args"]),
-    ("absl::node_hash_set", &["rust::owns_args"]),
-    ("absl::Span", &["gsl::Pointer"]),
-    ("absl::FunctionRef", &["gsl::Pointer", "rust::fn_mut"]),
     ("cppgc::internal::BasicMember", &["gsl::Pointer"]),
     ("blink::StringImpl", &["rust::rc_atomic", "rust::send", "rust::sync"]),
     ("blink::StringView", &["gsl::Pointer"]),
@@ -416,7 +375,7 @@ static FUNC_CONTRACTS_INDEX: LazyLock<HashMap<&'static str, Vec<&'static FuncCon
 fn func_contract_rule(decl: Cursor<'_>) -> Option<(&'static str, &'static [&'static str])> {
     let sp = decl.spelling();
     let rules = FUNC_CONTRACTS_INDEX.get(sp.as_str())?;
-    let qn = chrome_qualified_name(decl);
+    let qn = crate::analyzer::canonical_qualified_name(decl);
     for rule in rules {
         if rule.qname == qn && rule.guard.is_none_or(|g| g(decl)) {
             return Some((rule.qname, rule.contracts));
@@ -847,7 +806,7 @@ fn param_contract_rule(param: Cursor<'_>) -> Option<(Option<&'static str>, &'sta
         return Some((None, &["rust::requires('static)"]));
     }
     let rules = known_rules?;
-    let qn = chrome_qualified_name(parent);
+    let qn = crate::analyzer::canonical_qualified_name(parent);
     for rule in rules {
         if rule.qname == qn && rule.cond.matches(param, parent, idx, argc) {
             return Some((Some(rule.qname), rule.contracts));
@@ -916,6 +875,9 @@ fn all_static_rule_keys() -> BTreeSet<String> {
     for &(q, _) in LOCKS_REQUIRED {
         all.insert(format!("lock:{q}"));
     }
+    for key in crate::abseil::all_static_rule_keys() {
+        all.insert(key);
+    }
     all
 }
 
@@ -937,6 +899,9 @@ pub fn audit_tu_contracts(tu: &TranslationUnit<'_>) -> ContractAuditReport {
             | K::CLASS_TEMPLATE_PARTIAL_SPECIALIZATION => {
                 if let Some((q, _)) = lookup_static_rule(&TYPE_CONTRACTS_INDEX, cur) {
                     matched.insert(format!("type:{q}"));
+                }
+                if let Some(key) = crate::abseil::match_audit_rule(cur) {
+                    matched.insert(key);
                 }
             }
             K::FUNCTION_DECL | K::CXX_METHOD | K::CONSTRUCTOR | K::FUNCTION_TEMPLATE => {

@@ -73,7 +73,10 @@ pub(super) fn collect_decl_annotations(
                 out.push(attr);
             }
         }
-        for attr in crate::chrome::builtin_decl_contracts(cand) {
+        for attr in crate::abseil::builtin_decl_contracts(cand)
+            .iter()
+            .chain(crate::chrome::builtin_decl_contracts(cand))
+        {
             if !out.iter().any(|existing| existing == attr) {
                 out.push((*attr).to_string());
             }
@@ -185,8 +188,9 @@ pub fn type_has_own_attr(t: Type<'_>, attr: &str) -> bool {
             c.children()
                 .into_iter()
                 .any(|ch| ch.attr_name().is_some_and(|a| attr_matches(&a, attr)))
-                || crate::chrome::builtin_decl_contracts(c)
+                || crate::abseil::builtin_decl_contracts(c)
                     .iter()
+                    .chain(crate::chrome::builtin_decl_contracts(c))
                     .any(|a| attr_matches(a, attr))
         });
     if found {

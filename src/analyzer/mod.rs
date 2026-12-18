@@ -217,6 +217,30 @@ pub fn qualified_name(cursor: Cursor<'_>) -> String {
     parts.join("::")
 }
 
+/// Qualified name with inline namespaces (such as `absl::lts_*` or `std::__Cr`)
+/// omitted so out-of-line contract tables match across ABI versions.
+pub fn canonical_qualified_name(cursor: Cursor<'_>) -> String {
+    let sp = cursor.spelling();
+    let mut parts = vec![if sp.is_empty() { "?".to_string() } else { sp }];
+    let mut c = cursor.semantic_parent();
+    while let Some(cur) = c {
+        if cur.kind() == K::TRANSLATION_UNIT {
+            break;
+        }
+        if cur.kind() == K::NAMESPACE && cur.is_inline_namespace() {
+            c = cur.semantic_parent();
+            continue;
+        }
+        let s = cur.spelling();
+        if !s.is_empty() {
+            parts.push(s);
+        }
+        c = cur.semantic_parent();
+    }
+    parts.reverse();
+    parts.join("::")
+}
+
 pub fn strip_implicit(mut c: Cursor<'_>) -> Cursor<'_> {
     while matches!(c.kind(), K::UNEXPOSED_EXPR | K::PAREN_EXPR) {
         let ch = c.children();

@@ -2189,3 +2189,281 @@ struct LockCallee {
         "rs:\n{rs}"
     );
 }
+
+#[test]
+fn abseil_contracts_work_under_cpp_profile() {
+    let src = r#"
+#include <cstdint>
+#include <memory>
+#include <utility>
+
+#define ABSL_GUARDED_BY(x) __attribute__((guarded_by(x)))
+#define ABSL_EXCLUSIVE_LOCKS_REQUIRED(...) \
+  __attribute__((exclusive_locks_required(__VA_ARGS__)))
+
+namespace absl {
+inline namespace lts_20250814 {
+
+class Mutex {
+ public:
+  void Lock();
+  void Unlock();
+  void AssertHeld() const;
+};
+
+class MutexLock {
+ public:
+  explicit MutexLock(Mutex& mu) : mu_(mu) {}
+  explicit MutexLock(Mutex* mu) : mu_(*mu) {}
+  ~MutexLock() {}
+ private:
+  Mutex& mu_;
+};
+
+class WriterMutexLock {
+ public:
+  explicit WriterMutexLock(Mutex& mu) : mu_(mu) {}
+  ~WriterMutexLock() {}
+ private:
+  Mutex& mu_;
+};
+
+class ReaderMutexLock {
+ public:
+  explicit ReaderMutexLock(Mutex& mu) : mu_(mu) {}
+  ~ReaderMutexLock() {}
+ private:
+  Mutex& mu_;
+};
+
+class ReleasableMutexLock {
+ public:
+  explicit ReleasableMutexLock(Mutex* mu) : mu_(mu) {}
+  void Release();
+  ~ReleasableMutexLock() {}
+ private:
+  Mutex* mu_;
+};
+
+class Notification {
+ public:
+  void Notify();
+  bool HasBeenNotified() const;
+ private:
+  int state_ = 0;
+};
+
+class Duration {
+ public:
+  int64_t hi = 0;
+  uint32_t lo = 0;
+};
+
+class Time {
+ public:
+  Duration rep;
+};
+
+class Status {
+ public:
+  Status();
+  Status(const Status&);
+  Status(Status&&) noexcept;
+  ~Status();
+ private:
+  uintptr_t rep_ = 0;
+};
+
+template <typename T>
+class StatusOr {
+ public:
+  StatusOr(T v) : val_(std::move(v)) {}
+ private:
+  T val_;
+};
+
+template <typename T, decltype(sizeof 0) N>
+class InlinedVector {};
+
+template <typename T>
+class FixedArray {};
+
+template <typename K, typename V>
+class btree_map {};
+
+template <typename T>
+class Span {
+ public:
+  T* data() const;
+};
+
+template <typename Sig>
+class FunctionRef {
+ public:
+  template <typename F>
+  FunctionRef(const F&) {}
+  void operator()() const;
+};
+
+template <typename Sig>
+class AnyInvocable {
+ public:
+  template <typename F>
+  AnyInvocable(F&&) {}
+  void operator()();
+};
+
+}  // namespace lts_20250814
+}  // namespace absl
+
+void post_send(
+    absl::AnyInvocable<void()> fn
+        [[clang::annotate("rust::requires(Send + 'static)")]]);
+
+void store_cb(
+    absl::AnyInvocable<void()> fn
+        [[clang::annotate("rust::requires('static)")]]);
+
+struct AbslCounter {
+  int read_ref_lock_ok() const {
+    absl::MutexLock g(mu_);
+    mu_.AssertHeld();
+    return val_;
+  }
+  void write_ptr_lock_ok(int x) {
+    absl::MutexLock g(&mu_);
+    val_ = x;
+  }
+  void write_writer_lock_ok(int x) {
+    absl::WriterMutexLock g(mu_);
+    val_ = x;
+  }
+  void helper_locked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+    val_ += 1;
+  }
+  void call_helper_locked_ok() {
+    absl::MutexLock g(mu_);
+    helper_locked();
+  }
+  int read_unlocked_bad() const { return val_; }
+  void write_reader_lock_bad(int x) {
+    absl::ReaderMutexLock g(mu_);
+    val_ = x;
+  }
+  void write_releasable_lock_bad(int x) {
+    absl::ReleasableMutexLock g(&mu_);
+    val_ = x;
+  }
+  void write_after_manual_unlock_bad(int x) {
+    absl::MutexLock g(mu_);
+    mu_.Unlock();
+    val_ = x;
+  }
+  mutable absl::Mutex mu_;
+  int val_ ABSL_GUARDED_BY(mu_) = 0;
+};
+
+void post_status_and_time_ok(absl::Status s, absl::Duration d, absl::Time t) {
+  post_send([s = std::move(s), d, t]() {});
+}
+
+void post_status_or_int_ok(absl::StatusOr<int> v) {
+  post_send([v = std::move(v)]() {});
+}
+
+void post_status_or_ptr_bad(absl::StatusOr<int*> v) {
+  post_send([v = std::move(v)]() {});
+}
+
+void post_btree_int_ok(absl::btree_map<int, int> m) {
+  post_send([m = std::move(m)]() {});
+}
+
+void post_btree_ptr_bad(absl::btree_map<int, int*> m) {
+  post_send([m = std::move(m)]() {});
+}
+
+void post_fixed_array_int_ok(absl::FixedArray<int> a) {
+  post_send([a = std::move(a)]() {});
+}
+
+void post_span_bad(absl::Span<int> s) {
+  post_send([s]() {});
+}
+
+void post_notification_ok(std::unique_ptr<absl::Notification> n) {
+  post_send([n = std::move(n)]() {});
+}
+
+void post_function_ref_bad(absl::FunctionRef<void()> fn) {
+  post_send([fn]() {});
+}
+
+void escape_local_ref_in_any_invocable_bad() {
+  int local = 1;
+  store_cb([&local]() { local += 1; });
+}
+
+static absl::Mutex g_mu;
+static int g_shared_count = 0;
+void bump_guarded_static_unknown() {
+  absl::MutexLock g(g_mu);
+  g_shared_count += 1;
+}
+
+void observe_status_static_ok(const absl::Status& s);
+static const absl::Status kOkStatus{};
+void read_static_status_ok() {
+  observe_status_static_ok(kOkStatus);
+}
+"#;
+    // Pure --profile=cpp (no --profile=chromium): Abseil contracts must be active.
+    let (fns, rs) = run_oxidizer(
+        "abseil_cpp",
+        "abseil_cpp.cc",
+        src,
+        &["--profile=cpp"],
+        &["-std=c++20"],
+    );
+    let map = by_name(&fns);
+    assert_eq!(map["AbslCounter::read_ref_lock_ok"].verdict, "oxidizable", "rs:\n{rs}");
+    assert_eq!(map["AbslCounter::write_ptr_lock_ok"].verdict, "oxidizable", "rs:\n{rs}");
+    assert_eq!(map["AbslCounter::write_writer_lock_ok"].verdict, "oxidizable", "rs:\n{rs}");
+    assert_eq!(map["AbslCounter::call_helper_locked_ok"].verdict, "oxidizable", "rs:\n{rs}");
+    assert_eq!(map["AbslCounter::read_unlocked_bad"].verdict, "non_oxidizable", "rs:\n{rs}");
+    assert_eq!(map["AbslCounter::write_reader_lock_bad"].verdict, "non_oxidizable", "rs:\n{rs}");
+    assert_eq!(
+        map["AbslCounter::write_releasable_lock_bad"].verdict, "non_oxidizable",
+        "rs:\n{rs}"
+    );
+    assert_eq!(
+        map["AbslCounter::write_after_manual_unlock_bad"].verdict, "non_oxidizable",
+        "rs:\n{rs}"
+    );
+    assert_eq!(map["post_status_and_time_ok"].verdict, "oxidizable", "rs:\n{rs}");
+    assert_eq!(map["post_status_or_int_ok"].verdict, "oxidizable", "rs:\n{rs}");
+    assert_eq!(map["post_status_or_ptr_bad"].verdict, "non_oxidizable", "rs:\n{rs}");
+    assert_eq!(map["post_btree_int_ok"].verdict, "oxidizable", "rs:\n{rs}");
+    assert_eq!(map["post_btree_ptr_bad"].verdict, "non_oxidizable", "rs:\n{rs}");
+    assert_eq!(map["post_fixed_array_int_ok"].verdict, "oxidizable", "rs:\n{rs}");
+    assert_eq!(map["post_span_bad"].verdict, "non_oxidizable", "rs:\n{rs}");
+    assert_eq!(map["post_notification_ok"].verdict, "oxidizable", "rs:\n{rs}");
+    assert_eq!(map["post_function_ref_bad"].verdict, "non_oxidizable", "rs:\n{rs}");
+    assert_eq!(map["escape_local_ref_in_any_invocable_bad"].verdict, "non_oxidizable", "rs:\n{rs}");
+    assert_eq!(map["bump_guarded_static_unknown"].verdict, "unknown", "rs:\n{rs}");
+    assert_eq!(map["read_static_status_ok"].verdict, "oxidizable", "rs:\n{rs}");
+
+    // With --no-default-contracts, built-in Abseil contracts must be inactive.
+    let (fns_off, _) = run_oxidizer(
+        "abseil_cpp_off",
+        "abseil_cpp_off.cc",
+        src,
+        &["--profile=cpp", "--no-default-contracts"],
+        &["-std=c++20"],
+    );
+    let map_off = by_name(&fns_off);
+    assert_eq!(map_off["post_status_and_time_ok"].verdict, "non_oxidizable");
+    assert_eq!(map_off["post_btree_int_ok"].verdict, "non_oxidizable");
+    assert_eq!(map_off["post_notification_ok"].verdict, "non_oxidizable");
+    assert_eq!(map_off["bump_guarded_static_unknown"].verdict, "non_oxidizable");
+}

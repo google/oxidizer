@@ -16,6 +16,7 @@
 
 extern crate clang_sys;
 
+mod abseil;
 mod analyzer;
 mod attrs;
 mod chrome;
