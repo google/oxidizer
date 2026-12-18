@@ -15,6 +15,9 @@
 //! Chromium, Blink, Oilpan, Abseil, and JNI contract rules separated from the
 //! target-agnostic C/C++ analyzer and Rust shadow emitter.
 
+use std::collections::HashMap;
+use std::sync::LazyLock;
+
 use clang_sys::{Cursor, CursorKind as K, Type, TypeKind as TK};
 
 pub fn is_callback_container(first_ns: Option<&str>, name: &str) -> bool {
@@ -148,190 +151,624 @@ fn is_mojo_proxy_response_callback(
     param.ty().spelling().ends_with(&expected_suffix) && is_base_callback_type(param.ty())
 }
 
-fn type_contracts(decl: Cursor<'_>) -> &'static [&'static str] {
-    let sp = decl.spelling();
-    let maybe_match = matches!(
-        sp.as_str(),
-        "raw_ptr"
-            | "raw_ref"
-            | "FeatureMap"
-            | "AtomicSequenceNumberT"
-            | "CallbackListSubscription"
-            | "FilePath"
-            | "OnceCallback"
-            | "RepeatingCallback"
-            | "FunctionRef"
-            | "LazyInstance"
-            | "Location"
-            | "RefCountedBase"
-            | "RefCountedThreadSafeBase"
-            | "RefCounted"
-            | "RefCountedThreadSafe"
-            | "RefCountedDeleteOnSequence"
-            | "scoped_refptr"
-            | "WeakPtr"
-            | "WeakPtrFactoryBase"
-            | "WeakPtrFactory"
-            | "NoDestructor"
-            | "ObserverList"
-            | "ObserverListThreadSafe"
-            | "ScopedMultiSourceObservation"
-            | "ScopedObservation"
-            | "SupportsUserData"
-            | "Data"
-            | "Lock"
-            | "BasicAutoLock"
-            | "BasicAutoUnlock"
-            | "CancelableTaskTracker"
-            | "SequencedTaskRunner"
-            | "SingleThreadTaskRunner"
-            | "TaskRunner"
-            | "SequenceBound"
-            | "TimeDelta"
-            | "Time"
-            | "TimeTicks"
-            | "TimerBase"
-            | "DelayTimer"
-            | "WallClockTimer"
-            | "KeyedService"
-            | "RefcountedKeyedService"
-            | "Encryptor"
-            | "PrefService"
-            | "DocumentServiceBase"
-            | "RenderFrameHost"
-            | "WebContentsObserver"
-            | "RefCountedLock"
-            | "AssociatedReceiverBase"
-            | "AssociatedReceiver"
-            | "AssociatedRemote"
-            | "Receiver"
-            | "ReceiverSetBase"
-            | "Remote"
-            | "RemoteSetImpl"
-            | "SimpleWatcher"
-            | "StringImpl"
-            | "JavaRef"
-            | "JavaRefBase"
-            | "JavaRefTypedBase"
-            | "ScopedJavaGlobalRef"
-            | "ScopedJavaGlobalWeakRef"
-            | "GURL"
-    );
-    if !maybe_match {
-        return &[];
-    }
-    match crate::analyzer::qualified_name(decl).as_str() {
-        "base::raw_ptr" | "base::raw_ref" => &["gsl::Pointer", "rust::raw_ptr"],
-        "base::android::FeatureMap"
-        | "base::Location"
-        | "base::TaskRunner"
-        | "base::SequencedTaskRunner"
-        | "base::SingleThreadTaskRunner"
-        | "base::TimeDelta"
-        | "base::Time"
-        | "base::TimeTicks"
-        | "os_crypt_async::Encryptor"
-        | "gpu::RefCountedLock" => &["rust::send", "rust::sync"],
-        "base::FilePath" | "GURL" => &["rust::send", "rust::sync", "rust::inert_copy"],
-        "base::Lock" => &["rust::send", "rust::sync", "rust::lock"],
-        "base::internal::BasicAutoLock" => &["rust::lock_guard"],
-        "base::internal::BasicAutoUnlock" => &["rust::lock_release"],
-        "base::AtomicSequenceNumberT" => &["rust::atomic"],
-        "base::OnceCallback" | "base::RepeatingCallback" => &["rust::fn_mut"],
-        "base::FunctionRef" => &["gsl::Pointer", "rust::fn_mut"],
-        "base::LazyInstance" | "base::NoDestructor" => &["rust::lazy_lock"],
-        "base::subtle::RefCountedBase"
-        | "base::RefCounted"
-        | "base::RefCountedThreadSafe"
-        | "base::RefCountedDeleteOnSequence"
-        | "scoped_refptr" => &["rust::rc"],
-        "base::subtle::RefCountedThreadSafeBase" => &["rust::rc", "rust::rc_atomic"],
-        "base::WeakPtr" => &["rust::weak"],
-        "base::internal::WeakPtrFactoryBase" | "base::WeakPtrFactory" => {
-            &["rust::weak", "rust::drop_cancels"]
-        }
-        "base::ObserverList" | "base::ObserverListThreadSafe" => &["rust::snapshot_iter"],
-        "base::CallbackListSubscription"
-        | "base::ScopedMultiSourceObservation"
-        | "base::ScopedObservation"
-        | "base::CancelableTaskTracker"
-        | "base::internal::TimerBase"
-        | "base::DelayTimer"
-        | "base::WallClockTimer"
-        | "mojo::internal::AssociatedReceiverBase"
-        | "mojo::AssociatedReceiver"
-        | "mojo::AssociatedRemote"
-        | "mojo::Receiver"
-        | "mojo::ReceiverSetBase"
-        | "mojo::Remote"
-        | "mojo::RemoteSetImpl"
-        | "mojo::SimpleWatcher" => &["rust::drop_cancels"],
-        "base::SequenceBound" => &["rust::sequence_bound"],
-        "base::SupportsUserData" | "PrefService" | "content::RenderFrameHost" => {
-            &["rust::region(context)"]
-        }
-        "base::SupportsUserData::Data"
-        | "content::internal::DocumentServiceBase"
-        | "content::WebContentsObserver" => &["rust::scoped_to(context)"],
-        "KeyedService" | "RefcountedKeyedService" => {
-            &["rust::region(context)", "rust::scoped_to(context)"]
-        }
-        "blink::StringImpl" => &["rust::rc_atomic", "rust::send", "rust::sync"],
-        "jni_zero::JavaRef"
-        | "jni_zero::internal::JavaRefBase"
-        | "jni_zero::internal::JavaRefTypedBase" => &["rust::owned_by_peer"],
-        "jni_zero::ScopedJavaGlobalRef" => &["rust::owned_by_peer", "rust::send", "rust::sync"],
-        "jni_zero::ScopedJavaGlobalWeakRef" => &["rust::owned_by_peer", "rust::weak"],
-        _ => &[],
-    }
+fn trailing_ident(qname: &'static str) -> &'static str {
+    qname.rsplit("::").next().unwrap_or(qname)
 }
+
+fn index_static_table(
+    entries: &'static [(&'static str, &'static [&'static str])],
+) -> HashMap<&'static str, Vec<(&'static str, &'static [&'static str])>> {
+    let mut map: HashMap<&'static str, Vec<(&'static str, &'static [&'static str])>> =
+        HashMap::new();
+    for &(qname, contracts) in entries {
+        map.entry(trailing_ident(qname)).or_default().push((qname, contracts));
+    }
+    map
+}
+
+fn lookup_static_table(
+    index: &HashMap<&'static str, Vec<(&'static str, &'static [&'static str])>>,
+    decl: Cursor<'_>,
+) -> &'static [&'static str] {
+    let sp = decl.spelling();
+    let Some(entries) = index.get(sp.as_str()) else {
+        return &[];
+    };
+    let qn = crate::analyzer::qualified_name(decl);
+    entries
+        .iter()
+        .find(|(q, _)| *q == qn)
+        .map_or(&[], |(_, contracts)| *contracts)
+}
+
+fn is_sequence_bound_posting_ctor(decl: Cursor<'_>) -> bool {
+    !decl.is_defaulted_method()
+        && !decl.is_copy_constructor()
+        && !decl.is_move_constructor()
+        && first_param_is_scoped_refptr(decl)
+}
+
+const ENUM_CONTRACTS: &[(&str, &[&str])] = &[
+    ("partition_alloc::internal::RawPtrTraits::kMayDangle", &["rust::unverified_trait"]),
+    ("partition_alloc::internal::RawPtrTraits::kNoOpImpl", &["rust::unverified_trait"]),
+    (
+        "partition_alloc::internal::RawPtrTraits::kIsUnprotectedInRelease",
+        &["rust::unverified_trait"],
+    ),
+];
+
+static ENUM_CONTRACTS_INDEX: LazyLock<
+    HashMap<&'static str, Vec<(&'static str, &'static [&'static str])>>,
+> = LazyLock::new(|| index_static_table(ENUM_CONTRACTS));
+
+const LOCKS_REQUIRED: &[(&str, &[&str])] = &[
+    ("base::DeferredSequencedTaskRunner::StartImpl", &["lock_"]),
+    ("base::DeferredSequencedTaskRunner::QueueDeferredTask", &["lock_"]),
+];
+
+static LOCKS_REQUIRED_INDEX: LazyLock<
+    HashMap<&'static str, Vec<(&'static str, &'static [&'static str])>>,
+> = LazyLock::new(|| index_static_table(LOCKS_REQUIRED));
+
+const TYPE_CONTRACTS: &[(&str, &[&str])] = &[
+    ("base::raw_ptr", &["gsl::Pointer", "rust::raw_ptr"]),
+    ("base::raw_ref", &["gsl::Pointer", "rust::raw_ptr"]),
+    ("base::android::FeatureMap", &["rust::send", "rust::sync"]),
+    ("base::Location", &["rust::send", "rust::sync"]),
+    ("base::TaskRunner", &["rust::send", "rust::sync"]),
+    ("base::SequencedTaskRunner", &["rust::send", "rust::sync"]),
+    ("base::SingleThreadTaskRunner", &["rust::send", "rust::sync"]),
+    ("base::TimeDelta", &["rust::send", "rust::sync"]),
+    ("base::Time", &["rust::send", "rust::sync"]),
+    ("base::TimeTicks", &["rust::send", "rust::sync"]),
+    ("os_crypt_async::Encryptor", &["rust::send", "rust::sync"]),
+    ("gpu::RefCountedLock", &["rust::send", "rust::sync"]),
+    ("base::FilePath", &["rust::send", "rust::sync", "rust::inert_copy"]),
+    ("GURL", &["rust::send", "rust::sync", "rust::inert_copy"]),
+    ("base::Lock", &["rust::send", "rust::sync", "rust::lock"]),
+    ("base::internal::BasicAutoLock", &["rust::lock_guard"]),
+    ("base::internal::BasicAutoUnlock", &["rust::lock_release"]),
+    ("base::AtomicSequenceNumberT", &["rust::atomic"]),
+    ("base::OnceCallback", &["rust::fn_mut"]),
+    ("base::RepeatingCallback", &["rust::fn_mut"]),
+    ("base::FunctionRef", &["gsl::Pointer", "rust::fn_mut"]),
+    ("base::LazyInstance", &["rust::lazy_lock"]),
+    ("base::NoDestructor", &["rust::lazy_lock"]),
+    ("base::subtle::RefCountedBase", &["rust::rc"]),
+    ("base::RefCounted", &["rust::rc"]),
+    ("base::RefCountedThreadSafe", &["rust::rc"]),
+    ("base::RefCountedDeleteOnSequence", &["rust::rc"]),
+    ("scoped_refptr", &["rust::rc"]),
+    ("base::subtle::RefCountedThreadSafeBase", &["rust::rc", "rust::rc_atomic"]),
+    ("base::WeakPtr", &["rust::weak"]),
+    ("base::internal::WeakPtrFactoryBase", &["rust::weak", "rust::drop_cancels"]),
+    ("base::WeakPtrFactory", &["rust::weak", "rust::drop_cancels"]),
+    ("base::ObserverList", &["rust::snapshot_iter"]),
+    ("base::ObserverListThreadSafe", &["rust::snapshot_iter"]),
+    ("base::CallbackListSubscription", &["rust::drop_cancels"]),
+    ("base::ScopedMultiSourceObservation", &["rust::drop_cancels"]),
+    ("base::ScopedObservation", &["rust::drop_cancels"]),
+    ("base::CancelableTaskTracker", &["rust::drop_cancels"]),
+    ("base::internal::TimerBase", &["rust::drop_cancels"]),
+    ("base::DelayTimer", &["rust::drop_cancels"]),
+    ("base::WallClockTimer", &["rust::drop_cancels"]),
+    ("mojo::internal::AssociatedReceiverBase", &["rust::drop_cancels"]),
+    ("mojo::AssociatedReceiver", &["rust::drop_cancels"]),
+    ("mojo::AssociatedRemote", &["rust::drop_cancels"]),
+    ("mojo::Receiver", &["rust::drop_cancels"]),
+    ("mojo::ReceiverSetBase", &["rust::drop_cancels"]),
+    ("mojo::Remote", &["rust::drop_cancels"]),
+    ("mojo::RemoteSetImpl", &["rust::drop_cancels"]),
+    ("mojo::SimpleWatcher", &["rust::drop_cancels"]),
+    ("base::SequenceBound", &["rust::sequence_bound"]),
+    ("base::SupportsUserData", &["rust::region(context)"]),
+    ("PrefService", &["rust::region(context)"]),
+    ("content::RenderFrameHost", &["rust::region(context)"]),
+    ("base::SupportsUserData::Data", &["rust::scoped_to(context)"]),
+    ("content::internal::DocumentServiceBase", &["rust::scoped_to(context)"]),
+    ("content::WebContentsObserver", &["rust::scoped_to(context)"]),
+    ("KeyedService", &["rust::region(context)", "rust::scoped_to(context)"]),
+    ("RefcountedKeyedService", &["rust::region(context)", "rust::scoped_to(context)"]),
+    ("blink::StringImpl", &["rust::rc_atomic", "rust::send", "rust::sync"]),
+    ("jni_zero::JavaRef", &["rust::owned_by_peer"]),
+    ("jni_zero::internal::JavaRefBase", &["rust::owned_by_peer"]),
+    ("jni_zero::internal::JavaRefTypedBase", &["rust::owned_by_peer"]),
+    ("jni_zero::ScopedJavaGlobalRef", &["rust::owned_by_peer", "rust::send", "rust::sync"]),
+    ("jni_zero::ScopedJavaGlobalWeakRef", &["rust::owned_by_peer", "rust::weak"]),
+];
+
+static TYPE_CONTRACTS_INDEX: LazyLock<
+    HashMap<&'static str, Vec<(&'static str, &'static [&'static str])>>,
+> = LazyLock::new(|| index_static_table(TYPE_CONTRACTS));
+
+fn type_contracts(decl: Cursor<'_>) -> &'static [&'static str] {
+    lookup_static_table(&TYPE_CONTRACTS_INDEX, decl)
+}
+
+struct FuncContractRule {
+    qname: &'static str,
+    contracts: &'static [&'static str],
+    guard: Option<fn(Cursor<'_>) -> bool>,
+}
+
+const FUNC_CONTRACTS: &[FuncContractRule] = &[
+    FuncContractRule {
+        qname: "base::ImportantFileWriter::BackgroundDataSerializer::GetSerializedDataProducerForBackgroundSequence",
+        contracts: &["rust::returns(Send + 'static)"],
+        guard: None,
+    },
+    FuncContractRule { qname: "base::BindOnce", contracts: &["rust::rc_clone"], guard: None },
+    FuncContractRule { qname: "base::BindRepeating", contracts: &["rust::rc_clone"], guard: None },
+    FuncContractRule { qname: "base::WrapRefCounted", contracts: &["rust::rc_clone"], guard: None },
+    FuncContractRule { qname: "base::WrapUnique", contracts: &["rust::box_from_raw"], guard: None },
+    FuncContractRule {
+        qname: "base::BindPostTask",
+        contracts: &["rust::returns_send_callback"],
+        guard: None,
+    },
+    FuncContractRule {
+        qname: "base::BindPostTaskToCurrentDefault",
+        contracts: &["rust::returns_send_callback"],
+        guard: None,
+    },
+    FuncContractRule {
+        qname: "base::SequencedTaskRunner::GetCurrentDefault",
+        contracts: &["rust::current_sequence"],
+        guard: None,
+    },
+    FuncContractRule {
+        qname: "base::SingleThreadTaskRunner::GetCurrentDefault",
+        contracts: &["rust::current_sequence"],
+        guard: None,
+    },
+    FuncContractRule {
+        qname: "base::SequenceBound::SequenceBound",
+        contracts: &["rust::posts_only"],
+        guard: Some(is_sequence_bound_posting_ctor),
+    },
+    FuncContractRule {
+        qname: "base::SequenceBound::emplace",
+        contracts: &["rust::posts_only"],
+        guard: None,
+    },
+    FuncContractRule {
+        qname: "base::SequenceBound::AsyncCallBuilderImpl::Then",
+        contracts: &["rust::posts_only"],
+        guard: None,
+    },
+    FuncContractRule {
+        qname: "base::SequenceBound::AsyncCallBuilderImpl::WithArgs",
+        contracts: &["rust::posts_only"],
+        guard: None,
+    },
+    FuncContractRule {
+        qname: "base::SequenceBound::AsyncCallWithBoundArgsBuilder::Then",
+        contracts: &["rust::posts_only"],
+        guard: None,
+    },
+];
+
+static FUNC_CONTRACTS_INDEX: LazyLock<HashMap<&'static str, Vec<&'static FuncContractRule>>> =
+    LazyLock::new(|| {
+        let mut map: HashMap<&'static str, Vec<&'static FuncContractRule>> = HashMap::new();
+        for rule in FUNC_CONTRACTS {
+            map.entry(trailing_ident(rule.qname)).or_default().push(rule);
+        }
+        map
+    });
 
 fn func_contracts(decl: Cursor<'_>) -> &'static [&'static str] {
     let sp = decl.spelling();
-    let maybe_match = matches!(
-        sp.as_str(),
-        "GetSerializedDataProducerForBackgroundSequence"
-            | "BindOnce"
-            | "BindRepeating"
-            | "WrapUnique"
-            | "WrapRefCounted"
-            | "BindPostTask"
-            | "BindPostTaskToCurrentDefault"
-            | "GetCurrentDefault"
-            | "SequenceBound"
-            | "emplace"
-            | "Then"
-            | "WithArgs"
-    );
-    if !maybe_match {
+    let Some(rules) = FUNC_CONTRACTS_INDEX.get(sp.as_str()) else {
         return &[];
+    };
+    let qn = crate::analyzer::qualified_name(decl);
+    for rule in rules {
+        if rule.qname == qn && rule.guard.is_none_or(|g| g(decl)) {
+            return rule.contracts;
+        }
     }
-    match crate::analyzer::qualified_name(decl).as_str() {
-        "base::ImportantFileWriter::BackgroundDataSerializer::GetSerializedDataProducerForBackgroundSequence" => {
-            &["rust::returns(Send + 'static)"]
+    &[]
+}
+
+#[derive(Clone, Copy)]
+enum ParamCond {
+    Any,
+    Idx(usize),
+    IdxGe(usize),
+    IdxLe(usize),
+    ArgcIdx(usize, usize),
+    FromEnd(usize),
+    Custom(fn(Cursor<'_>, Cursor<'_>, usize, usize) -> bool),
+}
+
+impl ParamCond {
+    fn matches(self, param: Cursor<'_>, parent: Cursor<'_>, idx: usize, argc: usize) -> bool {
+        match self {
+            ParamCond::Any => true,
+            ParamCond::Idx(i) => idx == i,
+            ParamCond::IdxGe(i) => idx >= i,
+            ParamCond::IdxLe(i) => idx <= i,
+            ParamCond::ArgcIdx(a, i) => argc == a && idx == i,
+            ParamCond::FromEnd(k) => idx + k == argc,
+            ParamCond::Custom(f) => f(param, parent, idx, argc),
         }
-        "base::BindOnce" | "base::BindRepeating" | "base::WrapRefCounted" => &["rust::rc_clone"],
-        "base::WrapUnique" => &["rust::box_from_raw"],
-        "base::BindPostTask" | "base::BindPostTaskToCurrentDefault" => {
-            &["rust::returns_send_callback"]
-        }
-        "base::SequencedTaskRunner::GetCurrentDefault"
-        | "base::SingleThreadTaskRunner::GetCurrentDefault" => &["rust::current_sequence"],
-        "base::SequenceBound::SequenceBound"
-            if !decl.is_defaulted_method()
-                && !decl.is_copy_constructor()
-                && !decl.is_move_constructor()
-                && first_param_is_scoped_refptr(decl) =>
-        {
-            &["rust::posts_only"]
-        }
-        "base::SequenceBound::emplace"
-        | "base::SequenceBound::AsyncCallBuilderImpl::Then"
-        | "base::SequenceBound::AsyncCallBuilderImpl::WithArgs"
-        | "base::SequenceBound::AsyncCallWithBoundArgsBuilder::Then" => &["rust::posts_only"],
-        _ => &[],
     }
 }
+
+struct ParamContractRule {
+    qname: &'static str,
+    cond: ParamCond,
+    contracts: &'static [&'static str],
+}
+
+const fn param_rule(
+    qname: &'static str,
+    cond: ParamCond,
+    contracts: &'static [&'static str],
+) -> ParamContractRule {
+    ParamContractRule { qname, cond, contracts }
+}
+
+const PARAM_CONTRACTS: &[ParamContractRule] = &[
+    param_rule("base::android::ToJavaByteArray", ParamCond::ArgcIdx(2, 1), &["rust::noescape"]),
+    param_rule(
+        "base::android::ToJavaBooleanArray",
+        ParamCond::Custom(|param, _, idx, argc| {
+            argc == 2 && idx == 1 && param.ty().canonical().kind() != TK::LVALUEREFERENCE
+        }),
+        &["rust::noescape"],
+    ),
+    param_rule("base::android::ToJavaIntArray", ParamCond::IdxGe(1), &["rust::noescape"]),
+    param_rule("base::android::ToJavaLongArray", ParamCond::IdxGe(1), &["rust::noescape"]),
+    param_rule("base::android::ToJavaFloatArray", ParamCond::IdxGe(1), &["rust::noescape"]),
+    param_rule("base::android::ToJavaDoubleArray", ParamCond::IdxGe(1), &["rust::noescape"]),
+    param_rule("base::android::ToJavaArrayOfObjects", ParamCond::IdxGe(1), &["rust::noescape"]),
+    param_rule(
+        "base::android::ToTypedJavaArrayOfObjects",
+        ParamCond::IdxGe(1),
+        &["rust::noescape"],
+    ),
+    param_rule("base::android::ToJavaArrayOfByteArray", ParamCond::IdxGe(1), &["rust::noescape"]),
+    param_rule("base::android::ToJavaArrayOfStrings", ParamCond::IdxGe(1), &["rust::noescape"]),
+    param_rule(
+        "base::android::ToJavaArrayOfStringArray",
+        ParamCond::IdxGe(1),
+        &["rust::noescape"],
+    ),
+    param_rule(
+        "base::android::AppendJavaStringArrayToStringVector",
+        ParamCond::IdxGe(1),
+        &["rust::noescape"],
+    ),
+    param_rule(
+        "base::android::AppendJavaByteArrayToByteVector",
+        ParamCond::IdxGe(1),
+        &["rust::noescape"],
+    ),
+    param_rule(
+        "base::android::JavaByteArrayToByteVector",
+        ParamCond::IdxGe(1),
+        &["rust::noescape"],
+    ),
+    param_rule("base::android::JavaByteArrayToByteSpan", ParamCond::IdxGe(1), &["rust::noescape"]),
+    param_rule("base::android::JavaByteArrayToString", ParamCond::IdxGe(1), &["rust::noescape"]),
+    param_rule(
+        "base::android::JavaBooleanArrayToBoolVector",
+        ParamCond::IdxGe(1),
+        &["rust::noescape"],
+    ),
+    param_rule("base::android::JavaIntArrayToIntVector", ParamCond::IdxGe(1), &["rust::noescape"]),
+    param_rule(
+        "base::android::JavaLongArrayToLongVector",
+        ParamCond::IdxGe(1),
+        &["rust::noescape"],
+    ),
+    param_rule(
+        "base::android::JavaFloatArrayToFloatVector",
+        ParamCond::IdxGe(1),
+        &["rust::noescape"],
+    ),
+    param_rule(
+        "base::android::JavaDoubleArrayToDoubleVector",
+        ParamCond::IdxGe(1),
+        &["rust::noescape"],
+    ),
+    param_rule(
+        "base::android::JavaArrayOfByteArrayToStringVector",
+        ParamCond::IdxGe(1),
+        &["rust::noescape"],
+    ),
+    param_rule(
+        "base::android::JavaArrayOfByteArrayToBytesVector",
+        ParamCond::Idx(1),
+        &["rust::noescape"],
+    ),
+    param_rule(
+        "base::android::JavaArrayOfIntArrayToIntVector",
+        ParamCond::Idx(1),
+        &["rust::noescape"],
+    ),
+    param_rule(
+        "base::android::ConvertJavaStringToUTF8",
+        ParamCond::Custom(|_, _, idx, argc| (argc == 1 && idx == 0) || (argc >= 2 && idx >= 1)),
+        &["rust::noescape"],
+    ),
+    param_rule(
+        "base::android::ConvertJavaStringToUTF16",
+        ParamCond::Custom(|_, _, idx, argc| (argc == 1 && idx == 0) || (argc >= 2 && idx >= 1)),
+        &["rust::noescape"],
+    ),
+    param_rule(
+        "base::android::ConvertUTF8ToJavaString",
+        ParamCond::ArgcIdx(2, 1),
+        &["rust::noescape"],
+    ),
+    param_rule(
+        "base::android::ConvertUTF16ToJavaString",
+        ParamCond::ArgcIdx(2, 1),
+        &["rust::noescape"],
+    ),
+    param_rule("base::StrCat", ParamCond::Idx(0), &["rust::noescape"]),
+    param_rule("base::StrAppend", ParamCond::IdxLe(1), &["rust::noescape"]),
+    param_rule(
+        "base::DictValue::Set",
+        ParamCond::Custom(|_, parent, idx, _| idx == 0 && !parent.is_deleted_method()),
+        &["rust::noescape"],
+    ),
+    param_rule("Profile::FromBrowserContext", ParamCond::Idx(0), &["rust::noescape"]),
+    param_rule(
+        "content::WebContentsUserData::FromWebContents",
+        ParamCond::Idx(0),
+        &["rust::noescape"],
+    ),
+    param_rule(
+        "ukm::UkmEntryBuilder::UkmEntryBuilder",
+        ParamCond::ArgcIdx(2, 1),
+        &["rust::noescape"],
+    ),
+    param_rule("ukm::UkmEntryBuilder::SetMetric", ParamCond::ArgcIdx(2, 0), &["rust::noescape"]),
+    param_rule(
+        "base::DefaultDelayedTaskHandleDelegate::RunTask",
+        ParamCond::Idx(0),
+        &["rust::requires()"],
+    ),
+    param_rule("base::internal::ReplyAdapter", ParamCond::Idx(0), &["rust::requires()"]),
+    param_rule(
+        "base::internal::CallbackListBase::Add",
+        ParamCond::Idx(0),
+        &["rust::requires('static)"],
+    ),
+    param_rule(
+        "base::internal::CallbackListBase::AddUnsafe",
+        ParamCond::Idx(0),
+        &["rust::requires('static)"],
+    ),
+    param_rule(
+        "base::internal::CallbackListBase::set_removal_callback",
+        ParamCond::Idx(0),
+        &["rust::requires('static)"],
+    ),
+    param_rule(
+        "base::MessagePumpAndroid::QuitWhenIdle",
+        ParamCond::Idx(0),
+        &["rust::requires('static)"],
+    ),
+    param_rule(
+        "mojo::internal::AssociatedReceiverBase::set_disconnect_handler",
+        ParamCond::Idx(0),
+        &["rust::requires('static)"],
+    ),
+    param_rule(
+        "mojo::internal::AssociatedReceiverBase::set_disconnect_with_reason_handler",
+        ParamCond::Idx(0),
+        &["rust::requires('static)"],
+    ),
+    param_rule(
+        "mojo::AssociatedRemote::set_disconnect_handler",
+        ParamCond::Idx(0),
+        &["rust::requires('static)"],
+    ),
+    param_rule(
+        "mojo::AssociatedRemote::set_disconnect_with_reason_handler",
+        ParamCond::Idx(0),
+        &["rust::requires('static)"],
+    ),
+    param_rule(
+        "mojo::Receiver::set_disconnect_handler",
+        ParamCond::Idx(0),
+        &["rust::requires('static)"],
+    ),
+    param_rule(
+        "mojo::Receiver::set_disconnect_with_reason_handler",
+        ParamCond::Idx(0),
+        &["rust::requires('static)"],
+    ),
+    param_rule(
+        "mojo::ReceiverSetBase::set_disconnect_handler",
+        ParamCond::Idx(0),
+        &["rust::requires('static)"],
+    ),
+    param_rule(
+        "mojo::ReceiverSetBase::set_disconnect_with_reason_handler",
+        ParamCond::Idx(0),
+        &["rust::requires('static)"],
+    ),
+    param_rule(
+        "mojo::Remote::set_disconnect_handler",
+        ParamCond::Idx(0),
+        &["rust::requires('static)"],
+    ),
+    param_rule(
+        "mojo::Remote::set_disconnect_with_reason_handler",
+        ParamCond::Idx(0),
+        &["rust::requires('static)"],
+    ),
+    param_rule(
+        "mojo::RemoteSetImpl::set_disconnect_handler",
+        ParamCond::Idx(0),
+        &["rust::requires('static)"],
+    ),
+    param_rule(
+        "mojo::RemoteSetImpl::set_disconnect_with_reason_handler",
+        ParamCond::Idx(0),
+        &["rust::requires('static)"],
+    ),
+    param_rule(
+        "blink::HeapMojoAssociatedReceiver::set_disconnect_handler",
+        ParamCond::Idx(0),
+        &["rust::requires('static)"],
+    ),
+    param_rule(
+        "blink::HeapMojoAssociatedRemote::set_disconnect_handler",
+        ParamCond::Idx(0),
+        &["rust::requires('static)"],
+    ),
+    param_rule(
+        "blink::HeapMojoAssociatedRemote::set_disconnect_with_reason_handler",
+        ParamCond::Idx(0),
+        &["rust::requires('static)"],
+    ),
+    param_rule(
+        "blink::HeapMojoReceiver::set_disconnect_handler",
+        ParamCond::Idx(0),
+        &["rust::requires('static)"],
+    ),
+    param_rule(
+        "blink::HeapMojoReceiver::set_disconnect_with_reason_handler",
+        ParamCond::Idx(0),
+        &["rust::requires('static)"],
+    ),
+    param_rule(
+        "blink::HeapMojoRemote::set_disconnect_handler",
+        ParamCond::Idx(0),
+        &["rust::requires('static)"],
+    ),
+    param_rule(
+        "blink::HeapMojoRemote::set_disconnect_with_reason_handler",
+        ParamCond::Idx(0),
+        &["rust::requires('static)"],
+    ),
+    param_rule("PrefChangeRegistrar::Add", ParamCond::Idx(1), &["rust::requires('static)"]),
+    param_rule(
+        "base::OneShotTimer::Start",
+        ParamCond::Custom(|param, _, idx, _| idx == 2 && is_base_callback_type(param.ty())),
+        &["rust::requires('static)"],
+    ),
+    param_rule(
+        "base::RepeatingTimer::RepeatingTimer",
+        ParamCond::Custom(|param, _, idx, _| idx == 2 && is_base_callback_type(param.ty())),
+        &["rust::requires('static)"],
+    ),
+    param_rule(
+        "base::RepeatingTimer::Start",
+        ParamCond::Custom(|param, _, idx, _| idx == 2 && is_base_callback_type(param.ty())),
+        &["rust::requires('static)"],
+    ),
+    param_rule(
+        "base::RetainingOneShotTimer::RetainingOneShotTimer",
+        ParamCond::Custom(|param, _, idx, _| idx == 2 && is_base_callback_type(param.ty())),
+        &["rust::requires('static)"],
+    ),
+    param_rule(
+        "base::RetainingOneShotTimer::Start",
+        ParamCond::Custom(|param, _, idx, _| idx == 2 && is_base_callback_type(param.ty())),
+        &["rust::requires('static)"],
+    ),
+    param_rule(
+        "base::DeadlineTimer::Start",
+        ParamCond::Custom(|param, _, idx, _| idx == 2 && is_base_callback_type(param.ty())),
+        &["rust::requires('static)"],
+    ),
+    param_rule(
+        "base::TaskRunner::PostTask",
+        ParamCond::Idx(1),
+        &["rust::requires(Send + 'static)", "rust::runs_on_target_sequence"],
+    ),
+    param_rule(
+        "base::TaskRunner::PostDelayedTask",
+        ParamCond::Idx(1),
+        &["rust::requires(Send + 'static)", "rust::runs_on_target_sequence"],
+    ),
+    param_rule(
+        "base::SequencedTaskRunner::PostNonNestableTask",
+        ParamCond::Idx(1),
+        &["rust::requires(Send + 'static)", "rust::runs_on_target_sequence"],
+    ),
+    param_rule(
+        "base::SequencedTaskRunner::PostNonNestableDelayedTask",
+        ParamCond::Idx(1),
+        &["rust::requires(Send + 'static)", "rust::runs_on_target_sequence"],
+    ),
+    param_rule("base::TaskRunner::PostTaskAndReply", ParamCond::Idx(2), &["rust::reply_on_origin"]),
+    param_rule(
+        "base::TaskRunner::PostTaskAndReplyWithResult",
+        ParamCond::Idx(1),
+        &["rust::result_to_origin"],
+    ),
+    param_rule(
+        "base::TaskRunner::PostTaskAndReplyWithResult",
+        ParamCond::Idx(2),
+        &["rust::reply_on_origin"],
+    ),
+    param_rule(
+        "base::ThreadPool::PostTask",
+        ParamCond::Custom(|param, _, _, _| is_base_callback_type(param.ty())),
+        &["rust::requires(Send + 'static)"],
+    ),
+    param_rule(
+        "base::ThreadPool::PostTaskAndReply",
+        ParamCond::FromEnd(1),
+        &["rust::reply_on_origin"],
+    ),
+    param_rule(
+        "base::ThreadPool::PostTaskAndReplyWithResult",
+        ParamCond::FromEnd(2),
+        &["rust::result_to_origin"],
+    ),
+    param_rule(
+        "base::ThreadPool::PostTaskAndReplyWithResult",
+        ParamCond::FromEnd(1),
+        &["rust::reply_on_origin"],
+    ),
+    param_rule(
+        "base::SequenceBound::SequenceBound",
+        ParamCond::Custom(|_, parent, idx, _| idx >= 1 && is_sequence_bound_posting_ctor(parent)),
+        &["rust::args_to_target"],
+    ),
+    param_rule("base::SequenceBound::emplace", ParamCond::IdxGe(1), &["rust::args_to_target"]),
+    param_rule(
+        "base::SequenceBound::AsyncCall",
+        ParamCond::Custom(|param, _, idx, _| {
+            idx == 0 && param.ty().canonical().kind() == TK::MEMBERPOINTER
+        }),
+        &["rust::result_to_origin"],
+    ),
+    param_rule(
+        "base::SequenceBound::AsyncCallBuilderImpl::WithArgs",
+        ParamCond::Any,
+        &["rust::args_to_target"],
+    ),
+    param_rule(
+        "base::SequenceBound::AsyncCallBuilderImpl::Then",
+        ParamCond::Idx(0),
+        &["rust::reply_on_origin"],
+    ),
+    param_rule(
+        "base::SequenceBound::AsyncCallWithBoundArgsBuilder::Then",
+        ParamCond::Idx(0),
+        &["rust::reply_on_origin"],
+    ),
+];
+
+static PARAM_CONTRACTS_INDEX: LazyLock<HashMap<&'static str, Vec<&'static ParamContractRule>>> =
+    LazyLock::new(|| {
+        let mut map: HashMap<&'static str, Vec<&'static ParamContractRule>> = HashMap::new();
+        for rule in PARAM_CONTRACTS {
+            map.entry(trailing_ident(rule.qname)).or_default().push(rule);
+        }
+        map
+    });
 
 fn param_contracts(param: Cursor<'_>) -> &'static [&'static str] {
     let Some(parent) = param.semantic_parent() else {
@@ -344,68 +781,9 @@ fn param_contracts(param: Cursor<'_>) -> &'static [&'static str] {
         return &[];
     }
     let fn_sp = parent.spelling();
-    let maybe_known_fn = matches!(
-        fn_sp.as_str(),
-        "ToJavaByteArray"
-            | "ToJavaBooleanArray"
-            | "ToJavaIntArray"
-            | "ToJavaLongArray"
-            | "ToJavaFloatArray"
-            | "ToJavaDoubleArray"
-            | "ToJavaArrayOfObjects"
-            | "ToTypedJavaArrayOfObjects"
-            | "ToJavaArrayOfByteArray"
-            | "ToJavaArrayOfStrings"
-            | "ToJavaArrayOfStringArray"
-            | "AppendJavaStringArrayToStringVector"
-            | "AppendJavaByteArrayToByteVector"
-            | "JavaByteArrayToByteVector"
-            | "JavaByteArrayToByteSpan"
-            | "JavaByteArrayToString"
-            | "JavaBooleanArrayToBoolVector"
-            | "JavaIntArrayToIntVector"
-            | "JavaLongArrayToLongVector"
-            | "JavaFloatArrayToFloatVector"
-            | "JavaDoubleArrayToDoubleVector"
-            | "JavaArrayOfByteArrayToStringVector"
-            | "JavaArrayOfByteArrayToBytesVector"
-            | "JavaArrayOfIntArrayToIntVector"
-            | "ConvertJavaStringToUTF8"
-            | "ConvertJavaStringToUTF16"
-            | "ConvertUTF8ToJavaString"
-            | "ConvertUTF16ToJavaString"
-            | "Add"
-            | "AddUnsafe"
-            | "set_removal_callback"
-            | "QuitWhenIdle"
-            | "StrCat"
-            | "StrAppend"
-            | "RunTask"
-            | "ReplyAdapter"
-            | "PostNonNestableTask"
-            | "PostNonNestableDelayedTask"
-            | "PostTask"
-            | "PostDelayedTask"
-            | "PostTaskAndReply"
-            | "PostTaskAndReplyWithResult"
-            | "SequenceBound"
-            | "emplace"
-            | "AsyncCall"
-            | "WithArgs"
-            | "Then"
-            | "Start"
-            | "RepeatingTimer"
-            | "RetainingOneShotTimer"
-            | "Set"
-            | "FromBrowserContext"
-            | "FromWebContents"
-            | "set_disconnect_handler"
-            | "set_disconnect_with_reason_handler"
-            | "UkmEntryBuilder"
-            | "SetMetric"
-    );
+    let known_rules = PARAM_CONTRACTS_INDEX.get(fn_sp.as_str());
     let maybe_mojo_proxy = param.spelling() == "callback";
-    if !maybe_known_fn && !maybe_mojo_proxy {
+    if known_rules.is_none() && !maybe_mojo_proxy {
         return &[];
     }
     let Some((idx, argc)) = param_position(param, parent) else {
@@ -414,152 +792,16 @@ fn param_contracts(param: Cursor<'_>) -> &'static [&'static str] {
     if maybe_mojo_proxy && is_mojo_proxy_response_callback(param, parent, idx, argc) {
         return &["rust::requires('static)"];
     }
-    if !maybe_known_fn {
+    let Some(rules) = known_rules else {
         return &[];
+    };
+    let qn = crate::analyzer::qualified_name(parent);
+    for rule in rules {
+        if rule.qname == qn && rule.cond.matches(param, parent, idx, argc) {
+            return rule.contracts;
+        }
     }
-    match crate::analyzer::qualified_name(parent).as_str() {
-        "base::android::ToJavaByteArray" if argc == 2 && idx == 1 => &["rust::noescape"],
-        "base::android::ToJavaBooleanArray"
-            if argc == 2 && idx == 1 && param.ty().canonical().kind() != TK::LVALUEREFERENCE =>
-        {
-            &["rust::noescape"]
-        }
-        "base::android::ToJavaIntArray"
-        | "base::android::ToJavaLongArray"
-        | "base::android::ToJavaFloatArray"
-        | "base::android::ToJavaDoubleArray"
-        | "base::android::ToJavaArrayOfObjects"
-        | "base::android::ToTypedJavaArrayOfObjects"
-        | "base::android::ToJavaArrayOfByteArray"
-        | "base::android::ToJavaArrayOfStrings"
-        | "base::android::ToJavaArrayOfStringArray"
-        | "base::android::AppendJavaStringArrayToStringVector"
-        | "base::android::AppendJavaByteArrayToByteVector"
-        | "base::android::JavaByteArrayToByteVector"
-        | "base::android::JavaByteArrayToByteSpan"
-        | "base::android::JavaByteArrayToString"
-        | "base::android::JavaBooleanArrayToBoolVector"
-        | "base::android::JavaIntArrayToIntVector"
-        | "base::android::JavaLongArrayToLongVector"
-        | "base::android::JavaFloatArrayToFloatVector"
-        | "base::android::JavaDoubleArrayToDoubleVector"
-        | "base::android::JavaArrayOfByteArrayToStringVector"
-            if idx >= 1 =>
-        {
-            &["rust::noescape"]
-        }
-        "base::android::JavaArrayOfByteArrayToBytesVector"
-        | "base::android::JavaArrayOfIntArrayToIntVector"
-            if idx == 1 =>
-        {
-            &["rust::noescape"]
-        }
-        "base::android::ConvertJavaStringToUTF8" | "base::android::ConvertJavaStringToUTF16"
-            if (argc == 1 && idx == 0) || (argc >= 2 && idx >= 1) =>
-        {
-            &["rust::noescape"]
-        }
-        "base::android::ConvertUTF8ToJavaString" | "base::android::ConvertUTF16ToJavaString"
-            if argc == 2 && idx == 1 =>
-        {
-            &["rust::noescape"]
-        }
-        "base::StrCat" if idx == 0 => &["rust::noescape"],
-        "base::StrAppend" if idx <= 1 => &["rust::noescape"],
-        "base::DictValue::Set" if idx == 0 && !parent.is_deleted_method() => &["rust::noescape"],
-        "Profile::FromBrowserContext" if idx == 0 => &["rust::noescape"],
-        "content::WebContentsUserData::FromWebContents" if idx == 0 => &["rust::noescape"],
-        "ukm::UkmEntryBuilder::UkmEntryBuilder" if argc == 2 && idx == 1 => &["rust::noescape"],
-        "ukm::UkmEntryBuilder::SetMetric" if argc == 2 && idx == 0 => &["rust::noescape"],
-        "base::DefaultDelayedTaskHandleDelegate::RunTask"
-        | "base::internal::ReplyAdapter"
-            if idx == 0 =>
-        {
-            &["rust::requires()"]
-        }
-        "base::internal::CallbackListBase::Add"
-        | "base::internal::CallbackListBase::AddUnsafe"
-        | "base::internal::CallbackListBase::set_removal_callback"
-        | "base::MessagePumpAndroid::QuitWhenIdle"
-        | "mojo::internal::AssociatedReceiverBase::set_disconnect_handler"
-        | "mojo::internal::AssociatedReceiverBase::set_disconnect_with_reason_handler"
-        | "mojo::AssociatedRemote::set_disconnect_handler"
-        | "mojo::AssociatedRemote::set_disconnect_with_reason_handler"
-        | "mojo::Receiver::set_disconnect_handler"
-        | "mojo::Receiver::set_disconnect_with_reason_handler"
-        | "mojo::ReceiverSetBase::set_disconnect_handler"
-        | "mojo::ReceiverSetBase::set_disconnect_with_reason_handler"
-        | "mojo::Remote::set_disconnect_handler"
-        | "mojo::Remote::set_disconnect_with_reason_handler"
-        | "mojo::RemoteSetImpl::set_disconnect_handler"
-        | "mojo::RemoteSetImpl::set_disconnect_with_reason_handler"
-        | "blink::HeapMojoAssociatedReceiver::set_disconnect_handler"
-        | "blink::HeapMojoAssociatedRemote::set_disconnect_handler"
-        | "blink::HeapMojoAssociatedRemote::set_disconnect_with_reason_handler"
-        | "blink::HeapMojoReceiver::set_disconnect_handler"
-        | "blink::HeapMojoReceiver::set_disconnect_with_reason_handler"
-        | "blink::HeapMojoRemote::set_disconnect_handler"
-        | "blink::HeapMojoRemote::set_disconnect_with_reason_handler"
-            if idx == 0 =>
-        {
-            &["rust::requires('static)"]
-        }
-        "PrefChangeRegistrar::Add" if idx == 1 => &["rust::requires('static)"],
-        "base::OneShotTimer::Start"
-        | "base::RepeatingTimer::RepeatingTimer"
-        | "base::RepeatingTimer::Start"
-        | "base::RetainingOneShotTimer::RetainingOneShotTimer"
-        | "base::RetainingOneShotTimer::Start"
-        | "base::DeadlineTimer::Start"
-            if idx == 2 && is_base_callback_type(param.ty()) =>
-        {
-            &["rust::requires('static)"]
-        }
-        "base::TaskRunner::PostTask"
-        | "base::TaskRunner::PostDelayedTask"
-        | "base::SequencedTaskRunner::PostNonNestableTask"
-        | "base::SequencedTaskRunner::PostNonNestableDelayedTask"
-            if idx == 1 =>
-        {
-            &["rust::requires(Send + 'static)", "rust::runs_on_target_sequence"]
-        }
-        "base::TaskRunner::PostTaskAndReply" if idx == 2 => &["rust::reply_on_origin"],
-        "base::TaskRunner::PostTaskAndReplyWithResult" if idx == 1 => &["rust::result_to_origin"],
-        "base::TaskRunner::PostTaskAndReplyWithResult" if idx == 2 => &["rust::reply_on_origin"],
-        "base::ThreadPool::PostTask" if is_base_callback_type(param.ty()) => {
-            &["rust::requires(Send + 'static)"]
-        }
-        "base::ThreadPool::PostTaskAndReply" if idx + 1 == argc => &["rust::reply_on_origin"],
-        "base::ThreadPool::PostTaskAndReplyWithResult" if idx + 2 == argc => {
-            &["rust::result_to_origin"]
-        }
-        "base::ThreadPool::PostTaskAndReplyWithResult" if idx + 1 == argc => {
-            &["rust::reply_on_origin"]
-        }
-        "base::SequenceBound::SequenceBound"
-            if idx >= 1
-                && !parent.is_defaulted_method()
-                && !parent.is_copy_constructor()
-                && !parent.is_move_constructor()
-                && first_param_is_scoped_refptr(parent) =>
-        {
-            &["rust::args_to_target"]
-        }
-        "base::SequenceBound::emplace" if idx >= 1 => &["rust::args_to_target"],
-        "base::SequenceBound::AsyncCall"
-            if idx == 0 && param.ty().canonical().kind() == TK::MEMBERPOINTER =>
-        {
-            &["rust::result_to_origin"]
-        }
-        "base::SequenceBound::AsyncCallBuilderImpl::WithArgs" => &["rust::args_to_target"],
-        "base::SequenceBound::AsyncCallBuilderImpl::Then"
-        | "base::SequenceBound::AsyncCallWithBoundArgsBuilder::Then"
-            if idx == 0 =>
-        {
-            &["rust::reply_on_origin"]
-        }
-        _ => &[],
-    }
+    &[]
 }
 
 /// Out-of-line contract annotations for core Chromium libraries (`//base`,
@@ -572,21 +814,7 @@ pub fn builtin_decl_contracts(decl: Cursor<'_>) -> &'static [&'static str] {
         return &[];
     }
     match decl.kind() {
-        K::ENUM_CONSTANT_DECL => {
-            let sp = decl.spelling();
-            if matches!(sp.as_str(), "kMayDangle" | "kNoOpImpl" | "kIsUnprotectedInRelease")
-                && matches!(
-                    crate::analyzer::qualified_name(decl).as_str(),
-                    "partition_alloc::internal::RawPtrTraits::kMayDangle"
-                        | "partition_alloc::internal::RawPtrTraits::kNoOpImpl"
-                        | "partition_alloc::internal::RawPtrTraits::kIsUnprotectedInRelease"
-                )
-            {
-                &["rust::unverified_trait"]
-            } else {
-                &[]
-            }
-        }
+        K::ENUM_CONSTANT_DECL => lookup_static_table(&ENUM_CONTRACTS_INDEX, decl),
         K::CLASS_DECL
         | K::STRUCT_DECL
         | K::CLASS_TEMPLATE
@@ -604,12 +832,51 @@ pub fn builtin_locks_required(method: Cursor<'_>) -> &'static [&'static str] {
     if !crate::config::default_contracts_enabled() {
         return &[];
     }
-    if !matches!(method.spelling().as_str(), "StartImpl" | "QueueDeferredTask") {
-        return &[];
+    lookup_static_table(&LOCKS_REQUIRED_INDEX, method)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    fn assert_unique_static_table(
+        entries: &'static [(&'static str, &'static [&'static str])],
+        index: &HashMap<&'static str, Vec<(&'static str, &'static [&'static str])>>,
+    ) {
+        let mut seen = HashSet::new();
+        for &(qname, contracts) in entries {
+            assert!(seen.insert(qname), "duplicate key {qname}");
+            assert!(!contracts.is_empty(), "empty contracts for {qname}");
+            let sp = trailing_ident(qname);
+            assert!(!sp.is_empty(), "empty trailing ident for {qname}");
+            let bucket = index.get(sp).expect("missing spelling bucket");
+            assert!(bucket.iter().any(|(q, _)| *q == qname));
+        }
     }
-    match crate::analyzer::qualified_name(method).as_str() {
-        "base::DeferredSequencedTaskRunner::StartImpl"
-        | "base::DeferredSequencedTaskRunner::QueueDeferredTask" => &["lock_"],
-        _ => &[],
+
+    #[test]
+    fn static_contract_tables_are_consistent_and_indexed() {
+        assert_unique_static_table(TYPE_CONTRACTS, &TYPE_CONTRACTS_INDEX);
+        assert_unique_static_table(ENUM_CONTRACTS, &ENUM_CONTRACTS_INDEX);
+        assert_unique_static_table(LOCKS_REQUIRED, &LOCKS_REQUIRED_INDEX);
+
+        let mut seen_funcs = HashSet::new();
+        for rule in FUNC_CONTRACTS {
+            assert!(seen_funcs.insert(rule.qname), "duplicate func rule {}", rule.qname);
+            assert!(!rule.contracts.is_empty());
+            let bucket = FUNC_CONTRACTS_INDEX
+                .get(trailing_ident(rule.qname))
+                .expect("missing func spelling bucket");
+            assert!(bucket.iter().any(|r| r.qname == rule.qname));
+        }
+
+        for rule in PARAM_CONTRACTS {
+            assert!(!rule.contracts.is_empty());
+            let bucket = PARAM_CONTRACTS_INDEX
+                .get(trailing_ident(rule.qname))
+                .expect("missing param spelling bucket");
+            assert!(bucket.iter().any(|r| r.qname == rule.qname));
+        }
     }
 }
