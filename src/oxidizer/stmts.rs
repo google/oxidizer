@@ -18,6 +18,119 @@
 
 use super::*;
 
+enum CompoundItem<'t> {
+    None,
+    Stmt(Cursor<'t>),
+    UncondJump(String),
+    IfCondJump {
+        cond: Cursor<'t>,
+        negate: bool,
+        else_stmt: Option<Cursor<'t>>,
+        target_label: String,
+    },
+}
+
+#[derive(Clone)]
+struct GotoInterval {
+    label: String,
+    is_bwd: bool,
+    start: usize,
+    end: usize,
+    is_mixed_outer: bool,
+}
+
+struct ActiveGotoBlock {
+    label: String,
+    is_bwd: bool,
+    end: usize,
+    is_mixed_outer: bool,
+}
+
+fn direct_block_declares_local_var(s: Cursor<'_>) -> bool {
+    let stmts = if s.kind() == K::COMPOUND_STMT { s.children() } else { vec![s] };
+    stmts.into_iter().any(|ch| {
+        if ch.kind() == K::DECL_STMT {
+            ch.children().into_iter().any(|d| {
+                d.kind() == K::VAR_DECL
+                    && d.storage_class() != StorageClass::STATIC
+                    && !d.is_thread_local()
+            })
+        } else {
+            ch.kind() == K::VAR_DECL
+                && ch.storage_class() != StorageClass::STATIC
+                && !ch.is_thread_local()
+        }
+    })
+}
+
+fn push_stmt_children<'tu>(
+    stmt: Cursor<'tu>,
+    out: &mut Vec<(Vec<(String, u32)>, CompoundItem<'tu>)>,
+) {
+    if stmt.kind() == K::COMPOUND_STMT {
+        for sub_c in stmt.children() {
+            out.push((Vec::new(), CompoundItem::Stmt(sub_c)));
+        }
+    } else {
+        out.push((Vec::new(), CompoundItem::Stmt(stmt)));
+    }
+}
+
+fn widen_goto_intervals(ivs: &mut Vec<GotoInterval>, mixed: &mut HashSet<String>) {
+    loop {
+        let mut changed = false;
+        let mut newly_promoted = Vec::new();
+        for i in 0..ivs.len() {
+            let GotoInterval {
+                label: lbl_i,
+                is_bwd: is_bwd_i,
+                start: mut s1,
+                end: e1,
+                is_mixed_outer: is_mixed_i,
+            } = ivs[i].clone();
+            let mut min_s2 = s1;
+            for j in 0..ivs.len() {
+                if i == j {
+                    continue;
+                }
+                let (s2, e2) = (ivs[j].start, ivs[j].end);
+                if s2 < min_s2 && s1 < e2 && e2 <= e1 {
+                    min_s2 = s2;
+                }
+            }
+            if min_s2 < s1 {
+                if is_bwd_i && !is_mixed_i {
+                    mixed.insert(lbl_i.clone());
+                    ivs[i].start = min_s2;
+                    ivs[i].is_mixed_outer = true;
+                    newly_promoted.push(GotoInterval {
+                        label: lbl_i,
+                        is_bwd: false,
+                        start: min_s2,
+                        end: s1,
+                        is_mixed_outer: false,
+                    });
+                    changed = true;
+                } else {
+                    s1 = min_s2;
+                    ivs[i].start = s1;
+                    changed = true;
+                    for iv in ivs.iter_mut() {
+                        if iv.label == lbl_i && iv.start > s1 {
+                            iv.start = s1;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        ivs.extend(newly_promoted);
+        if !changed {
+            break;
+        }
+    }
+}
+
 impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
     pub(super) fn unique_local_name(&self, raw_spelling: &str, usr: &str) -> String {
         if !usr.is_empty() {
@@ -610,23 +723,28 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         found_break_label == 1 && !invalid_target_label
     }
 
+    fn extract_label_name(&self, c: Cursor<'tu>) -> String {
+        let mut sp = sanitize_ident(&c.spelling());
+        if sp.is_empty() {
+            if let Some(t0) = self.tu.tokens(c.extent()).first() {
+                sp = sanitize_ident(&t0.spelling);
+            }
+        }
+        sp
+    }
+
+    fn has_target_label_in(&self, s: Cursor<'tu>, targets: &HashSet<String>) -> bool {
+        walk_stmt_without_expr_blocks(s).into_iter().any(|n| {
+            n.kind() == K::LABEL_STMT
+                && (targets.contains(&self.extract_label_name(n)) || s.kind() == K::LABEL_STMT)
+        })
+    }
+
     pub(super) fn translate_compound(
         &mut self,
         comp: Cursor<'tu>,
         indent: usize,
     ) -> Result<Vec<String>, String> {
-        enum CompoundItem<'t> {
-            None,
-            Stmt(Cursor<'t>),
-            UncondJump(String),
-            IfCondJump {
-                cond: Cursor<'t>,
-                negate: bool,
-                else_stmt: Option<Cursor<'t>>,
-                target_label: String,
-            },
-        }
-
         let pad = "    ".repeat(indent);
         let mut lines = Vec::new();
         let outer: HashSet<String> = self.env.keys().cloned().collect();
@@ -637,16 +755,6 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         let prev_bwd_jump_flags = self.bwd_jump_flags.clone();
         let prev_hoisted_vars = self.hoisted_vars.clone();
         let children = comp.children();
-
-        let extract_label_name = |c: Cursor<'tu>| -> String {
-            let mut sp = sanitize_ident(&c.spelling());
-            if sp.is_empty() {
-                if let Some(t0) = self.tu.tokens(c.extent()).first() {
-                    sp = sanitize_ident(&t0.spelling);
-                }
-            }
-            sp
-        };
 
         let mut local_goto_targets: HashSet<String> = HashSet::new();
         for n in walk_stmt_without_expr_blocks(comp) {
@@ -662,7 +770,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
             || (!local_goto_targets.is_empty()
                 && walk_stmt_without_expr_blocks(comp).into_iter().any(|n| {
                     n.kind() == K::LABEL_STMT
-                        && local_goto_targets.contains(&extract_label_name(n))
+                        && local_goto_targets.contains(&self.extract_label_name(n))
                 }));
 
         let res: Result<(), String> = (|| {
@@ -681,594 +789,30 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                 return Ok(());
             }
 
-            let has_target_label_in = |s: Cursor<'tu>, targets: &HashSet<String>| -> bool {
-                walk_stmt_without_expr_blocks(s).into_iter().any(|n| {
-                    n.kind() == K::LABEL_STMT
-                        && (targets.contains(&extract_label_name(n))
-                            || s.kind() == K::LABEL_STMT)
-                })
-            };
-
-            let direct_block_declares_local_var = |s: Cursor<'tu>| -> bool {
-                let stmts = if s.kind() == K::COMPOUND_STMT {
-                    s.children()
-                } else {
-                    vec![s]
-                };
-                stmts.into_iter().any(|ch| {
-                    if ch.kind() == K::DECL_STMT {
-                        ch.children().into_iter().any(|d| {
-                            d.kind() == K::VAR_DECL
-                                && d.storage_class() != StorageClass::STATIC
-                                && !d.is_thread_local()
-                        })
-                    } else {
-                        ch.kind() == K::VAR_DECL
-                            && ch.storage_class() != StorageClass::STATIC
-                            && !ch.is_thread_local()
-                    }
-                })
-            };
-
-            let push_stmt_children =
-                |stmt: Cursor<'tu>, out: &mut Vec<(Vec<(String, u32)>, CompoundItem<'tu>)>| {
-                    if stmt.kind() == K::COMPOUND_STMT {
-                        for sub_c in stmt.children() {
-                            out.push((Vec::new(), CompoundItem::Stmt(sub_c)));
-                        }
-                    } else {
-                        out.push((Vec::new(), CompoundItem::Stmt(stmt)));
-                    }
-                };
-
-            let mut items: Vec<(Vec<(String, u32)>, CompoundItem<'tu>)> = children
-                .into_iter()
-                .map(|c| (Vec::new(), CompoundItem::Stmt(c)))
-                .collect();
-
-            let mut synth_counter = 0usize;
-            for _ in 0..16 {
-                let mut next_items = Vec::with_capacity(items.len());
-                let mut changed = false;
-                for (mut lbls, item) in items {
-                    let CompoundItem::Stmt(raw_stmt) = item else {
-                        next_items.push((lbls, item));
-                        continue;
-                    };
-                    let mut cur = Some(raw_stmt);
-                    while let Some(c) = cur {
-                        if c.kind() == K::LABEL_STMT {
-                            let sp = extract_label_name(c);
-                            if !sp.is_empty() && !self.goto_targets.contains_key(&sp) {
-                                lbls.push((sp, c.extent().start_offset));
-                            }
-                            cur = c.children().last().copied();
-                        } else {
-                            break;
-                        }
-                    }
-                    let Some(s) = cur else {
-                        next_items.push((lbls, CompoundItem::None));
-                        continue;
-                    };
-                    if s.kind() == K::COMPOUND_STMT
-                        && has_target_label_in(s, &local_goto_targets)
-                        && !direct_block_declares_local_var(s)
-                    {
-                        let sub = s.children();
-                        if sub.is_empty() {
-                            next_items.push((lbls, CompoundItem::None));
-                        } else {
-                            for (i, ch) in sub.into_iter().enumerate() {
-                                let l = if i == 0 { std::mem::take(&mut lbls) } else { Vec::new() };
-                                next_items.push((l, CompoundItem::Stmt(ch)));
-                            }
-                        }
-                        changed = true;
-                        continue;
-                    }
-                    if s.kind() == K::IF_STMT && self.find_header_init_semi(s).is_none() {
-                        let ch = s.children();
-                        if (ch.len() == 2 || ch.len() == 3) && ch[0].kind() != K::VAR_DECL {
-                            let then_has = has_target_label_in(ch[1], &local_goto_targets);
-                            let else_has =
-                                ch.len() == 3 && has_target_label_in(ch[2], &local_goto_targets);
-                            if then_has && !else_has && !direct_block_declares_local_var(ch[1]) {
-                                let endif_lbl = format!(
-                                    "__oxid_endif_{}_{}",
-                                    comp.location().line,
-                                    synth_counter
-                                );
-                                synth_counter += 1;
-                                local_goto_targets.insert(endif_lbl.clone());
-                                next_items.push((
-                                    lbls,
-                                    CompoundItem::IfCondJump {
-                                        cond: ch[0],
-                                        negate: true,
-                                        else_stmt: ch.get(2).copied(),
-                                        target_label: endif_lbl.clone(),
-                                    },
-                                ));
-                                push_stmt_children(ch[1], &mut next_items);
-                                next_items.push((
-                                    vec![(endif_lbl, s.extent().end_offset)],
-                                    CompoundItem::None,
-                                ));
-                                changed = true;
-                                continue;
-                            } else if else_has
-                                && !then_has
-                                && !direct_block_declares_local_var(ch[2])
-                            {
-                                let endif_lbl = format!(
-                                    "__oxid_endif_{}_{}",
-                                    comp.location().line,
-                                    synth_counter
-                                );
-                                synth_counter += 1;
-                                local_goto_targets.insert(endif_lbl.clone());
-                                next_items.push((
-                                    lbls,
-                                    CompoundItem::IfCondJump {
-                                        cond: ch[0],
-                                        negate: false,
-                                        else_stmt: Some(ch[1]),
-                                        target_label: endif_lbl.clone(),
-                                    },
-                                ));
-                                push_stmt_children(ch[2], &mut next_items);
-                                next_items.push((
-                                    vec![(endif_lbl, s.extent().end_offset)],
-                                    CompoundItem::None,
-                                ));
-                                changed = true;
-                                continue;
-                            } else if then_has
-                                && else_has
-                                && !direct_block_declares_local_var(ch[1])
-                                && !direct_block_declares_local_var(ch[2])
-                            {
-                                let else_lbl = format!(
-                                    "__oxid_else_{}_{}",
-                                    comp.location().line,
-                                    synth_counter
-                                );
-                                synth_counter += 1;
-                                let endif_lbl = format!(
-                                    "__oxid_endif_{}_{}",
-                                    comp.location().line,
-                                    synth_counter
-                                );
-                                synth_counter += 1;
-                                local_goto_targets.insert(else_lbl.clone());
-                                local_goto_targets.insert(endif_lbl.clone());
-                                next_items.push((
-                                    lbls,
-                                    CompoundItem::IfCondJump {
-                                        cond: ch[0],
-                                        negate: true,
-                                        else_stmt: None,
-                                        target_label: else_lbl.clone(),
-                                    },
-                                ));
-                                push_stmt_children(ch[1], &mut next_items);
-                                next_items.push((
-                                    Vec::new(),
-                                    CompoundItem::UncondJump(endif_lbl.clone()),
-                                ));
-                                next_items.push((
-                                    vec![(else_lbl, ch[2].extent().start_offset)],
-                                    CompoundItem::None,
-                                ));
-                                push_stmt_children(ch[2], &mut next_items);
-                                next_items.push((
-                                    vec![(endif_lbl, s.extent().end_offset)],
-                                    CompoundItem::None,
-                                ));
-                                changed = true;
-                                continue;
-                            }
-                        }
-                    }
-                    next_items.push((lbls, CompoundItem::Stmt(s)));
-                }
-                items = next_items;
-                if !changed {
-                    break;
-                }
-            }
-
-            let mut label_pos: HashMap<String, (usize, u32)> = HashMap::new();
-            for (idx, (lbls, _)) in items.iter().enumerate() {
-                for (l, off) in lbls {
-                    if label_pos.insert(l.clone(), (idx, *off)).is_some() {
-                        return Err(format!("Duplicate label {l} in compound statement"));
-                    }
-                }
-            }
-
-            let mut gotos_for_label: HashMap<String, Vec<usize>> = HashMap::new();
-            for (idx, (_, item)) in items.iter().enumerate() {
-                match item {
-                    CompoundItem::None => {}
-                    CompoundItem::UncondJump(target_label) => {
-                        if label_pos.contains_key(target_label) {
-                            gotos_for_label
-                                .entry(target_label.clone())
-                                .or_default()
-                                .push(idx);
-                        }
-                    }
-                    CompoundItem::IfCondJump {
-                        else_stmt,
-                        target_label,
-                        ..
-                    } => {
-                        if label_pos.contains_key(target_label) {
-                            gotos_for_label
-                                .entry(target_label.clone())
-                                .or_default()
-                                .push(idx);
-                        }
-                        if let Some(el) = else_stmt {
-                            for n in walk_stmt_without_expr_blocks(*el) {
-                                if n.kind() == K::GOTO_STMT {
-                                    if let Some(lbl) = self.goto_target_label(n) {
-                                        if label_pos.contains_key(&lbl) {
-                                            gotos_for_label.entry(lbl).or_default().push(idx);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    CompoundItem::Stmt(s) => {
-                        for n in walk_stmt_without_expr_blocks(*s) {
-                            if n.kind() == K::GOTO_STMT {
-                                let Some(lbl) = self.goto_target_label(n) else {
-                                    return Err(format!(
-                                        "Unresolved GOTO_STMT at line {}",
-                                        n.location().line
-                                    ));
-                                };
-                                if label_pos.contains_key(&lbl) {
-                                    gotos_for_label.entry(lbl).or_default().push(idx);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            let mut fwd_labels: Vec<(String, usize, usize)> = Vec::new();
-            let mut bwd_labels: Vec<(String, usize, usize, bool)> = Vec::new();
-            let mut mixed_labels: HashSet<String> = HashSet::new();
-            for (lbl, &(l_pos, _)) in &label_pos {
-                let Some(g_idxs) = gotos_for_label.get(lbl) else {
-                    continue;
-                };
-                let min_g = *g_idxs.iter().min().unwrap();
-                let max_g = *g_idxs.iter().max().unwrap();
-                if max_g < l_pos {
-                    fwd_labels.push((lbl.clone(), min_g, l_pos));
-                } else if min_g >= l_pos {
-                    bwd_labels.push((lbl.clone(), l_pos, max_g + 1, false));
-                } else {
-                    mixed_labels.insert(lbl.clone());
-                    fwd_labels.push((lbl.clone(), min_g, l_pos));
-                    bwd_labels.push((lbl.clone(), min_g, max_g + 1, true));
-                }
-            }
-
-            fwd_labels.sort_by_key(|(lbl, raw_start, end)| (*end, *raw_start, lbl.clone()));
-            let mut intervals: Vec<(String, bool, usize, usize, bool)> = Vec::new();
-            for i in 0..fwd_labels.len() {
-                let open_pos = (0..=i).map(|m| fwd_labels[m].1).min().unwrap();
-                intervals.push((
-                    fwd_labels[i].0.clone(),
-                    false,
-                    open_pos,
-                    fwd_labels[i].2,
-                    false,
-                ));
-            }
-            for (lbl, start, end, is_mixed_outer) in bwd_labels {
-                intervals.push((lbl, true, start, end, is_mixed_outer));
-            }
-
-            let widen_intervals = |ivs: &mut Vec<(String, bool, usize, usize, bool)>,
-                                   mixed: &mut HashSet<String>| {
-                loop {
-                    let mut changed = false;
-                    let mut newly_promoted = Vec::new();
-                    for i in 0..ivs.len() {
-                        let (lbl_i, is_bwd_i, mut s1, e1, is_mixed_i) = ivs[i].clone();
-                        let mut min_s2 = s1;
-                        for j in 0..ivs.len() {
-                            if i == j {
-                                continue;
-                            }
-                            let (_, _, s2, e2, _) = ivs[j];
-                            if s2 < min_s2 && s1 < e2 && e2 <= e1 {
-                                min_s2 = s2;
-                            }
-                        }
-                        if min_s2 < s1 {
-                            if is_bwd_i && !is_mixed_i {
-                                mixed.insert(lbl_i.clone());
-                                ivs[i].2 = min_s2;
-                                ivs[i].4 = true;
-                                newly_promoted.push((lbl_i, false, min_s2, s1, false));
-                                changed = true;
-                            } else {
-                                s1 = min_s2;
-                                ivs[i].2 = s1;
-                                changed = true;
-                                for k in 0..ivs.len() {
-                                    if ivs[k].0 == lbl_i && ivs[k].2 > s1 {
-                                        ivs[k].2 = s1;
-                                        changed = true;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    ivs.extend(newly_promoted);
-                    if !changed {
-                        break;
-                    }
-                }
-            };
-            widen_intervals(&mut intervals, &mut mixed_labels);
-
-            let item_has_unscoped_bc = |item: &CompoundItem<'tu>| -> bool {
-                match item {
-                    CompoundItem::None | CompoundItem::UncondJump(_) => false,
-                    CompoundItem::IfCondJump { else_stmt, .. } => {
-                        else_stmt.is_some_and(Self::has_unscoped_break_or_continue)
-                    }
-                    CompoundItem::Stmt(s) => Self::has_unscoped_break_or_continue(*s),
-                }
-            };
-
-            let outer_loop_is_labeled =
-                self.loop_stack.last().is_some_and(|t| t.break_lbl.is_some());
-            for i in 0..intervals.len() {
-                let (ref lbl, is_bwd, s1, e1, _) = intervals[i];
-                if is_bwd
-                    && !outer_loop_is_labeled
-                    && items[s1..e1].iter().any(|(_, it)| item_has_unscoped_bc(it))
-                {
-                    return Err(format!("Backward goto label {lbl} spans break or continue"));
-                }
-                for j in (i + 1)..intervals.len() {
-                    let (_, _, s2, e2, _) = intervals[j];
-                    let disjoint = e1 <= s2 || e2 <= s1;
-                    let nested = (s1 <= s2 && e2 <= e1) || (s2 <= s1 && e1 <= e2);
-                    if !disjoint && !nested {
-                        return Err("Overlapping goto intervals".to_string());
-                    }
-                }
-            }
-
-            let mut vars_to_hoist: Vec<Cursor<'tu>> = Vec::new();
-            let mut seen_hoist_usrs: HashSet<String> = HashSet::new();
-            for &(ref lbl, _, s1, e1, _) in &intervals {
-                let mut declared_in_span: Vec<Cursor<'tu>> = Vec::new();
-                for (_, item) in &items[s1..e1] {
-                    if let CompoundItem::Stmt(s) = item {
-                        if s.kind() == K::DECL_STMT {
-                            for d in s.children() {
-                                if d.kind() == K::VAR_DECL
-                                    && d.storage_class() != StorageClass::STATIC
-                                    && !d.is_thread_local()
-                                {
-                                    declared_in_span.push(d);
-                                }
-                            }
-                        } else if s.kind() == K::VAR_DECL
-                            && s.storage_class() != StorageClass::STATIC
-                            && !s.is_thread_local()
-                        {
-                            declared_in_span.push(*s);
-                        }
-                    }
-                }
-                if declared_in_span.iter().any(|d| {
-                    let dt = d.ty();
-                    analyzer::type_has_attr(dt, "rust::lock_guard")
-                        || analyzer::type_has_attr(dt, "rust::lock_release")
-                        || analyzer::type_has_attr(dt, "rust::join_on_drop")
-                }) {
-                    return Err(format!("Goto interval for {lbl} spans guard declaration"));
-                }
-                if !declared_in_span.is_empty() {
-                    let decl_map: HashMap<String, Cursor<'tu>> =
-                        declared_in_span.into_iter().map(|d| (d.usr(), d)).collect();
-                    for (_, item) in &items[e1..] {
-                        let walk_nodes = match item {
-                            CompoundItem::None | CompoundItem::UncondJump(_) => Vec::new(),
-                            CompoundItem::IfCondJump {
-                                cond, else_stmt, ..
-                            } => {
-                                let mut v = walk_without_lambda_bodies(*cond);
-                                if let Some(el) = else_stmt {
-                                    v.extend(walk_without_lambda_bodies(*el));
-                                }
-                                v
-                            }
-                            CompoundItem::Stmt(s) => walk_without_lambda_bodies(*s),
-                        };
-                        for n in walk_nodes {
-                            if n.kind() == K::DECL_REF_EXPR {
-                                if let Some(r) = n.referenced() {
-                                    let u = r.usr();
-                                    if let Some(&d_cur) = decl_map.get(&u) {
-                                        if seen_hoist_usrs.insert(u) {
-                                            vars_to_hoist.push(d_cur);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            for d_cur in vars_to_hoist {
-                let mut v_ti = classify_type(d_cur.ty())?;
-                if v_ti.category == TypeCategory::Void {
-                    v_ti = TypeInfo::scalar(TypeCategory::Uint, "u8");
-                }
-                if v_ti.category == TypeCategory::Ptr
-                    && v_ti.pointee_ty.is_empty()
-                    && crate::kernel::fn_deallocates_usr(self.fn_cursor, &d_cur.usr())
-                {
-                    v_ti.category = TypeCategory::MutRef;
-                }
-                self.register_type(&v_ti);
-                let u = d_cur.usr();
-                let v_name = self.unique_local_name(&d_cur.spelling(), &u);
-                if v_ti.category == TypeCategory::Record {
-                    v_ti.category = TypeCategory::ScopedRecord;
-                    lines.push(format!("{pad}let mut _hoisted_dg_{v_name} = None;"));
-                    lines.push(format!(
-                        "{pad}let mut {v_name}: CppScopedRecord<'_, {}>;",
-                        v_ti.nominal_ty
-                    ));
-                } else {
-                    lines.push(format!(
-                        "{pad}let mut {v_name}: {};",
-                        v_ti.rust_type_with_lt("'_")
-                    ));
-                }
-                self.hoisted_vars.insert(u.clone());
-                self.env.insert(
-                    u.clone(),
-                    LocalBinding {
-                        rust_name: v_name,
-                        type_info: v_ti,
-                        is_this: false,
-                        usr: u,
-                    },
-                );
-            }
+            let items =
+                self.flatten_labeled_compound_items(comp, children, &mut local_goto_targets);
+            let (label_pos, intervals, mixed_labels) = self.build_goto_intervals(&items)?;
+            self.hoist_goto_spanning_vars(&items, &intervals, &pad, &mut lines)?;
 
             for lbl in &mixed_labels {
                 lines.push(format!("{pad}let mut __oxid_jmp_{lbl}: bool = false;"));
                 self.bwd_jump_flags.insert(lbl.clone());
             }
 
-            for (lbl, is_bwd, _, _, _) in &intervals {
-                let off = label_pos.get(lbl).map(|&(_, o)| o).unwrap_or(0);
-                let prev_bwd = self.goto_targets.get(lbl).map(|&(b, _)| b).unwrap_or(false);
-                self.goto_targets.insert(lbl.clone(), (prev_bwd || *is_bwd, off));
+            for iv in &intervals {
+                let off = label_pos.get(&iv.label).map(|&(_, o)| o).unwrap_or(0);
+                let prev_bwd = self.goto_targets.get(&iv.label).map(|&(b, _)| b).unwrap_or(false);
+                self.goto_targets.insert(iv.label.clone(), (prev_bwd || iv.is_bwd, off));
             }
 
-            let mut active_stack: Vec<(String, bool, usize, bool)> = Vec::new();
-            for idx in 0..=items.len() {
-                while active_stack.last().is_some_and(|(_, _, e, _)| *e == idx) {
-                    let (lbl, is_bwd, _, is_mixed_outer) = active_stack.pop().unwrap();
-                    let close_indent = indent + active_stack.len();
-                    let close_pad = "    ".repeat(close_indent);
-                    if is_mixed_outer {
-                        lines.push(format!("{close_pad}    break '__oxid_bwd_{lbl};"));
-                        lines.push(format!("{close_pad}}}"));
-                        self.goto_targets.remove(&lbl);
-                        self.bwd_jump_flags.remove(&lbl);
-                    } else if is_bwd {
-                        lines.push(format!("{close_pad}    break '__oxid_lbl_{lbl};"));
-                        lines.push(format!("{close_pad}}}"));
-                        self.goto_targets.remove(&lbl);
-                    } else {
-                        lines.push(format!("{close_pad}}}"));
-                        if !mixed_labels.contains(&lbl) {
-                            self.goto_targets.remove(&lbl);
-                        }
-                    }
-                }
-                if idx == items.len() {
-                    break;
-                }
-                let mut to_open: Vec<(String, bool, usize, bool)> = intervals
-                    .iter()
-                    .filter(|(_, _, s, _, _)| *s == idx)
-                    .map(|(l, b, _, e, m)| (l.clone(), *b, *e, *m))
-                    .collect();
-                to_open.sort_by_key(|(l, b, e, m)| {
-                    (std::cmp::Reverse(*e), std::cmp::Reverse(*m), *b, l.clone())
-                });
-                for (lbl, is_bwd, end, is_mixed_outer) in to_open {
-                    let open_indent = indent + active_stack.len();
-                    let open_pad = "    ".repeat(open_indent);
-                    if is_mixed_outer {
-                        lines.push(format!("{open_pad}'__oxid_bwd_{lbl}: loop {{"));
-                    } else if is_bwd {
-                        lines.push(format!("{open_pad}'__oxid_lbl_{lbl}: loop {{"));
-                    } else {
-                        lines.push(format!("{open_pad}'__oxid_lbl_{lbl}: {{"));
-                        if mixed_labels.contains(&lbl) {
-                            lines.push(format!(
-                                "{open_pad}    if __oxid_jmp_{lbl} {{ __oxid_jmp_{lbl} = false; break '__oxid_lbl_{lbl}; }}"
-                            ));
-                        }
-                    }
-                    active_stack.push((lbl, is_bwd, end, is_mixed_outer));
-                }
-                self.labeled_block_depth = labeled_depth_at_entry + active_stack.len();
-                let cur_indent = indent + active_stack.len();
-                let cur_pad = "    ".repeat(cur_indent);
-                match &items[idx].1 {
-                    CompoundItem::None => {}
-                    CompoundItem::UncondJump(target_label) => {
-                        let jmp_lines = self.emit_goto_jump(target_label, 0, &cur_pad)?;
-                        lines.extend(jmp_lines);
-                    }
-                    CompoundItem::IfCondJump {
-                        cond,
-                        negate,
-                        else_stmt,
-                        target_label,
-                    } => {
-                        let cond_rust = self.translate_bool_expr(*cond)?;
-                        let test_expr = if *negate {
-                            format!("!({cond_rust})")
-                        } else {
-                            cond_rust
-                        };
-                        lines.push(format!(
-                            "{cur_pad}{}{}",
-                            crate::diag::CPP_LINE_MARKER,
-                            cond.extent().start_line
-                        ));
-                        lines.push(format!("{cur_pad}if {test_expr} {{"));
-                        if let Some(el) = else_stmt {
-                            let el_lines = self.translate_scoped_branch(*el, cur_indent + 1)?;
-                            lines.extend(el_lines);
-                        }
-                        let jmp_lines = self.emit_goto_jump(
-                            target_label,
-                            cond.extent().start_offset,
-                            &format!("{cur_pad}    "),
-                        )?;
-                        lines.extend(jmp_lines);
-                        lines.push(format!("{cur_pad}}}"));
-                    }
-                    CompoundItem::Stmt(stmt) => {
-                        let stmt_lines = self.translate_stmt(*stmt, cur_indent)?;
-                        if !stmt_lines.is_empty() {
-                            lines.push(format!(
-                                "{cur_pad}{}{}",
-                                crate::diag::CPP_LINE_MARKER,
-                                stmt.extent().start_line
-                            ));
-                        }
-                        lines.extend(stmt_lines);
-                    }
-                }
-            }
-            Ok(())
+            self.emit_goto_structured_items(
+                &items,
+                &intervals,
+                &mixed_labels,
+                indent,
+                labeled_depth_at_entry,
+                &mut lines,
+            )
         })();
         self.labeled_block_depth = labeled_depth_at_entry;
         self.loop_stack.truncate(loop_stack_at_entry);
@@ -1280,6 +824,505 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         self.aliased_ref_binding_usrs.retain(|u| outer.contains(u));
         res?;
         Ok(lines)
+    }
+
+    fn flatten_labeled_compound_items(
+        &self,
+        comp: Cursor<'tu>,
+        children: Vec<Cursor<'tu>>,
+        local_goto_targets: &mut HashSet<String>,
+    ) -> Vec<(Vec<(String, u32)>, CompoundItem<'tu>)> {
+        let mut items: Vec<(Vec<(String, u32)>, CompoundItem<'tu>)> =
+            children.into_iter().map(|c| (Vec::new(), CompoundItem::Stmt(c))).collect();
+
+        let mut synth_counter = 0usize;
+        for _ in 0..16 {
+            let mut next_items = Vec::with_capacity(items.len());
+            let mut changed = false;
+            for (mut lbls, item) in items {
+                let CompoundItem::Stmt(raw_stmt) = item else {
+                    next_items.push((lbls, item));
+                    continue;
+                };
+                let mut cur = Some(raw_stmt);
+                while let Some(c) = cur {
+                    if c.kind() == K::LABEL_STMT {
+                        let sp = self.extract_label_name(c);
+                        if !sp.is_empty() && !self.goto_targets.contains_key(&sp) {
+                            lbls.push((sp, c.extent().start_offset));
+                        }
+                        cur = c.children().last().copied();
+                    } else {
+                        break;
+                    }
+                }
+                let Some(s) = cur else {
+                    next_items.push((lbls, CompoundItem::None));
+                    continue;
+                };
+                if s.kind() == K::COMPOUND_STMT
+                    && self.has_target_label_in(s, local_goto_targets)
+                    && !direct_block_declares_local_var(s)
+                {
+                    let sub = s.children();
+                    if sub.is_empty() {
+                        next_items.push((lbls, CompoundItem::None));
+                    } else {
+                        for (i, ch) in sub.into_iter().enumerate() {
+                            let l = if i == 0 { std::mem::take(&mut lbls) } else { Vec::new() };
+                            next_items.push((l, CompoundItem::Stmt(ch)));
+                        }
+                    }
+                    changed = true;
+                    continue;
+                }
+                if s.kind() == K::IF_STMT && self.find_header_init_semi(s).is_none() {
+                    let ch = s.children();
+                    if (ch.len() == 2 || ch.len() == 3) && ch[0].kind() != K::VAR_DECL {
+                        let then_has = self.has_target_label_in(ch[1], local_goto_targets);
+                        let else_has =
+                            ch.len() == 3 && self.has_target_label_in(ch[2], local_goto_targets);
+                        if then_has && !else_has && !direct_block_declares_local_var(ch[1]) {
+                            let endif_lbl =
+                                format!("__oxid_endif_{}_{}", comp.location().line, synth_counter);
+                            synth_counter += 1;
+                            local_goto_targets.insert(endif_lbl.clone());
+                            next_items.push((
+                                lbls,
+                                CompoundItem::IfCondJump {
+                                    cond: ch[0],
+                                    negate: true,
+                                    else_stmt: ch.get(2).copied(),
+                                    target_label: endif_lbl.clone(),
+                                },
+                            ));
+                            push_stmt_children(ch[1], &mut next_items);
+                            next_items.push((
+                                vec![(endif_lbl, s.extent().end_offset)],
+                                CompoundItem::None,
+                            ));
+                            changed = true;
+                            continue;
+                        } else if else_has
+                            && !then_has
+                            && !direct_block_declares_local_var(ch[2])
+                        {
+                            let endif_lbl =
+                                format!("__oxid_endif_{}_{}", comp.location().line, synth_counter);
+                            synth_counter += 1;
+                            local_goto_targets.insert(endif_lbl.clone());
+                            next_items.push((
+                                lbls,
+                                CompoundItem::IfCondJump {
+                                    cond: ch[0],
+                                    negate: false,
+                                    else_stmt: Some(ch[1]),
+                                    target_label: endif_lbl.clone(),
+                                },
+                            ));
+                            push_stmt_children(ch[2], &mut next_items);
+                            next_items.push((
+                                vec![(endif_lbl, s.extent().end_offset)],
+                                CompoundItem::None,
+                            ));
+                            changed = true;
+                            continue;
+                        } else if then_has
+                            && else_has
+                            && !direct_block_declares_local_var(ch[1])
+                            && !direct_block_declares_local_var(ch[2])
+                        {
+                            let else_lbl =
+                                format!("__oxid_else_{}_{}", comp.location().line, synth_counter);
+                            synth_counter += 1;
+                            let endif_lbl =
+                                format!("__oxid_endif_{}_{}", comp.location().line, synth_counter);
+                            synth_counter += 1;
+                            local_goto_targets.insert(else_lbl.clone());
+                            local_goto_targets.insert(endif_lbl.clone());
+                            next_items.push((
+                                lbls,
+                                CompoundItem::IfCondJump {
+                                    cond: ch[0],
+                                    negate: true,
+                                    else_stmt: None,
+                                    target_label: else_lbl.clone(),
+                                },
+                            ));
+                            push_stmt_children(ch[1], &mut next_items);
+                            next_items.push((Vec::new(), CompoundItem::UncondJump(endif_lbl.clone())));
+                            next_items.push((
+                                vec![(else_lbl, ch[2].extent().start_offset)],
+                                CompoundItem::None,
+                            ));
+                            push_stmt_children(ch[2], &mut next_items);
+                            next_items.push((
+                                vec![(endif_lbl, s.extent().end_offset)],
+                                CompoundItem::None,
+                            ));
+                            changed = true;
+                            continue;
+                        }
+                    }
+                }
+                next_items.push((lbls, CompoundItem::Stmt(s)));
+            }
+            items = next_items;
+            if !changed {
+                break;
+            }
+        }
+        items
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn build_goto_intervals(
+        &self,
+        items: &[(Vec<(String, u32)>, CompoundItem<'tu>)],
+    ) -> Result<(HashMap<String, (usize, u32)>, Vec<GotoInterval>, HashSet<String>), String> {
+        let mut label_pos: HashMap<String, (usize, u32)> = HashMap::new();
+        for (idx, (lbls, _)) in items.iter().enumerate() {
+            for (l, off) in lbls {
+                if label_pos.insert(l.clone(), (idx, *off)).is_some() {
+                    return Err(format!("Duplicate label {l} in compound statement"));
+                }
+            }
+        }
+
+        let mut gotos_for_label: HashMap<String, Vec<usize>> = HashMap::new();
+        for (idx, (_, item)) in items.iter().enumerate() {
+            match item {
+                CompoundItem::None => {}
+                CompoundItem::UncondJump(target_label) => {
+                    if label_pos.contains_key(target_label) {
+                        gotos_for_label.entry(target_label.clone()).or_default().push(idx);
+                    }
+                }
+                CompoundItem::IfCondJump { else_stmt, target_label, .. } => {
+                    if label_pos.contains_key(target_label) {
+                        gotos_for_label.entry(target_label.clone()).or_default().push(idx);
+                    }
+                    if let Some(el) = else_stmt {
+                        for n in walk_stmt_without_expr_blocks(*el) {
+                            if n.kind() == K::GOTO_STMT {
+                                if let Some(lbl) = self.goto_target_label(n) {
+                                    if label_pos.contains_key(&lbl) {
+                                        gotos_for_label.entry(lbl).or_default().push(idx);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                CompoundItem::Stmt(s) => {
+                    for n in walk_stmt_without_expr_blocks(*s) {
+                        if n.kind() == K::GOTO_STMT {
+                            let Some(lbl) = self.goto_target_label(n) else {
+                                return Err(format!(
+                                    "Unresolved GOTO_STMT at line {}",
+                                    n.location().line
+                                ));
+                            };
+                            if label_pos.contains_key(&lbl) {
+                                gotos_for_label.entry(lbl).or_default().push(idx);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut fwd_labels: Vec<(String, usize, usize)> = Vec::new();
+        let mut bwd_labels: Vec<(String, usize, usize, bool)> = Vec::new();
+        let mut mixed_labels: HashSet<String> = HashSet::new();
+        for (lbl, &(l_pos, _)) in &label_pos {
+            let Some(g_idxs) = gotos_for_label.get(lbl) else {
+                continue;
+            };
+            let min_g = *g_idxs.iter().min().unwrap();
+            let max_g = *g_idxs.iter().max().unwrap();
+            if max_g < l_pos {
+                fwd_labels.push((lbl.clone(), min_g, l_pos));
+            } else if min_g >= l_pos {
+                bwd_labels.push((lbl.clone(), l_pos, max_g + 1, false));
+            } else {
+                mixed_labels.insert(lbl.clone());
+                fwd_labels.push((lbl.clone(), min_g, l_pos));
+                bwd_labels.push((lbl.clone(), min_g, max_g + 1, true));
+            }
+        }
+
+        fwd_labels.sort_by_key(|(lbl, raw_start, end)| (*end, *raw_start, lbl.clone()));
+        let mut intervals: Vec<GotoInterval> = Vec::new();
+        for i in 0..fwd_labels.len() {
+            let open_pos = (0..=i).map(|m| fwd_labels[m].1).min().unwrap();
+            intervals.push(GotoInterval {
+                label: fwd_labels[i].0.clone(),
+                is_bwd: false,
+                start: open_pos,
+                end: fwd_labels[i].2,
+                is_mixed_outer: false,
+            });
+        }
+        for (lbl, start, end, is_mixed_outer) in bwd_labels {
+            intervals.push(GotoInterval { label: lbl, is_bwd: true, start, end, is_mixed_outer });
+        }
+
+        widen_goto_intervals(&mut intervals, &mut mixed_labels);
+
+        let item_has_unscoped_bc = |item: &CompoundItem<'tu>| -> bool {
+            match item {
+                CompoundItem::None | CompoundItem::UncondJump(_) => false,
+                CompoundItem::IfCondJump { else_stmt, .. } => {
+                    else_stmt.is_some_and(Self::has_unscoped_break_or_continue)
+                }
+                CompoundItem::Stmt(s) => Self::has_unscoped_break_or_continue(*s),
+            }
+        };
+
+        let outer_loop_is_labeled = self.loop_stack.last().is_some_and(|t| t.break_lbl.is_some());
+        for i in 0..intervals.len() {
+            let iv1 = &intervals[i];
+            if iv1.is_bwd
+                && !outer_loop_is_labeled
+                && items[iv1.start..iv1.end].iter().any(|(_, it)| item_has_unscoped_bc(it))
+            {
+                return Err(format!("Backward goto label {} spans break or continue", iv1.label));
+            }
+            for iv2 in &intervals[(i + 1)..] {
+                let disjoint = iv1.end <= iv2.start || iv2.end <= iv1.start;
+                let nested = (iv1.start <= iv2.start && iv2.end <= iv1.end)
+                    || (iv2.start <= iv1.start && iv1.end <= iv2.end);
+                if !disjoint && !nested {
+                    return Err("Overlapping goto intervals".to_string());
+                }
+            }
+        }
+
+        Ok((label_pos, intervals, mixed_labels))
+    }
+
+    fn hoist_goto_spanning_vars(
+        &mut self,
+        items: &[(Vec<(String, u32)>, CompoundItem<'tu>)],
+        intervals: &[GotoInterval],
+        pad: &str,
+        lines: &mut Vec<String>,
+    ) -> Result<(), String> {
+        let mut vars_to_hoist: Vec<Cursor<'tu>> = Vec::new();
+        let mut seen_hoist_usrs: HashSet<String> = HashSet::new();
+        for iv in intervals {
+            let mut declared_in_span: Vec<Cursor<'tu>> = Vec::new();
+            for (_, item) in &items[iv.start..iv.end] {
+                if let CompoundItem::Stmt(s) = item {
+                    if s.kind() == K::DECL_STMT {
+                        for d in s.children() {
+                            if d.kind() == K::VAR_DECL
+                                && d.storage_class() != StorageClass::STATIC
+                                && !d.is_thread_local()
+                            {
+                                declared_in_span.push(d);
+                            }
+                        }
+                    } else if s.kind() == K::VAR_DECL
+                        && s.storage_class() != StorageClass::STATIC
+                        && !s.is_thread_local()
+                    {
+                        declared_in_span.push(*s);
+                    }
+                }
+            }
+            if declared_in_span.iter().any(|d| {
+                let dt = d.ty();
+                analyzer::type_has_attr(dt, "rust::lock_guard")
+                    || analyzer::type_has_attr(dt, "rust::lock_release")
+                    || analyzer::type_has_attr(dt, "rust::join_on_drop")
+            }) {
+                return Err(format!("Goto interval for {} spans guard declaration", iv.label));
+            }
+            if !declared_in_span.is_empty() {
+                let decl_map: HashMap<String, Cursor<'tu>> =
+                    declared_in_span.into_iter().map(|d| (d.usr(), d)).collect();
+                for (_, item) in &items[iv.end..] {
+                    let walk_nodes = match item {
+                        CompoundItem::None | CompoundItem::UncondJump(_) => Vec::new(),
+                        CompoundItem::IfCondJump { cond, else_stmt, .. } => {
+                            let mut v = walk_without_lambda_bodies(*cond);
+                            if let Some(el) = else_stmt {
+                                v.extend(walk_without_lambda_bodies(*el));
+                            }
+                            v
+                        }
+                        CompoundItem::Stmt(s) => walk_without_lambda_bodies(*s),
+                    };
+                    for n in walk_nodes {
+                        if n.kind() == K::DECL_REF_EXPR {
+                            if let Some(r) = n.referenced() {
+                                let u = r.usr();
+                                if let Some(&d_cur) = decl_map.get(&u) {
+                                    if seen_hoist_usrs.insert(u) {
+                                        vars_to_hoist.push(d_cur);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for d_cur in vars_to_hoist {
+            let mut v_ti = classify_type(d_cur.ty())?;
+            if v_ti.category == TypeCategory::Void {
+                v_ti = TypeInfo::scalar(TypeCategory::Uint, "u8");
+            }
+            if v_ti.category == TypeCategory::Ptr
+                && v_ti.pointee_ty.is_empty()
+                && crate::kernel::fn_deallocates_usr(self.fn_cursor, &d_cur.usr())
+            {
+                v_ti.category = TypeCategory::MutRef;
+            }
+            self.register_type(&v_ti);
+            let u = d_cur.usr();
+            let v_name = self.unique_local_name(&d_cur.spelling(), &u);
+            if v_ti.category == TypeCategory::Record {
+                v_ti.category = TypeCategory::ScopedRecord;
+                lines.push(format!("{pad}let mut _hoisted_dg_{v_name} = None;"));
+                lines.push(format!(
+                    "{pad}let mut {v_name}: CppScopedRecord<'_, {}>;",
+                    v_ti.nominal_ty
+                ));
+            } else {
+                lines.push(format!("{pad}let mut {v_name}: {};", v_ti.rust_type_with_lt("'_")));
+            }
+            self.hoisted_vars.insert(u.clone());
+            self.env.insert(
+                u.clone(),
+                LocalBinding {
+                    rust_name: v_name,
+                    type_info: v_ti,
+                    is_this: false,
+                    usr: u,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    fn emit_goto_structured_items(
+        &mut self,
+        items: &[(Vec<(String, u32)>, CompoundItem<'tu>)],
+        intervals: &[GotoInterval],
+        mixed_labels: &HashSet<String>,
+        indent: usize,
+        labeled_depth_at_entry: usize,
+        lines: &mut Vec<String>,
+    ) -> Result<(), String> {
+        let mut active_stack: Vec<ActiveGotoBlock> = Vec::new();
+        for idx in 0..=items.len() {
+            while active_stack.last().is_some_and(|b| b.end == idx) {
+                let blk = active_stack.pop().unwrap();
+                let close_indent = indent + active_stack.len();
+                let close_pad = "    ".repeat(close_indent);
+                if blk.is_mixed_outer {
+                    lines.push(format!("{close_pad}    break '__oxid_bwd_{};", blk.label));
+                    lines.push(format!("{close_pad}}}"));
+                    self.goto_targets.remove(&blk.label);
+                    self.bwd_jump_flags.remove(&blk.label);
+                } else if blk.is_bwd {
+                    lines.push(format!("{close_pad}    break '__oxid_lbl_{};", blk.label));
+                    lines.push(format!("{close_pad}}}"));
+                    self.goto_targets.remove(&blk.label);
+                } else {
+                    lines.push(format!("{close_pad}}}"));
+                    if !mixed_labels.contains(&blk.label) {
+                        self.goto_targets.remove(&blk.label);
+                    }
+                }
+            }
+            if idx == items.len() {
+                break;
+            }
+            let mut to_open: Vec<ActiveGotoBlock> = intervals
+                .iter()
+                .filter(|iv| iv.start == idx)
+                .map(|iv| ActiveGotoBlock {
+                    label: iv.label.clone(),
+                    is_bwd: iv.is_bwd,
+                    end: iv.end,
+                    is_mixed_outer: iv.is_mixed_outer,
+                })
+                .collect();
+            to_open.sort_by_key(|b| {
+                (
+                    std::cmp::Reverse(b.end),
+                    std::cmp::Reverse(b.is_mixed_outer),
+                    b.is_bwd,
+                    b.label.clone(),
+                )
+            });
+            for blk in to_open {
+                let open_indent = indent + active_stack.len();
+                let open_pad = "    ".repeat(open_indent);
+                if blk.is_mixed_outer {
+                    lines.push(format!("{open_pad}'__oxid_bwd_{}: loop {{", blk.label));
+                } else if blk.is_bwd {
+                    lines.push(format!("{open_pad}'__oxid_lbl_{}: loop {{", blk.label));
+                } else {
+                    lines.push(format!("{open_pad}'__oxid_lbl_{}: {{", blk.label));
+                    if mixed_labels.contains(&blk.label) {
+                        lines.push(format!(
+                            "{open_pad}    if __oxid_jmp_{} {{ __oxid_jmp_{} = false; break '__oxid_lbl_{}; }}",
+                            blk.label, blk.label, blk.label
+                        ));
+                    }
+                }
+                active_stack.push(blk);
+            }
+            self.labeled_block_depth = labeled_depth_at_entry + active_stack.len();
+            let cur_indent = indent + active_stack.len();
+            let cur_pad = "    ".repeat(cur_indent);
+            match &items[idx].1 {
+                CompoundItem::None => {}
+                CompoundItem::UncondJump(target_label) => {
+                    let jmp_lines = self.emit_goto_jump(target_label, 0, &cur_pad)?;
+                    lines.extend(jmp_lines);
+                }
+                CompoundItem::IfCondJump { cond, negate, else_stmt, target_label } => {
+                    let cond_rust = self.translate_bool_expr(*cond)?;
+                    let test_expr = if *negate { format!("!({cond_rust})") } else { cond_rust };
+                    lines.push(format!(
+                        "{cur_pad}{}{}",
+                        crate::diag::CPP_LINE_MARKER,
+                        cond.extent().start_line
+                    ));
+                    lines.push(format!("{cur_pad}if {test_expr} {{"));
+                    if let Some(el) = else_stmt {
+                        let el_lines = self.translate_scoped_branch(*el, cur_indent + 1)?;
+                        lines.extend(el_lines);
+                    }
+                    let jmp_lines = self.emit_goto_jump(
+                        target_label,
+                        cond.extent().start_offset,
+                        &format!("{cur_pad}    "),
+                    )?;
+                    lines.extend(jmp_lines);
+                    lines.push(format!("{cur_pad}}}"));
+                }
+                CompoundItem::Stmt(stmt) => {
+                    let stmt_lines = self.translate_stmt(*stmt, cur_indent)?;
+                    if !stmt_lines.is_empty() {
+                        lines.push(format!(
+                            "{cur_pad}{}{}",
+                            crate::diag::CPP_LINE_MARKER,
+                            stmt.extent().start_line
+                        ));
+                    }
+                    lines.extend(stmt_lines);
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn translate_scoped_branch(
