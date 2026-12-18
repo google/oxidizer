@@ -170,8 +170,7 @@ impl RunConfig {
             return out;
         }
         let header_names: &[&str] = match self.profile {
-            AnalysisProfile::Cpp => &["oxid_std_contracts.h"],
-            AnalysisProfile::Chromium => &["oxid_std_contracts.h", "oxid_chrome_contracts.h"],
+            AnalysisProfile::Cpp | AnalysisProfile::Chromium => &["oxid_std_contracts.h"],
             AnalysisProfile::LinuxKernel => &["oxid_kernel_contracts.h"],
             AnalysisProfile::C => &[],
         };
@@ -195,11 +194,7 @@ fn find_bundled_header(file_name: &str) -> Option<PathBuf> {
             }
         }
     }
-    let direct_candidates = [
-        PathBuf::from(file_name),
-        PathBuf::from(format!("../../tools/oxidizable/{file_name}")),
-        PathBuf::from(format!("tools/oxidizable/{file_name}")),
-    ];
+    let direct_candidates = [PathBuf::from(file_name)];
     for cand in direct_candidates {
         if cand.exists() {
             return Some(cand);
@@ -210,10 +205,6 @@ fn find_bundled_header(file_name: &str) -> Option<PathBuf> {
             let cand = anc.join(file_name);
             if cand.exists() {
                 return Some(cand);
-            }
-            let chrome_cand = anc.join("tools/oxidizable").join(file_name);
-            if chrome_cand.exists() {
-                return Some(chrome_cand);
             }
         }
     }
@@ -322,7 +313,7 @@ mod tests {
         let chrome = RunConfig { profile: AnalysisProfile::Chromium, ..Default::default() };
         let chdrs = chrome.resolve_contract_headers();
         assert!(chdrs.iter().any(|p| p.ends_with("oxid_std_contracts.h") && p.exists()));
-        assert!(chdrs.iter().any(|p| p.ends_with("oxid_chrome_contracts.h") && p.exists()));
+        assert!(!chdrs.iter().any(|p| p.ends_with("oxid_chrome_contracts.h")));
 
         let kern = RunConfig { profile: AnalysisProfile::LinuxKernel, ..Default::default() };
         let khdrs = kern.resolve_contract_headers();

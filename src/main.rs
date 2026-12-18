@@ -78,6 +78,7 @@ fn run_scan_file(args: &[String]) -> Result<(), String> {
     };
     let mut source = None;
     let mut report_out = None;
+    let mut audit_contracts_out = None;
     let mut emit_rust = None;
     let mut explicit_profile = None;
     let mut run_config = RunConfig::default();
@@ -92,6 +93,11 @@ fn run_scan_file(args: &[String]) -> Result<(), String> {
         match arg {
             "--report" => {
                 report_out = Some(next_arg_value(own_args, i, "--report")?.clone());
+                i += 2;
+            }
+            "--audit-chrome-contracts" => {
+                audit_contracts_out =
+                    Some(next_arg_value(own_args, i, "--audit-chrome-contracts")?.clone());
                 i += 2;
             }
             "--emit-rust" => {
@@ -131,7 +137,9 @@ fn run_scan_file(args: &[String]) -> Result<(), String> {
         }
     }
     let cc_rel = source.ok_or("Missing source path")?;
-    let report_path = report_out.ok_or("Missing --report")?;
+    if report_out.is_none() && audit_contracts_out.is_none() {
+        return Err("Missing --report (or --audit-chrome-contracts)".to_string());
+    }
     let abs_cc = analyzer::abs_normpath(&cc_rel);
     run_config.profile =
         explicit_profile.unwrap_or_else(|| AnalysisProfile::infer(&abs_cc, raw_clang_flags));
@@ -148,6 +156,28 @@ fn run_scan_file(args: &[String]) -> Result<(), String> {
     let parse_ms = t_parse.elapsed().as_millis();
     let clang_errors = tu.error_diagnostics();
 
+    let list = |v: &[String]| v.iter().map(|a| json_escape(a)).collect::<Vec<_>>().join(", ");
+    if let Some(audit_path) = audit_contracts_out {
+        let audit = chrome::audit_tu_contracts(&tu);
+        let matched: Vec<String> = audit.matched_rules.into_iter().collect();
+        let unmatched: Vec<String> = audit.unmatched_rules.into_iter().collect();
+        let audit_json = format!(
+            "{{\n  \"source\": {},\n  \"clang_errors\": [{}],\n  \"total_rules\": {},\n  \"matched_count\": {},\n  \"matched_rules\": [{}],\n  \"unmatched_rules\": [{}]\n}}\n",
+            json_escape(&cc_rel),
+            list(&clang_errors),
+            audit.total_rules,
+            matched.len(),
+            list(&matched),
+            list(&unmatched),
+        );
+        ensure_parent_dir(&audit_path)?;
+        fs::write(&audit_path, audit_json).map_err(|e| format!("{audit_path}: {e}"))?;
+        if report_out.is_none() {
+            return Ok(());
+        }
+    }
+    let report_path = report_out.ok_or("Missing --report")?;
+
     let t_trans = std::time::Instant::now();
     let res = oxidizer::oxidize_file_per_function(&tu, &abs_cc, &stem, &run_config);
     let translate_ms = t_trans.elapsed().as_millis();
@@ -162,7 +192,6 @@ fn run_scan_file(args: &[String]) -> Result<(), String> {
         fs::write(&rust_path, code).map_err(|e| format!("{rust_path}: {e}"))?;
     }
 
-    let list = |v: &[String]| v.iter().map(|a| json_escape(a)).collect::<Vec<_>>().join(", ");
     let mut fn_entries = Vec::new();
     for f in &res.functions {
         if !f.in_main_file || f.verification.starts_with("not_verified:no_body:") {
@@ -247,9 +276,13 @@ fn run_scan_file(args: &[String]) -> Result<(), String> {
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
-    if args.is_empty() || !args.iter().any(|a| a == "--report") {
+    if args.is_empty()
+        || !args
+            .iter()
+            .any(|a| a == "--report" || a == "--audit-chrome-contracts")
+    {
         eprintln!(
-            "Usage: oxidizer <source> --report <path> [--emit-rust <path>] [--rustc <path>] [--work-dir <dir>] [--profile <cpp|chromium|c|linux-kernel>] [--contracts <header>] [--no-default-contracts] [-- <clang-flags...>]"
+            "Usage: oxidizer <source> --report <path> [--emit-rust <path>] [--rustc <path>] [--work-dir <dir>] [--profile <cpp|chromium|c|linux-kernel>] [--contracts <header>] [--no-default-contracts] [--audit-chrome-contracts <path>] [-- <clang-flags...>]"
         );
         return ExitCode::FAILURE;
     }

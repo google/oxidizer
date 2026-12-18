@@ -1489,3 +1489,164 @@ beta:
         assert_eq!(out, &outputs[0], "emitted Rust must be deterministic across runs");
     }
 }
+
+#[test]
+fn unified_chrome_contracts_cover_inline_namespaces_and_audit_mode() {
+    let src = r#"
+#include <utility>
+
+struct _JNIEnv {};
+
+namespace base {
+namespace internal {
+class CheckedLock {};
+template <class LockType>
+class BasicAutoLock {
+ public:
+  explicit BasicAutoLock(LockType& lock);
+  ~BasicAutoLock();
+ private:
+  LockType& lock_;
+};
+}  // namespace internal
+
+namespace flat_tree_internal {
+template <class K, class G, class C, class Cont>
+class flat_tree {};
+}  // namespace flat_tree_internal
+
+template <typename Sig>
+class OnceCallback;
+template <typename R, typename... Args>
+class OnceCallback<R(Args...)> {};
+
+template <typename F, typename... Args>
+inline OnceCallback<void()> BindOnce(F&&, Args&&...) {
+  return {};
+}
+
+class ThreadPool {
+ public:
+  static bool PostTask(OnceCallback<void()> task);
+};
+}  // namespace base
+
+namespace absl {
+inline namespace lts_20250814 {
+template <typename T, decltype(sizeof 0) N>
+class InlinedVector {};
+template <typename T>
+class Span {
+ public:
+  T* data() const;
+};
+}  // namespace lts_20250814
+}  // namespace absl
+
+namespace blink {
+class StringView {};
+template <typename T>
+class Vector {};
+}  // namespace blink
+
+void ext_use_jni(_JNIEnv* env);
+
+void pass_jni_env_ok(_JNIEnv* env) {
+  ext_use_jni(env);
+}
+
+struct CheckedLockHolder {
+  int read_locked_ok() const {
+    base::internal::BasicAutoLock<base::internal::CheckedLock> g(lock_);
+    return val_;
+  }
+  int read_unlocked_bad() const { return val_; }
+  mutable base::internal::CheckedLock lock_;
+  int val_ __attribute__((guarded_by(lock_))) = 0;
+};
+
+void post_inlined_vec_int_ok(absl::InlinedVector<int, 4> v) {
+  base::ThreadPool::PostTask(
+      base::BindOnce([](absl::InlinedVector<int, 4>) {}, std::move(v)));
+}
+
+void post_inlined_vec_ptr_bad(absl::InlinedVector<int*, 4> v) {
+  base::ThreadPool::PostTask(
+      base::BindOnce([](absl::InlinedVector<int*, 4>) {}, std::move(v)));
+}
+
+void post_flat_tree_int_ok(base::flat_tree_internal::flat_tree<int, int, int, int> t) {
+  base::ThreadPool::PostTask(base::BindOnce(
+      [](base::flat_tree_internal::flat_tree<int, int, int, int>) {}, std::move(t)));
+}
+
+void post_flat_tree_ptr_bad(base::flat_tree_internal::flat_tree<int*, int, int, int> t) {
+  base::ThreadPool::PostTask(base::BindOnce(
+      [](base::flat_tree_internal::flat_tree<int*, int, int, int>) {}, std::move(t)));
+}
+
+void post_blink_vec_int_ok(blink::Vector<int> v) {
+  base::ThreadPool::PostTask(base::BindOnce([](blink::Vector<int>) {}, std::move(v)));
+}
+
+void post_blink_vec_ptr_bad(blink::Vector<int*> v) {
+  base::ThreadPool::PostTask(base::BindOnce([](blink::Vector<int*>) {}, std::move(v)));
+}
+
+void post_absl_span_bad(absl::Span<int> s) {
+  base::ThreadPool::PostTask(base::BindOnce([](absl::Span<int>) {}, s));
+}
+
+void post_blink_sv_bad(blink::StringView sv) {
+  base::ThreadPool::PostTask(base::BindOnce([](blink::StringView) {}, sv));
+}
+"#;
+    let (fns, _) = run_oxidizer(
+        "unified_chrome",
+        "uchrome.cc",
+        src,
+        &["--profile=chromium"],
+        &["-std=c++20"],
+    );
+    let map = by_name(&fns);
+    assert_eq!(map["pass_jni_env_ok"].verdict, "oxidizable");
+    assert_eq!(map["CheckedLockHolder::read_locked_ok"].verdict, "oxidizable");
+    assert_eq!(map["CheckedLockHolder::read_unlocked_bad"].verdict, "non_oxidizable");
+    assert_eq!(map["post_inlined_vec_int_ok"].verdict, "oxidizable");
+    assert_eq!(map["post_inlined_vec_ptr_bad"].verdict, "non_oxidizable");
+    assert_eq!(map["post_flat_tree_int_ok"].verdict, "oxidizable");
+    assert_eq!(map["post_flat_tree_ptr_bad"].verdict, "non_oxidizable");
+    assert_eq!(map["post_blink_vec_int_ok"].verdict, "oxidizable");
+    assert_eq!(map["post_blink_vec_ptr_bad"].verdict, "non_oxidizable");
+    assert_eq!(map["post_absl_span_bad"].verdict, "non_oxidizable");
+    assert_eq!(map["post_blink_sv_bad"].verdict, "non_oxidizable");
+
+    // Verify --audit-chrome-contracts reports hits without needing --report.
+    let dir = TempDir::new("audit_contracts");
+    let src_path = dir.path.join("probe.cc");
+    let audit_path = dir.path.join("audit.json");
+    fs::write(&src_path, src).unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_oxidizer"));
+    cmd.arg(&src_path)
+        .arg("--audit-chrome-contracts")
+        .arg(&audit_path)
+        .arg("--")
+        .arg("-std=c++20");
+    if let Some(res_dir) = find_clang_resource_dir() {
+        cmd.arg("-resource-dir").arg(res_dir);
+    }
+    let out = cmd.output().expect("run audit mode");
+    assert!(
+        out.status.success(),
+        "audit failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let audit = fs::read_to_string(&audit_path).unwrap();
+    assert!(audit.contains("\"type:absl::InlinedVector\""), "audit:\n{audit}");
+    assert!(audit.contains("\"type:base::flat_tree_internal::flat_tree\""), "audit:\n{audit}");
+    assert!(audit.contains("\"type:base::internal::CheckedLock\""), "audit:\n{audit}");
+    assert!(audit.contains("\"type:_JNIEnv\""), "audit:\n{audit}");
+    assert!(audit.contains("\"func:base::BindOnce\""), "audit:\n{audit}");
+    assert!(audit.contains("\"param:base::ThreadPool::PostTask\""), "audit:\n{audit}");
+    assert!(audit.contains("\"unmatched_rules\": ["), "audit:\n{audit}");
+}

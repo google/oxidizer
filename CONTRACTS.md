@@ -5,15 +5,16 @@ Oxidizer relies on standard C++ attributes, Clang thread-safety annotations, and
 aliasing, lifetime bounds, and thread-transfer invariants across translation
 unit boundaries.
 
-Bundled headers (`oxid_std_contracts.h` for C++ libc++/libstdc++,
-`oxid_chrome_contracts.h` for Chromium/Abseil/Blink/Oilpan under
-`--profile=chromium`, and `oxid_kernel_contracts.h` for
-`--profile=linux-kernel`) and built-in out-of-line contracts for core Chromium
-library APIs (`src/chrome.rs`, covering type, method, parameter, enum-trait,
-lock, and Mojo `*Proxy` callback rules) are active automatically for their
-respective profile unless `--no-default-contracts` is passed. Pure
-`--profile=cpp` loads only `oxid_std_contracts.h` and disables Chromium rules
-and contracts. Custom headers can be added via `--contracts <path>`.
+Bundled headers (`oxid_std_contracts.h` for C++ libc++/libstdc++ and
+`oxid_kernel_contracts.h` for `--profile=linux-kernel`) and built-in
+out-of-line contracts for Chromium, Blink, Oilpan, Abseil, and JNI APIs
+(`src/chrome.rs`, covering type, method, parameter, enum-trait, lock, and
+Mojo `*Proxy` callback rules under `--profile=chromium`) are active
+automatically for their respective profile unless `--no-default-contracts`
+is passed. Pure `--profile=cpp` loads only `oxid_std_contracts.h` and
+disables Chromium rules and contracts. Custom headers can be added via
+`--contracts <path>`, and `--audit-chrome-contracts <path>` audits rule
+coverage against real headers to detect upstream signature drift.
 
 ## Ownership, Views, and Containers
 

@@ -13,9 +13,10 @@ code without migrating the production codebase.
 
 * `src/`: The libclang-based C++/C AST analyzer and safe-Rust shadow-model
   translator (`oxidizer`).
-* `oxid_std_contracts.h`, `oxid_chrome_contracts.h`, `oxid_kernel_contracts.h`:
-  Header-level lifetime, borrow, and thread-safety contract annotations (both
-  libc++ and libstdc++ are supported).
+* `oxid_std_contracts.h`, `oxid_kernel_contracts.h`: Header-level lifetime,
+  borrow, and thread-safety contract annotations (both libc++ and libstdc++
+  are supported). Chromium, Blink, Abseil, Oilpan, and JNI contracts are
+  maintained in a single source of truth in `src/chrome.rs`.
 * `CONTRACTS.md`: Reference for all supported `rust::*`, `gsl::*`, `clang::*`,
   and thread-safety contract annotations.
 * `tests/`: Standalone Rust integration tests runnable via `cargo test`.
@@ -63,6 +64,9 @@ LIBCLANG_PATH=/usr/lib/llvm-21/lib cargo build --release
 * `--no-default-contracts`: Optional. Disable automatic pre-inclusion of
   `oxid_std_contracts.h` / `oxid_kernel_contracts.h` and built-in out-of-line
   core library contracts.
+* `--audit-chrome-contracts <path>`: Optional. Walk declarations in the parsed
+  TU (including included headers) and write a JSON report of matched and
+  unmatched `src/chrome.rs` contract rules to detect upstream signature drift.
 * `-- <clang-flags...>`: Flags forwarded to `libclang`.
 
 ## Running Tests

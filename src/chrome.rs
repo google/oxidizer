@@ -15,10 +15,10 @@
 //! Chromium, Blink, Oilpan, Abseil, and JNI contract rules separated from the
 //! target-agnostic C/C++ analyzer and Rust shadow emitter.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::LazyLock;
 
-use clang_sys::{Cursor, CursorKind as K, Type, TypeKind as TK};
+use clang_sys::{Cursor, CursorKind as K, TranslationUnit, Type, TypeKind as TK};
 
 pub fn is_callback_container(first_ns: Option<&str>, name: &str) -> bool {
     crate::config::chrome_rules_enabled()
@@ -99,10 +99,32 @@ pub fn is_sync_trace_callback_callee(qname: &str) -> bool {
     )
 }
 
+fn chrome_qualified_name(cursor: Cursor<'_>) -> String {
+    let sp = cursor.spelling();
+    let mut parts = vec![if sp.is_empty() { "?".to_string() } else { sp }];
+    let mut c = cursor.semantic_parent();
+    while let Some(cur) = c {
+        if cur.kind() == K::TRANSLATION_UNIT {
+            break;
+        }
+        if cur.kind() == K::NAMESPACE && cur.is_inline_namespace() {
+            c = cur.semantic_parent();
+            continue;
+        }
+        let s = cur.spelling();
+        if !s.is_empty() {
+            parts.push(s);
+        }
+        c = cur.semantic_parent();
+    }
+    parts.reverse();
+    parts.join("::")
+}
+
 fn type_decl_qname(t: Type<'_>) -> Option<String> {
     let ct = t.canonical();
     let decl = ct.declaration().filter(|d| d.kind() != K::NO_DECL_FOUND)?;
-    Some(crate::analyzer::qualified_name(decl))
+    Some(chrome_qualified_name(decl))
 }
 
 fn is_base_callback_type(t: Type<'_>) -> bool {
@@ -176,19 +198,21 @@ fn index_static_table(
     map
 }
 
+fn lookup_static_rule(
+    index: &HashMap<&'static str, Vec<(&'static str, &'static [&'static str])>>,
+    decl: Cursor<'_>,
+) -> Option<(&'static str, &'static [&'static str])> {
+    let sp = decl.spelling();
+    let entries = index.get(sp.as_str())?;
+    let qn = chrome_qualified_name(decl);
+    entries.iter().find(|(q, _)| *q == qn).copied()
+}
+
 fn lookup_static_table(
     index: &HashMap<&'static str, Vec<(&'static str, &'static [&'static str])>>,
     decl: Cursor<'_>,
 ) -> &'static [&'static str] {
-    let sp = decl.spelling();
-    let Some(entries) = index.get(sp.as_str()) else {
-        return &[];
-    };
-    let qn = crate::analyzer::qualified_name(decl);
-    entries
-        .iter()
-        .find(|(q, _)| *q == qn)
-        .map_or(&[], |(_, contracts)| *contracts)
+    lookup_static_rule(index, decl).map_or(&[], |(_, contracts)| contracts)
 }
 
 fn is_sequence_bound_posting_ctor(decl: Cursor<'_>) -> bool {
@@ -221,6 +245,8 @@ static LOCKS_REQUIRED_INDEX: LazyLock<
 > = LazyLock::new(|| index_static_table(LOCKS_REQUIRED));
 
 const TYPE_CONTRACTS: &[(&str, &[&str])] = &[
+    ("_JNIEnv", &["rust::runtime_owned"]),
+    ("_jobject", &["rust::runtime_owned"]),
     ("base::raw_ptr", &["gsl::Pointer", "rust::raw_ptr"]),
     ("base::raw_ref", &["gsl::Pointer", "rust::raw_ptr"]),
     ("base::android::FeatureMap", &["rust::send", "rust::sync"]),
@@ -236,8 +262,13 @@ const TYPE_CONTRACTS: &[(&str, &[&str])] = &[
     ("base::FilePath", &["rust::send", "rust::sync", "rust::inert_copy"]),
     ("GURL", &["rust::send", "rust::sync", "rust::inert_copy"]),
     ("base::Lock", &["rust::send", "rust::sync", "rust::lock"]),
+    ("base::internal::CheckedLock", &["rust::send", "rust::sync", "rust::lock"]),
     ("base::internal::BasicAutoLock", &["rust::lock_guard"]),
     ("base::internal::BasicAutoUnlock", &["rust::lock_release"]),
+    ("base::internal::flat_tree", &["rust::owns_args"]),
+    ("base::flat_tree_internal::flat_tree", &["rust::owns_args"]),
+    ("base::flat_map", &["rust::owns_args"]),
+    ("base::circular_deque", &["rust::owns_args"]),
     ("base::AtomicSequenceNumberT", &["rust::atomic"]),
     ("base::OnceCallback", &["rust::fn_mut"]),
     ("base::RepeatingCallback", &["rust::fn_mut"]),
@@ -279,7 +310,20 @@ const TYPE_CONTRACTS: &[(&str, &[&str])] = &[
     ("content::WebContentsObserver", &["rust::scoped_to(context)"]),
     ("KeyedService", &["rust::region(context)", "rust::scoped_to(context)"]),
     ("RefcountedKeyedService", &["rust::region(context)", "rust::scoped_to(context)"]),
+    ("absl::InlinedVector", &["rust::owns_args"]),
+    ("absl::flat_hash_map", &["rust::owns_args"]),
+    ("absl::flat_hash_set", &["rust::owns_args"]),
+    ("absl::node_hash_map", &["rust::owns_args"]),
+    ("absl::node_hash_set", &["rust::owns_args"]),
+    ("absl::Span", &["gsl::Pointer"]),
+    ("absl::FunctionRef", &["gsl::Pointer", "rust::fn_mut"]),
+    ("cppgc::internal::BasicMember", &["gsl::Pointer"]),
     ("blink::StringImpl", &["rust::rc_atomic", "rust::send", "rust::sync"]),
+    ("blink::StringView", &["gsl::Pointer"]),
+    ("blink::Vector", &["rust::owns_args"]),
+    ("blink::Deque", &["rust::owns_args"]),
+    ("blink::HashMap", &["rust::owns_args"]),
+    ("blink::HashSet", &["rust::owns_args"]),
     ("jni_zero::JavaRef", &["rust::owned_by_peer"]),
     ("jni_zero::internal::JavaRefBase", &["rust::owned_by_peer"]),
     ("jni_zero::internal::JavaRefTypedBase", &["rust::owned_by_peer"]),
@@ -367,18 +411,20 @@ static FUNC_CONTRACTS_INDEX: LazyLock<HashMap<&'static str, Vec<&'static FuncCon
         map
     });
 
-fn func_contracts(decl: Cursor<'_>) -> &'static [&'static str] {
+fn func_contract_rule(decl: Cursor<'_>) -> Option<(&'static str, &'static [&'static str])> {
     let sp = decl.spelling();
-    let Some(rules) = FUNC_CONTRACTS_INDEX.get(sp.as_str()) else {
-        return &[];
-    };
-    let qn = crate::analyzer::qualified_name(decl);
+    let rules = FUNC_CONTRACTS_INDEX.get(sp.as_str())?;
+    let qn = chrome_qualified_name(decl);
     for rule in rules {
         if rule.qname == qn && rule.guard.is_none_or(|g| g(decl)) {
-            return rule.contracts;
+            return Some((rule.qname, rule.contracts));
         }
     }
-    &[]
+    None
+}
+
+fn func_contracts(decl: Cursor<'_>) -> &'static [&'static str] {
+    func_contract_rule(decl).map_or(&[], |(_, contracts)| contracts)
 }
 
 #[derive(Clone, Copy)]
@@ -780,38 +826,36 @@ static PARAM_CONTRACTS_INDEX: LazyLock<HashMap<&'static str, Vec<&'static ParamC
         map
     });
 
-fn param_contracts(param: Cursor<'_>) -> &'static [&'static str] {
-    let Some(parent) = param.semantic_parent() else {
-        return &[];
-    };
+fn param_contract_rule(param: Cursor<'_>) -> Option<(Option<&'static str>, &'static [&'static str])> {
+    let parent = param.semantic_parent()?;
     if !matches!(
         parent.kind(),
         K::FUNCTION_DECL | K::CXX_METHOD | K::CONSTRUCTOR | K::FUNCTION_TEMPLATE
     ) {
-        return &[];
+        return None;
     }
     let fn_sp = parent.spelling();
     let known_rules = PARAM_CONTRACTS_INDEX.get(fn_sp.as_str());
     let maybe_mojo_proxy = param.spelling() == "callback";
     if known_rules.is_none() && !maybe_mojo_proxy {
-        return &[];
+        return None;
     }
-    let Some((idx, argc)) = param_position(param, parent) else {
-        return &[];
-    };
+    let (idx, argc) = param_position(param, parent)?;
     if maybe_mojo_proxy && is_mojo_proxy_response_callback(param, parent, idx, argc) {
-        return &["rust::requires('static)"];
+        return Some((None, &["rust::requires('static)"]));
     }
-    let Some(rules) = known_rules else {
-        return &[];
-    };
-    let qn = crate::analyzer::qualified_name(parent);
+    let rules = known_rules?;
+    let qn = chrome_qualified_name(parent);
     for rule in rules {
         if rule.qname == qn && rule.cond.matches(param, parent, idx, argc) {
-            return rule.contracts;
+            return Some((Some(rule.qname), rule.contracts));
         }
     }
-    &[]
+    None
+}
+
+fn param_contracts(param: Cursor<'_>) -> &'static [&'static str] {
+    param_contract_rule(param).map_or(&[], |(_, contracts)| contracts)
 }
 
 /// Out-of-line contract annotations for core Chromium libraries (`//base`,
@@ -843,6 +887,82 @@ pub fn builtin_locks_required(method: Cursor<'_>) -> &'static [&'static str] {
         return &[];
     }
     lookup_static_table(&LOCKS_REQUIRED_INDEX, method)
+}
+
+/// Summary of which static Chromium contract rules matched declarations in a
+/// parsed translation unit (including all included headers).
+pub struct ContractAuditReport {
+    pub total_rules: usize,
+    pub matched_rules: BTreeSet<String>,
+    pub unmatched_rules: BTreeSet<String>,
+}
+
+fn all_static_rule_keys() -> BTreeSet<String> {
+    let mut all = BTreeSet::new();
+    for &(q, _) in ENUM_CONTRACTS {
+        all.insert(format!("enum:{q}"));
+    }
+    for &(q, _) in TYPE_CONTRACTS {
+        all.insert(format!("type:{q}"));
+    }
+    for rule in FUNC_CONTRACTS {
+        all.insert(format!("func:{}", rule.qname));
+    }
+    for rule in PARAM_CONTRACTS {
+        all.insert(format!("param:{}", rule.qname));
+    }
+    for &(q, _) in LOCKS_REQUIRED {
+        all.insert(format!("lock:{q}"));
+    }
+    all
+}
+
+/// Walks every declaration in `tu` (including headers) and reports which
+/// built-in Chromium contract rules matched at least one declaration.
+pub fn audit_tu_contracts(tu: &TranslationUnit<'_>) -> ContractAuditReport {
+    let all = all_static_rule_keys();
+    let mut matched = BTreeSet::new();
+    fn visit(cur: Cursor<'_>, matched: &mut BTreeSet<String>) {
+        match cur.kind() {
+            K::ENUM_CONSTANT_DECL => {
+                if let Some((q, _)) = lookup_static_rule(&ENUM_CONTRACTS_INDEX, cur) {
+                    matched.insert(format!("enum:{q}"));
+                }
+            }
+            K::CLASS_DECL
+            | K::STRUCT_DECL
+            | K::CLASS_TEMPLATE
+            | K::CLASS_TEMPLATE_PARTIAL_SPECIALIZATION => {
+                if let Some((q, _)) = lookup_static_rule(&TYPE_CONTRACTS_INDEX, cur) {
+                    matched.insert(format!("type:{q}"));
+                }
+            }
+            K::FUNCTION_DECL | K::CXX_METHOD | K::CONSTRUCTOR | K::FUNCTION_TEMPLATE => {
+                if let Some((q, _)) = func_contract_rule(cur) {
+                    matched.insert(format!("func:{q}"));
+                }
+                if let Some((q, _)) = lookup_static_rule(&LOCKS_REQUIRED_INDEX, cur) {
+                    matched.insert(format!("lock:{q}"));
+                }
+            }
+            K::PARM_DECL => {
+                if let Some((Some(q), _)) = param_contract_rule(cur) {
+                    matched.insert(format!("param:{q}"));
+                }
+            }
+            _ => {}
+        }
+        for ch in cur.children() {
+            visit(ch, matched);
+        }
+    }
+    visit(tu.cursor(), &mut matched);
+    let unmatched = all.difference(&matched).cloned().collect();
+    ContractAuditReport {
+        total_rules: all.len(),
+        matched_rules: matched,
+        unmatched_rules: unmatched,
+    }
 }
 
 #[cfg(test)]
