@@ -1932,9 +1932,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
     pub(super) fn translate_stmt_expr_stmt(
         &mut self,
         node: Cursor<'tu>,
-        indent: usize,
-    ) -> Result<Vec<String>, String> {
-        let pad = "    ".repeat(indent);
+    ) -> Result<Vec<RustStmt>, String> {
         let Some(comp) = node.children().into_iter().find(|c| c.kind() == K::COMPOUND_STMT) else {
             return Err("Malformed STMT_EXPR".to_string());
         };
@@ -1944,7 +1942,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         let prev_bwd_flags = std::mem::take(&mut self.bwd_jump_flags);
         let prev_hoisted = std::mem::take(&mut self.hoisted_vars);
         let prev_labeled_depth = std::mem::replace(&mut self.labeled_block_depth, 0);
-        let body_res = self.translate_compound(comp, indent + 1);
+        let body_res = self.translate_compound(comp);
         self.labeled_block_depth = prev_labeled_depth;
         self.hoisted_vars = prev_hoisted;
         self.bwd_jump_flags = prev_bwd_flags;
@@ -1952,10 +1950,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         self.lock_guards.truncate(lock_guards_at_entry);
         self.env.retain(|u, _| outer.contains(u));
         self.aliased_ref_binding_usrs.retain(|u| outer.contains(u));
-        let mut out = vec![format!("{pad}{{")];
-        out.extend(body_res?);
-        out.push(format!("{pad}}}"));
-        Ok(out)
+        Ok(vec![RustStmt::Block(body_res?)])
     }
 
     pub(super) fn translate_stmt_expr_expr(
@@ -1964,8 +1959,8 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         e_ti: &TypeInfo,
     ) -> Result<String, String> {
         if e_ti.category == TypeCategory::Void {
-            let lines = self.translate_stmt_expr_stmt(node, 1)?;
-            return Ok(lines.join("\n"));
+            let stmts = self.translate_stmt_expr_stmt(node)?;
+            return Ok(render_stmts(&stmts, 1).join("\n"));
         }
         if matches!(e_ti.category, TypeCategory::Record | TypeCategory::ScopedRecord) {
             return Err("Record value statement expression with control flow".to_string());
@@ -1988,18 +1983,16 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         let prev_goto_targets = std::mem::take(&mut self.goto_targets);
         let prev_labeled_depth = std::mem::replace(&mut self.labeled_block_depth, 0);
         let res: Result<String, String> = (|| {
-            let mut lines = vec!["{".to_string()];
+            let mut prefix = Vec::new();
             for &s in prefix_stmts {
-                lines.extend(self.translate_stmt(s, 2)?);
+                prefix.extend(self.translate_stmt(s)?);
             }
             let tail = if e_ti.category == TypeCategory::Bool {
                 self.translate_bool_expr(last_stmt)?
             } else {
                 self.translate_expr(last_stmt)?
             };
-            lines.push(format!("        {tail}"));
-            lines.push("    }".to_string());
-            Ok(lines.join("\n"))
+            Ok(render_block_expr(&prefix, &tail, 1))
         })();
         self.labeled_block_depth = prev_labeled_depth;
         self.goto_targets = prev_goto_targets;

@@ -622,7 +622,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
             Vec::new()
         };
 
-        let lam_idx = self.companion_rust_fns.len();
+        let lam_idx = self.lambda_counter;
         let lam_sym = format!("{}_lambda_{lam_idx}", self.sig.rust_symbol);
         let lam_sig = OxidizedFuncSig {
             cursor: lambda,
@@ -690,7 +690,8 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                 return Err(e);
             }
         };
-        self.companion_rust_fns.push(child_out.rust_fn_code);
+        self.lambda_counter += 1;
+        self.companion_rust_fns.extend(child_out.rust_fns);
         self.extern_decls.extend(child_out.extern_decls);
         self.safe_wrappers.extend(child_out.safe_wrappers);
         self.nominal_types.extend(child_out.nominal_types);

@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Typed Rust IR for shadow types, FFI boundary declarations, safe thunk
-//! wrappers, and module rendering.
+//! Typed Rust IR for shadow types, statements, functions, FFI boundary
+//! declarations, safe thunk wrappers, and module rendering.
 
 use std::fmt;
 
@@ -559,6 +559,283 @@ impl FfiModule {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum LetPattern {
+    Ident {
+        mutable: bool,
+        name: String,
+    },
+    Tuple {
+        elems: Vec<(bool, String)>,
+        trailing_comma: bool,
+    },
+}
+
+impl LetPattern {
+    pub(super) fn ident(name: impl Into<String>) -> Self {
+        Self::Ident { mutable: false, name: name.into() }
+    }
+
+    pub(super) fn mut_ident(name: impl Into<String>) -> Self {
+        Self::Ident { mutable: true, name: name.into() }
+    }
+
+    pub(super) fn pair(first: (bool, impl Into<String>), second: (bool, impl Into<String>)) -> Self {
+        Self::Tuple {
+            elems: vec![(first.0, first.1.into()), (second.0, second.1.into())],
+            trailing_comma: false,
+        }
+    }
+}
+
+impl fmt::Display for LetPattern {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Ident { mutable: true, name } => write!(f, "mut {name}"),
+            Self::Ident { mutable: false, name } => f.write_str(name),
+            Self::Tuple { elems, trailing_comma } => {
+                f.write_str("(")?;
+                for (i, (mutable, name)) in elems.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    if *mutable {
+                        write!(f, "mut {name}")?;
+                    } else {
+                        f.write_str(name)?;
+                    }
+                }
+                if *trailing_comma {
+                    f.write_str(",")?;
+                }
+                f.write_str(")")
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum RustStmt {
+    LineMarker(u32),
+    Block(Vec<RustStmt>),
+    LabeledBlock {
+        label: String,
+        body: Vec<RustStmt>,
+    },
+    InlineBlock(Vec<RustStmt>),
+    If {
+        cond: String,
+        then_body: Vec<RustStmt>,
+        else_body: Option<Vec<RustStmt>>,
+    },
+    InlineIf {
+        cond: String,
+        body: Vec<RustStmt>,
+    },
+    While {
+        label: Option<String>,
+        cond: String,
+        body: Vec<RustStmt>,
+    },
+    Loop {
+        label: Option<String>,
+        body: Vec<RustStmt>,
+    },
+    Let {
+        pattern: LetPattern,
+        ty: Option<RustType>,
+        init: Option<String>,
+    },
+    Assign {
+        lhs: String,
+        op: String,
+        rhs: String,
+    },
+    Return(Option<String>),
+    Break {
+        label: Option<String>,
+    },
+    Continue {
+        label: Option<String>,
+    },
+    Assert(String),
+    Expr(String),
+    Unreachable,
+}
+
+impl RustStmt {
+    pub(super) fn assign(
+        lhs: impl Into<String>,
+        op: impl Into<String>,
+        rhs: impl Into<String>,
+    ) -> Self {
+        Self::Assign { lhs: lhs.into(), op: op.into(), rhs: rhs.into() }
+    }
+
+    fn render_inline(&self) -> String {
+        match self {
+            Self::Let { pattern, ty, init } => {
+                let mut s = format!("let {pattern}");
+                if let Some(ty) = ty {
+                    s.push_str(&format!(": {ty}"));
+                }
+                if let Some(init) = init {
+                    s.push_str(&format!(" = {init}"));
+                }
+                s.push(';');
+                s
+            }
+            Self::Assign { lhs, op, rhs } => format!("{lhs} {op} {rhs};"),
+            Self::Return(None) => "return;".to_string(),
+            Self::Return(Some(expr)) => format!("return {expr};"),
+            Self::Break { label: None } => "break;".to_string(),
+            Self::Break { label: Some(lbl) } => format!("break '{lbl};"),
+            Self::Continue { label: None } => "continue;".to_string(),
+            Self::Continue { label: Some(lbl) } => format!("continue '{lbl};"),
+            Self::Assert(cond) => format!("assert!({cond});"),
+            Self::Expr(expr) => format!("{expr};"),
+            Self::Unreachable => "unreachable!();".to_string(),
+            _ => {
+                let mut lines = Vec::new();
+                self.render_into(0, &mut lines);
+                lines.join(" ")
+            }
+        }
+    }
+
+    pub(super) fn render_into(&self, indent: usize, out: &mut Vec<String>) {
+        let pad = "    ".repeat(indent);
+        match self {
+            Self::LineMarker(line) => {
+                out.push(format!("{pad}{}{line}", crate::diag::CPP_LINE_MARKER));
+            }
+            Self::Block(body) => {
+                out.push(format!("{pad}{{"));
+                for s in body {
+                    s.render_into(indent + 1, out);
+                }
+                out.push(format!("{pad}}}"));
+            }
+            Self::LabeledBlock { label, body } => {
+                out.push(format!("{pad}'{label}: {{"));
+                for s in body {
+                    s.render_into(indent + 1, out);
+                }
+                out.push(format!("{pad}}}"));
+            }
+            Self::InlineBlock(body) => {
+                let inner = body.iter().map(Self::render_inline).collect::<Vec<_>>().join(" ");
+                out.push(format!("{pad}{{ {inner} }}"));
+            }
+            Self::If { cond, then_body, else_body } => {
+                out.push(format!("{pad}if {cond} {{"));
+                for s in then_body {
+                    s.render_into(indent + 1, out);
+                }
+                if let Some(el) = else_body {
+                    out.push(format!("{pad}}} else {{"));
+                    for s in el {
+                        s.render_into(indent + 1, out);
+                    }
+                }
+                out.push(format!("{pad}}}"));
+            }
+            Self::InlineIf { cond, body } => {
+                let inner = body.iter().map(Self::render_inline).collect::<Vec<_>>().join(" ");
+                out.push(format!("{pad}if {cond} {{ {inner} }}"));
+            }
+            Self::While { label, cond, body } => {
+                let pfx = label.as_deref().map(|l| format!("'{l}: ")).unwrap_or_default();
+                out.push(format!("{pad}{pfx}while {cond} {{"));
+                for s in body {
+                    s.render_into(indent + 1, out);
+                }
+                out.push(format!("{pad}}}"));
+            }
+            Self::Loop { label, body } => {
+                let pfx = label.as_deref().map(|l| format!("'{l}: ")).unwrap_or_default();
+                out.push(format!("{pad}{pfx}loop {{"));
+                for s in body {
+                    s.render_into(indent + 1, out);
+                }
+                out.push(format!("{pad}}}"));
+            }
+            Self::Let { .. }
+            | Self::Assign { .. }
+            | Self::Return(_)
+            | Self::Break { .. }
+            | Self::Continue { .. }
+            | Self::Assert(_)
+            | Self::Expr(_)
+            | Self::Unreachable => {
+                out.push(format!("{pad}{}", self.render_inline()));
+            }
+        }
+    }
+}
+
+pub(super) fn render_stmts(stmts: &[RustStmt], indent: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    for s in stmts {
+        s.render_into(indent, &mut out);
+    }
+    out
+}
+
+pub(super) fn render_block_expr(prefix: &[RustStmt], tail: &str, indent: usize) -> String {
+    let mut lines = vec!["{".to_string()];
+    for s in prefix {
+        s.render_into(indent + 1, &mut lines);
+    }
+    lines.push(format!("{}{tail}", "    ".repeat(indent + 1)));
+    lines.push(format!("{}}}", "    ".repeat(indent)));
+    lines.join("\n")
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct RustFn {
+    pub(super) is_pub: bool,
+    pub(super) name: String,
+    pub(super) params: Vec<FnParam>,
+    pub(super) ret: Option<RustType>,
+    pub(super) body: Vec<RustStmt>,
+}
+
+impl RustFn {
+    pub(super) fn render(&self) -> String {
+        let vis = if self.is_pub { "pub " } else { "" };
+        let params = join_display(&self.params, ", ");
+        let ret_annot = match &self.ret {
+            Some(ty) => format!(" -> {ty}"),
+            None => String::new(),
+        };
+        let mut lines = vec![format!("{vis}fn {}<'s>({params}){ret_annot} {{", self.name)];
+        for s in &self.body {
+            s.render_into(1, &mut lines);
+        }
+        lines.push("}".to_string());
+        lines.join("\n")
+    }
+}
+
+pub(super) struct RustModule {
+    pub(super) module_name: String,
+    pub(super) fns: Vec<RustFn>,
+}
+
+impl RustModule {
+    pub(super) fn render(&self) -> String {
+        let mut parts = vec![
+            "// Automatically generated by //tools/oxidizable.".to_string(),
+            "#![forbid(unsafe_code)]".to_string(),
+            "#![allow(non_snake_case, non_camel_case_types, unused_variables, unused_parens, dead_code, unused_imports, unused_mut, unreachable_code, unused_labels)]".to_string(),
+            format!("use super::{}_ffi::{{*, oxid_runtime::*}};", self.module_name),
+        ];
+        parts.extend(self.fns.iter().map(RustFn::render));
+        format!("{}\n", parts.join("\n\n"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -635,5 +912,46 @@ mod tests {
         assert!(rendered.contains("    pub fn call___oxid_thunk_demo_0_0<'a_ret>(p0: CppRef<'a_ret, CppType_Foo>) -> CppRef<'a_ret, CppType_Foo> {"));
         assert!(rendered.contains("        unsafe { CppRef::from_raw(__oxid_thunk_demo_0_0(p0.raw())) }"));
         assert!(rendered.contains("    #[unsafe(no_mangle)]\n    pub extern \"C\" fn __oxidized_demo_f(x: i32) -> i32 {\n        super::demo::__oxidized_demo_f(x)\n    }"));
+    }
+
+    #[test]
+    fn render_rust_module_and_structured_statements() {
+        let module = RustModule {
+            module_name: "demo".to_string(),
+            fns: vec![RustFn {
+                is_pub: true,
+                name: "__oxidized_demo_f".to_string(),
+                params: vec![FnParam::mutable("x", RustType::i32_ty())],
+                ret: Some(RustType::i32_ty()),
+                body: vec![
+                    RustStmt::LineMarker(12),
+                    RustStmt::LabeledBlock {
+                        label: "__oxid_lbl_done".to_string(),
+                        body: vec![
+                            RustStmt::InlineIf {
+                                cond: "!(x != 0)".to_string(),
+                                body: vec![RustStmt::Break {
+                                    label: Some("__oxid_lbl_done".to_string()),
+                                }],
+                            },
+                            RustStmt::assign("x", "+=", "1i32"),
+                        ],
+                    },
+                    RustStmt::Return(Some("x".to_string())),
+                ],
+            }],
+        };
+        let rendered = module.render();
+        let expected_fn = concat!(
+            "pub fn __oxidized_demo_f<'s>(mut x: i32) -> i32 {\n",
+            "    // @cpp:12\n",
+            "    '__oxid_lbl_done: {\n",
+            "        if !(x != 0) { break '__oxid_lbl_done; }\n",
+            "        x += 1i32;\n",
+            "    }\n",
+            "    return x;\n",
+            "}"
+        );
+        assert!(rendered.contains(expected_fn), "unexpected render:\n{rendered}");
     }
 }

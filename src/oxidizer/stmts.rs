@@ -165,20 +165,25 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                 .any(|n| matches!(n.kind(), K::LABEL_STMT | K::GOTO_STMT))
     }
 
-    pub(super) fn emit_goto_jump(&self, lbl: &str, jump_offset: u32, pad: &str) -> Result<Vec<String>, String> {
+    pub(super) fn emit_goto_jump(&self, lbl: &str, jump_offset: u32) -> Result<Vec<RustStmt>, String> {
         let Some(&(is_backward, lbl_offset)) = self.goto_targets.get(lbl) else {
             return Err(format!("Unsupported goto target {lbl}"));
         };
         if self.bwd_jump_flags.contains(lbl) {
             if jump_offset >= lbl_offset && is_backward {
-                return Ok(vec![format!(
-                    "{pad}{{ __oxid_jmp_{lbl} = true; continue '__oxid_bwd_{lbl}; }}"
-                )]);
+                return Ok(vec![RustStmt::InlineBlock(vec![
+                    RustStmt::assign(format!("__oxid_jmp_{lbl}"), "=", "true"),
+                    RustStmt::Continue { label: Some(format!("__oxid_bwd_{lbl}")) },
+                ])]);
             }
-            return Ok(vec![format!("{pad}break '__oxid_lbl_{lbl};")]);
+            return Ok(vec![RustStmt::Break { label: Some(format!("__oxid_lbl_{lbl}")) }]);
         }
-        let kw = if is_backward { "continue" } else { "break" };
-        Ok(vec![format!("{pad}{kw} '__oxid_lbl_{lbl};")])
+        let label = Some(format!("__oxid_lbl_{lbl}"));
+        Ok(vec![if is_backward {
+            RustStmt::Continue { label }
+        } else {
+            RustStmt::Break { label }
+        }])
     }
 
     pub(super) fn translate(mut self) -> Result<TranslatedFunction, String> {
@@ -398,7 +403,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                 ));
             }
         }
-        let mut rust_lines = Vec::new();
+        let mut rust_stmts = Vec::new();
         if self.fn_cursor.kind() == K::CONSTRUCTOR {
             let void_ti = TypeInfo::void();
             for ch in self.fn_cursor.children() {
@@ -417,15 +422,11 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                     continue;
                 }
                 let r_expr = self.emit_value_thunk(ch, &void_ti)?;
-                rust_lines.push(format!(
-                    "    {}{}",
-                    crate::diag::CPP_LINE_MARKER,
-                    ch.extent().start_line
-                ));
-                rust_lines.push(format!("    {r_expr};"));
+                rust_stmts.push(RustStmt::LineMarker(ch.extent().start_line));
+                rust_stmts.push(RustStmt::Expr(r_expr));
             }
         }
-        rust_lines.extend(self.translate_compound(body, 1)?);
+        rust_stmts.extend(self.translate_compound(body)?);
         let mut rust_params: Vec<FnParam> = Vec::new();
         let mut ffi_extern_params: Vec<FnParam> = Vec::new();
         let mut ffi_call_args = Vec::new();
@@ -518,38 +519,24 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
             }
         };
 
-        let vis = if self.is_companion { "" } else { "pub " };
-        let ret_annot = match &ret_ty {
-            Some(ty) => format!(" -> {ty}"),
-            None => String::new(),
-        };
-        let fn_header = format!(
-            "{vis}fn {}<'s>({}){ret_annot} {{",
-            self.sig.rust_symbol,
-            rust_params
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
         let needs_tail_diverge = !matches!(
             self.sig.ret_info.category,
             TypeCategory::Void | TypeCategory::Record
-        ) && !rust_lines.last().is_some_and(|l| {
-            let trimmed = l.trim();
-            trimmed.starts_with("return ") || trimmed == "unreachable!();"
-        });
-        let mut full_fn_lines = vec![fn_header];
-        full_fn_lines.extend(rust_lines);
+        ) && !matches!(
+            rust_stmts.last(),
+            Some(RustStmt::Return(Some(_)) | RustStmt::Unreachable)
+        );
         if needs_tail_diverge {
-            full_fn_lines.push("    unreachable!();".to_string());
+            rust_stmts.push(RustStmt::Unreachable);
         }
-        full_fn_lines.push("}".to_string());
-        let mut rust_fn_code = full_fn_lines.join("\n");
-        if !self.companion_rust_fns.is_empty() {
-            rust_fn_code.push_str("\n\n");
-            rust_fn_code.push_str(&self.companion_rust_fns.join("\n\n"));
-        }
+        let mut rust_fns = vec![RustFn {
+            is_pub: !self.is_companion,
+            name: self.sig.rust_symbol.clone(),
+            params: rust_params,
+            ret: ret_ty,
+            body: rust_stmts,
+        }];
+        rust_fns.extend(self.companion_rust_fns);
 
         let ffi_export = if self.is_companion {
             None
@@ -564,7 +551,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
             })
         };
         Ok(TranslatedFunction {
-            rust_fn_code,
+            rust_fns,
             extern_decls: self.extern_decls,
             safe_wrappers: self.safe_wrappers,
             ffi_export,
@@ -756,10 +743,8 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
     pub(super) fn translate_compound(
         &mut self,
         comp: Cursor<'tu>,
-        indent: usize,
-    ) -> Result<Vec<String>, String> {
-        let pad = "    ".repeat(indent);
-        let mut lines = Vec::new();
+    ) -> Result<Vec<RustStmt>, String> {
+        let mut stmts = Vec::new();
         let outer: HashSet<String> = self.env.keys().cloned().collect();
         let lock_guards_at_entry = self.lock_guards.len();
         let loop_stack_at_entry = self.loop_stack.len();
@@ -789,15 +774,11 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         let res: Result<(), String> = (|| {
             if !has_any_labels {
                 for stmt in children {
-                    let stmt_lines = self.translate_stmt(stmt, indent)?;
-                    if !stmt_lines.is_empty() {
-                        lines.push(format!(
-                            "{pad}{}{}",
-                            crate::diag::CPP_LINE_MARKER,
-                            stmt.extent().start_line
-                        ));
+                    let stmt_ir = self.translate_stmt(stmt)?;
+                    if !stmt_ir.is_empty() {
+                        stmts.push(RustStmt::LineMarker(stmt.extent().start_line));
                     }
-                    lines.extend(stmt_lines);
+                    stmts.extend(stmt_ir);
                 }
                 return Ok(());
             }
@@ -805,10 +786,14 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
             let items =
                 self.flatten_labeled_compound_items(comp, children, &mut local_goto_targets);
             let (label_pos, intervals, mixed_labels) = self.build_goto_intervals(&items)?;
-            self.hoist_goto_spanning_vars(&items, &intervals, &pad, &mut lines)?;
+            self.hoist_goto_spanning_vars(&items, &intervals, &mut stmts)?;
 
             for lbl in &mixed_labels {
-                lines.push(format!("{pad}let mut __oxid_jmp_{lbl}: bool = false;"));
+                stmts.push(RustStmt::Let {
+                    pattern: LetPattern::mut_ident(format!("__oxid_jmp_{lbl}")),
+                    ty: Some(RustType::bool_ty()),
+                    init: Some("false".to_string()),
+                });
                 self.bwd_jump_flags.insert(lbl.clone());
             }
 
@@ -822,9 +807,8 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                 &items,
                 &intervals,
                 &mixed_labels,
-                indent,
                 labeled_depth_at_entry,
-                &mut lines,
+                &mut stmts,
             )
         })();
         self.labeled_block_depth = labeled_depth_at_entry;
@@ -836,7 +820,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         self.env.retain(|u, _| outer.contains(u));
         self.aliased_ref_binding_usrs.retain(|u| outer.contains(u));
         res?;
-        Ok(lines)
+        Ok(stmts)
     }
 
     fn flatten_labeled_compound_items(
@@ -1119,8 +1103,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         &mut self,
         items: &[(Vec<(String, u32)>, CompoundItem<'tu>)],
         intervals: &[GotoInterval],
-        pad: &str,
-        lines: &mut Vec<String>,
+        stmts: &mut Vec<RustStmt>,
     ) -> Result<(), String> {
         let mut vars_to_hoist: Vec<Cursor<'tu>> = Vec::new();
         let mut seen_hoist_usrs: HashSet<String> = HashSet::new();
@@ -1200,13 +1183,25 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
             let v_name = self.unique_local_name(&d_cur.spelling(), &u);
             if v_ti.category == TypeCategory::Record {
                 v_ti.category = TypeCategory::ScopedRecord;
-                lines.push(format!("{pad}let mut _hoisted_dg_{v_name} = None;"));
-                lines.push(format!(
-                    "{pad}let mut {v_name}: CppScopedRecord<'_, {}>;",
-                    v_ti.nominal_ty
-                ));
+                stmts.push(RustStmt::Let {
+                    pattern: LetPattern::mut_ident(format!("_hoisted_dg_{v_name}")),
+                    ty: None,
+                    init: Some("None".to_string()),
+                });
+                stmts.push(RustStmt::Let {
+                    pattern: LetPattern::mut_ident(v_name.clone()),
+                    ty: Some(RustType::cpp_scoped_record(
+                        Lifetime::Elided,
+                        v_ti.nominal_ty.clone(),
+                    )),
+                    init: None,
+                });
             } else {
-                lines.push(format!("{pad}let mut {v_name}: {};", v_ti.rust_type_elided()));
+                stmts.push(RustStmt::Let {
+                    pattern: LetPattern::mut_ident(v_name.clone()),
+                    ty: Some(v_ti.rust_type(Lifetime::Elided)),
+                    init: None,
+                });
             }
             self.hoisted_vars.insert(u.clone());
             self.env.insert(
@@ -1227,30 +1222,41 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         items: &[(Vec<(String, u32)>, CompoundItem<'tu>)],
         intervals: &[GotoInterval],
         mixed_labels: &BTreeSet<String>,
-        indent: usize,
         labeled_depth_at_entry: usize,
-        lines: &mut Vec<String>,
+        root_stmts: &mut Vec<RustStmt>,
     ) -> Result<(), String> {
-        let mut active_stack: Vec<ActiveGotoBlock> = Vec::new();
+        struct GotoFrame {
+            block: ActiveGotoBlock,
+            stmts: Vec<RustStmt>,
+        }
+        let mut active_stack: Vec<GotoFrame> = Vec::new();
         for idx in 0..=items.len() {
-            while active_stack.last().is_some_and(|b| b.end == idx) {
-                let blk = active_stack.pop().unwrap();
-                let close_indent = indent + active_stack.len();
-                let close_pad = "    ".repeat(close_indent);
-                if blk.is_mixed_outer {
-                    lines.push(format!("{close_pad}    break '__oxid_bwd_{};", blk.label));
-                    lines.push(format!("{close_pad}}}"));
+            while active_stack.last().is_some_and(|f| f.block.end == idx) {
+                let mut frame = active_stack.pop().unwrap();
+                let blk = frame.block;
+                let stmt = if blk.is_mixed_outer {
+                    let bwd_lbl = format!("__oxid_bwd_{}", blk.label);
+                    frame.stmts.push(RustStmt::Break { label: Some(bwd_lbl.clone()) });
                     self.goto_targets.remove(&blk.label);
                     self.bwd_jump_flags.remove(&blk.label);
+                    RustStmt::Loop { label: Some(bwd_lbl), body: frame.stmts }
                 } else if blk.is_bwd {
-                    lines.push(format!("{close_pad}    break '__oxid_lbl_{};", blk.label));
-                    lines.push(format!("{close_pad}}}"));
+                    let lbl = format!("__oxid_lbl_{}", blk.label);
+                    frame.stmts.push(RustStmt::Break { label: Some(lbl.clone()) });
                     self.goto_targets.remove(&blk.label);
+                    RustStmt::Loop { label: Some(lbl), body: frame.stmts }
                 } else {
-                    lines.push(format!("{close_pad}}}"));
                     if !mixed_labels.contains(&blk.label) {
                         self.goto_targets.remove(&blk.label);
                     }
+                    RustStmt::LabeledBlock {
+                        label: format!("__oxid_lbl_{}", blk.label),
+                        body: frame.stmts,
+                    }
+                };
+                match active_stack.last_mut() {
+                    Some(parent) => parent.stmts.push(stmt),
+                    None => root_stmts.push(stmt),
                 }
             }
             if idx == items.len() {
@@ -1275,64 +1281,50 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                 )
             });
             for blk in to_open {
-                let open_indent = indent + active_stack.len();
-                let open_pad = "    ".repeat(open_indent);
-                if blk.is_mixed_outer {
-                    lines.push(format!("{open_pad}'__oxid_bwd_{}: loop {{", blk.label));
-                } else if blk.is_bwd {
-                    lines.push(format!("{open_pad}'__oxid_lbl_{}: loop {{", blk.label));
-                } else {
-                    lines.push(format!("{open_pad}'__oxid_lbl_{}: {{", blk.label));
-                    if mixed_labels.contains(&blk.label) {
-                        lines.push(format!(
-                            "{open_pad}    if __oxid_jmp_{} {{ __oxid_jmp_{} = false; break '__oxid_lbl_{}; }}",
-                            blk.label, blk.label, blk.label
-                        ));
-                    }
+                let mut stmts = Vec::new();
+                if !blk.is_mixed_outer && !blk.is_bwd && mixed_labels.contains(&blk.label) {
+                    let jmp_var = format!("__oxid_jmp_{}", blk.label);
+                    stmts.push(RustStmt::InlineIf {
+                        cond: jmp_var.clone(),
+                        body: vec![
+                            RustStmt::assign(jmp_var, "=", "false"),
+                            RustStmt::Break { label: Some(format!("__oxid_lbl_{}", blk.label)) },
+                        ],
+                    });
                 }
-                active_stack.push(blk);
+                active_stack.push(GotoFrame { block: blk, stmts });
             }
             self.labeled_block_depth = labeled_depth_at_entry + active_stack.len();
-            let cur_indent = indent + active_stack.len();
-            let cur_pad = "    ".repeat(cur_indent);
-            match &items[idx].1 {
-                CompoundItem::None => {}
-                CompoundItem::UncondJump(target_label) => {
-                    let jmp_lines = self.emit_goto_jump(target_label, 0, &cur_pad)?;
-                    lines.extend(jmp_lines);
-                }
+            let emitted = match &items[idx].1 {
+                CompoundItem::None => Vec::new(),
+                CompoundItem::UncondJump(target_label) => self.emit_goto_jump(target_label, 0)?,
                 CompoundItem::IfCondJump { cond, negate, else_stmt, target_label } => {
                     let cond_rust = self.translate_bool_expr(*cond)?;
                     let test_expr = if *negate { format!("!({cond_rust})") } else { cond_rust };
-                    lines.push(format!(
-                        "{cur_pad}{}{}",
-                        crate::diag::CPP_LINE_MARKER,
-                        cond.extent().start_line
-                    ));
-                    lines.push(format!("{cur_pad}if {test_expr} {{"));
+                    let mut then_body = Vec::new();
                     if let Some(el) = else_stmt {
-                        let el_lines = self.translate_scoped_branch(*el, cur_indent + 1)?;
-                        lines.extend(el_lines);
+                        then_body.extend(self.translate_scoped_branch(*el)?);
                     }
-                    let jmp_lines = self.emit_goto_jump(
-                        target_label,
-                        cond.extent().start_offset,
-                        &format!("{cur_pad}    "),
-                    )?;
-                    lines.extend(jmp_lines);
-                    lines.push(format!("{cur_pad}}}"));
+                    then_body
+                        .extend(self.emit_goto_jump(target_label, cond.extent().start_offset)?);
+                    vec![
+                        RustStmt::LineMarker(cond.extent().start_line),
+                        RustStmt::If { cond: test_expr, then_body, else_body: None },
+                    ]
                 }
                 CompoundItem::Stmt(stmt) => {
-                    let stmt_lines = self.translate_stmt(*stmt, cur_indent)?;
-                    if !stmt_lines.is_empty() {
-                        lines.push(format!(
-                            "{cur_pad}{}{}",
-                            crate::diag::CPP_LINE_MARKER,
-                            stmt.extent().start_line
-                        ));
+                    let stmt_ir = self.translate_stmt(*stmt)?;
+                    let mut out = Vec::new();
+                    if !stmt_ir.is_empty() {
+                        out.push(RustStmt::LineMarker(stmt.extent().start_line));
                     }
-                    lines.extend(stmt_lines);
+                    out.extend(stmt_ir);
+                    out
                 }
+            };
+            match active_stack.last_mut() {
+                Some(cur) => cur.stmts.extend(emitted),
+                None => root_stmts.extend(emitted),
             }
         }
         Ok(())
@@ -1341,12 +1333,11 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
     pub(super) fn translate_scoped_branch(
         &mut self,
         stmt: Cursor<'tu>,
-        indent: usize,
-    ) -> Result<Vec<String>, String> {
+    ) -> Result<Vec<RustStmt>, String> {
         if stmt.kind() == K::COMPOUND_STMT {
-            return self.translate_compound(stmt, indent);
+            return self.translate_compound(stmt);
         }
-        self.with_lexical_scope(|this| this.translate_stmt(stmt, indent))
+        self.with_lexical_scope(|this| this.translate_stmt(stmt))
     }
 
     pub(super) fn find_header_init_semi(&self, stmt: Cursor<'tu>) -> Option<u32> {
@@ -1374,17 +1365,14 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         None
     }
 
-    pub(super) fn translate_stmt(&mut self, stmt: Cursor<'tu>, indent: usize) -> Result<Vec<String>, String> {
-        let pad = "    ".repeat(indent);
+    pub(super) fn translate_stmt(&mut self, stmt: Cursor<'tu>) -> Result<Vec<RustStmt>, String> {
         let k = stmt.kind();
         if k == K::COMPOUND_STMT {
             let outer: HashSet<String> = self.env.keys().cloned().collect();
-            let mut out = vec![format!("{pad}{{")];
-            out.extend(self.translate_compound(stmt, indent + 1)?);
-            out.push(format!("{pad}}}"));
+            let body = self.translate_compound(stmt)?;
             self.env.retain(|u, _| outer.contains(u));
             self.aliased_ref_binding_usrs.retain(|u| outer.contains(u));
-            return Ok(out);
+            return Ok(vec![RustStmt::Block(body)]);
         }
 
         if k == K::NULL_STMT {
@@ -1395,7 +1383,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
             let mut out = Vec::new();
             for c in stmt.children() {
                 if !c.kind().is_attribute() {
-                    out.extend(self.translate_stmt(c, indent)?);
+                    out.extend(self.translate_stmt(c)?);
                 }
             }
             return Ok(out);
@@ -1405,85 +1393,89 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
             if let Some(target) = self.loop_stack.last() {
                 if let Some(ref brk_lbl) = target.break_lbl {
                     if self.goto_targets.contains_key(brk_lbl) {
-                        return self.emit_goto_jump(brk_lbl, stmt.extent().start_offset, &pad);
+                        return self.emit_goto_jump(brk_lbl, stmt.extent().start_offset);
                     }
-                    return Ok(vec![format!("{pad}break '{brk_lbl};")]);
+                    return Ok(vec![RustStmt::Break { label: Some(brk_lbl.clone()) }]);
                 }
             }
-            return Ok(vec![format!("{pad}break;")]);
+            return Ok(vec![RustStmt::Break { label: None }]);
         }
 
         if k == K::CONTINUE_STMT {
             if let Some(target) = self.loop_stack.last() {
                 if let Some(ref cont_lbl) = target.continue_lbl {
                     if self.goto_targets.contains_key(cont_lbl) {
-                        return self.emit_goto_jump(cont_lbl, stmt.extent().start_offset, &pad);
+                        return self.emit_goto_jump(cont_lbl, stmt.extent().start_offset);
                     }
-                    let kw = if target.continue_uses_break { "break" } else { "continue" };
-                    return Ok(vec![format!("{pad}{kw} '{cont_lbl};")]);
+                    let label = Some(cont_lbl.clone());
+                    return Ok(vec![if target.continue_uses_break {
+                        RustStmt::Break { label }
+                    } else {
+                        RustStmt::Continue { label }
+                    }]);
                 }
             }
-            return Ok(vec![format!("{pad}continue;")]);
+            return Ok(vec![RustStmt::Continue { label: None }]);
         }
 
         if k == K::GOTO_STMT {
             let Some(lbl) = self.goto_target_label(stmt) else {
                 return Err(format!("Unresolved GOTO_STMT at line {}", stmt.location().line));
             };
-            return self.emit_goto_jump(&lbl, stmt.extent().start_offset, &pad);
+            return self.emit_goto_jump(&lbl, stmt.extent().start_offset);
         }
 
         if matches!(k, K::LABEL_STMT | K::CASE_STMT | K::DEFAULT_STMT) {
             let Some(sub) = stmt.children().last().copied() else {
                 return Ok(Vec::new());
             };
-            return self.translate_stmt(sub, indent);
+            return self.translate_stmt(sub);
         }
 
         if k == K::VAR_DECL {
-            return self.translate_var_decl(stmt, indent);
+            return self.translate_var_decl(stmt);
         }
 
         if k == K::RETURN_STMT {
-            return self.translate_return_stmt(stmt, &pad);
+            return self.translate_return_stmt(stmt);
         }
 
         if k == K::IF_STMT {
-            return self.translate_if_stmt(stmt, indent, &pad);
+            return self.translate_if_stmt(stmt);
         }
 
         if k == K::WHILE_STMT {
-            return self.translate_while_stmt(stmt, indent, &pad);
+            return self.translate_while_stmt(stmt);
         }
 
         if k == K::DO_STMT {
-            return self.translate_do_stmt(stmt, indent, &pad);
+            return self.translate_do_stmt(stmt);
         }
 
         if k == K::FOR_STMT {
-            return self.translate_for_stmt(stmt, indent, &pad);
+            return self.translate_for_stmt(stmt);
         }
 
         if k == K::CXX_FOR_RANGE_STMT {
-            return self.translate_for_range_stmt(stmt, indent);
+            return self.translate_for_range_stmt(stmt);
         }
 
         if k == K::DECL_STMT {
-            return self.translate_decl_stmt(stmt, indent);
+            return self.translate_decl_stmt(stmt);
         }
 
         if is_check_switch(stmt) {
             if let Ok(cond_node) = extract_check_condition(stmt) {
                 let cond_rust = self.translate_bool_expr(cond_node)?;
-                return Ok(vec![format!("{pad}assert!({cond_rust});")]);
+                return Ok(vec![RustStmt::Assert(cond_rust)]);
             }
             let void_ti = TypeInfo::void();
             let r_expr = self.emit_value_thunk(stmt, &void_ti)?;
-            return Ok(vec![format!("{pad}{r_expr};")]);
+            return Ok(vec![RustStmt::Expr(r_expr)]);
         }
 
         if k == K::SWITCH_STMT {
-            return self.translate_switch_stmt(stmt, indent, &pad);
+            return self.translate_switch_stmt(stmt);
         }
 
         if matches!(
@@ -1492,7 +1484,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         ) {
             let void_ti = TypeInfo::void();
             let r_expr = self.emit_value_thunk(stmt, &void_ti)?;
-            return Ok(vec![format!("{pad}{r_expr};")]);
+            return Ok(vec![RustStmt::Expr(r_expr)]);
         }
 
         if k == K::PAREN_EXPR
@@ -1501,12 +1493,12 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         {
             let ch = expr_children(stmt);
             if ch.len() == 1 {
-                return self.translate_stmt(ch[0], indent);
+                return self.translate_stmt(ch[0]);
             }
         }
 
         if k == K::STMT_EXPR && self.stmt_expr_needs_block_lowering(stmt) {
-            return self.translate_stmt_expr_stmt(stmt, indent);
+            return self.translate_stmt_expr_stmt(stmt);
         }
 
         if matches!(
@@ -1542,7 +1534,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                 | K::STMT_EXPR
                 | K::DECL_REF_EXPR
         ) {
-            return self.translate_expr_stmt(stmt, &pad);
+            return self.translate_expr_stmt(stmt);
         }
 
         Err(format!("Unsupported statement kind: {:?} at line {}", k, stmt.location().line))
@@ -1551,15 +1543,14 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
     fn translate_return_stmt(
         &mut self,
         stmt: Cursor<'tu>,
-        pad: &str,
-    ) -> Result<Vec<String>, String> {
+    ) -> Result<Vec<RustStmt>, String> {
         let ch = stmt.children();
         let Some(&expr) = ch.first() else {
-            return Ok(vec![format!("{pad}return;")]);
+            return Ok(vec![RustStmt::Return(None)]);
         };
         if self.sig.ret_info.category == TypeCategory::Record {
             let call_rust = self.emit_record_out_thunk(expr, "__oxid_out")?;
-            return Ok(vec![format!("{pad}{call_rust};"), format!("{pad}return;")]);
+            return Ok(vec![RustStmt::Expr(call_rust), RustStmt::Return(None)]);
         }
         let e_clean = analyzer::strip_implicit(expr);
         let next_ctx = if matches!(
@@ -1724,15 +1715,13 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                 Ok(r)
             }
         })?;
-        Ok(vec![format!("{pad}return {r_expr};")])
+        Ok(vec![RustStmt::Return(Some(r_expr))])
     }
 
     fn translate_if_stmt(
         &mut self,
         stmt: Cursor<'tu>,
-        indent: usize,
-        pad: &str,
-    ) -> Result<Vec<String>, String> {
+    ) -> Result<Vec<RustStmt>, String> {
         let ch = stmt.children();
         if ch.len() < 2 {
             return Err("Malformed IF_STMT".to_string());
@@ -1745,9 +1734,9 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                 || init_semi.is_some_and(|so| ch[0].extent().start_offset < so));
         if has_init || ch[0].kind() == K::VAR_DECL {
             return self.with_lexical_scope(|this| {
-                let mut out = vec![format!("{pad}{{")];
+                let mut block = Vec::new();
                 let rest = if has_init {
-                    out.extend(this.translate_stmt(ch[0], indent + 1)?);
+                    block.extend(this.translate_stmt(ch[0])?);
                     &ch[1..]
                 } else {
                     &ch[..]
@@ -1762,7 +1751,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                     if rest.len() < 3 {
                         return Err("Malformed IF_STMT condition decl".to_string());
                     }
-                    out.extend(this.translate_var_decl(rest[0], indent + 1)?);
+                    block.extend(this.translate_var_decl(rest[0])?);
                     let b = this
                         .env
                         .get(&rest[0].usr())
@@ -1775,61 +1764,47 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                 } else {
                     (this.translate_bool_expr(rest[0])?, &rest[1..])
                 };
-                let then_lines = this.translate_scoped_branch(branches[0], indent + 2)?;
-                let else_lines = if branches.len() >= 2 {
-                    Some(this.translate_scoped_branch(branches[1], indent + 2)?)
+                let then_body = this.translate_scoped_branch(branches[0])?;
+                let else_body = if branches.len() >= 2 {
+                    Some(this.translate_scoped_branch(branches[1])?)
                 } else {
                     None
                 };
-                out.push(format!("{pad}    if {cond_rust} {{"));
-                out.extend(then_lines);
-                if let Some(el) = else_lines {
-                    out.push(format!("{pad}    }} else {{"));
-                    out.extend(el);
-                }
-                out.push(format!("{pad}    }}"));
-                out.push(format!("{pad}}}"));
-                Ok(out)
+                block.push(RustStmt::If { cond: cond_rust, then_body, else_body });
+                Ok(vec![RustStmt::Block(block)])
             });
         }
         let cond_rust = self.translate_bool_expr(ch[0])?;
-        let then_lines = self.translate_scoped_branch(ch[1], indent + 1)?;
-        let mut out = vec![format!("{pad}if {cond_rust} {{")];
-        out.extend(then_lines);
-        if ch.len() >= 3 {
-            let else_lines = self.translate_scoped_branch(ch[2], indent + 1)?;
-            out.push(format!("{pad}}} else {{"));
-            out.extend(else_lines);
-        }
-        out.push(format!("{pad}}}"));
-        Ok(out)
+        let then_body = self.translate_scoped_branch(ch[1])?;
+        let else_body = if ch.len() >= 3 {
+            Some(self.translate_scoped_branch(ch[2])?)
+        } else {
+            None
+        };
+        Ok(vec![RustStmt::If { cond: cond_rust, then_body, else_body }])
     }
 
     fn translate_while_stmt(
         &mut self,
         stmt: Cursor<'tu>,
-        indent: usize,
-        pad: &str,
-    ) -> Result<Vec<String>, String> {
+    ) -> Result<Vec<RustStmt>, String> {
         let ch = stmt.children();
         if ch.len() < 2 {
             return Err("Malformed WHILE_STMT".to_string());
         }
         let lp_lbl = self.needs_loop_label(stmt).then(|| self.alloc_loop_label());
-        let lp_pfx = lp_lbl.as_ref().map(|l| format!("'{l}: ")).unwrap_or_default();
         if ch[0].kind() == K::VAR_DECL {
             if ch.len() < 3 {
                 return Err("Malformed WHILE_STMT condition decl".to_string());
             }
             let target = LoopTarget {
                 break_lbl: lp_lbl.clone(),
-                continue_lbl: lp_lbl,
+                continue_lbl: lp_lbl.clone(),
                 continue_uses_break: false,
             };
             return self.with_lexical_scope(|this| {
                 this.with_loop_target(target, |this| {
-                    let mut out = vec![format!("{pad}{lp_pfx}loop {{")];
-                    out.extend(this.translate_var_decl(ch[0], indent + 1)?);
+                    let mut body = this.translate_var_decl(ch[0])?;
                     let b = this
                         .env
                         .get(&ch[0].usr())
@@ -1838,64 +1813,56 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                     let cond_rust = this
                         .cond_var_bool_expr(ch[0], &b)
                         .or_else(|_| this.translate_bool_expr(ch[1]))?;
-                    out.push(format!("{pad}    if !({cond_rust}) {{ break; }}"));
-                    let body_lines = this.translate_scoped_branch(ch[2], indent + 1)?;
-                    out.extend(body_lines);
-                    out.push(format!("{pad}}}"));
-                    Ok(out)
+                    body.push(RustStmt::InlineIf {
+                        cond: format!("!({cond_rust})"),
+                        body: vec![RustStmt::Break { label: None }],
+                    });
+                    body.extend(this.translate_scoped_branch(ch[2])?);
+                    Ok(vec![RustStmt::Loop { label: lp_lbl, body }])
                 })
             });
         }
         let cond_rust = self.translate_bool_expr(ch[0])?;
-        let body_lines = self.with_loop_target(
+        let body = self.with_loop_target(
             LoopTarget {
                 break_lbl: lp_lbl.clone(),
-                continue_lbl: lp_lbl,
+                continue_lbl: lp_lbl.clone(),
                 continue_uses_break: false,
             },
-            |this| this.translate_scoped_branch(ch[1], indent + 1),
+            |this| this.translate_scoped_branch(ch[1]),
         )?;
-        let mut out = vec![format!("{pad}{lp_pfx}while {cond_rust} {{")];
-        out.extend(body_lines);
-        out.push(format!("{pad}}}"));
-        Ok(out)
+        Ok(vec![RustStmt::While { label: lp_lbl, cond: cond_rust, body }])
     }
 
     fn translate_do_stmt(
         &mut self,
         stmt: Cursor<'tu>,
-        indent: usize,
-        pad: &str,
-    ) -> Result<Vec<String>, String> {
+    ) -> Result<Vec<RustStmt>, String> {
         let ch = stmt.children();
         if ch.len() < 2 {
             return Err("Malformed DO_STMT".to_string());
         }
         let lp_lbl = self.needs_loop_label(stmt).then(|| self.alloc_loop_label());
-        let lp_pfx = lp_lbl.as_ref().map(|l| format!("'{l}: ")).unwrap_or_default();
         let wrap_body = Self::has_unscoped_continue(ch[0]);
         let body_lbl = wrap_body.then(|| self.alloc_loop_label());
-        let body_indent = if wrap_body { indent + 2 } else { indent + 1 };
-        let body_lines = self.with_loop_target(
+        let inner_body = self.with_loop_target(
             LoopTarget {
                 break_lbl: lp_lbl.clone(),
-                continue_lbl: if wrap_body { body_lbl.clone() } else { lp_lbl },
+                continue_lbl: if wrap_body { body_lbl.clone() } else { lp_lbl.clone() },
                 continue_uses_break: wrap_body,
             },
-            |this| this.translate_scoped_branch(ch[0], body_indent),
+            |this| this.translate_scoped_branch(ch[0]),
         )?;
         let cond_rust = self.translate_bool_expr(ch[1])?;
-        let mut out = vec![format!("{pad}{lp_pfx}loop {{")];
-        if let Some(ref bl) = body_lbl {
-            out.push(format!("{pad}    '{bl}: {{"));
-            out.extend(body_lines);
-            out.push(format!("{pad}    }}"));
-        } else {
-            out.extend(body_lines);
-        }
-        out.push(format!("{pad}    if !({cond_rust}) {{ break; }}"));
-        out.push(format!("{pad}}}"));
-        Ok(out)
+        let mut body = match body_lbl {
+            Some(bl) => vec![RustStmt::LabeledBlock { label: bl, body: inner_body }],
+            None => inner_body,
+        };
+        body.push(RustStmt::InlineIf {
+            cond: format!("!({cond_rust})"),
+            body: vec![RustStmt::Break { label: None }],
+        });
+        Ok(vec![RustStmt::Loop { label: lp_lbl, body }])
     }
 
     /// libclang omits an absent init, condition or increment from `FOR_STMT`
@@ -1981,9 +1948,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
     fn translate_for_stmt(
         &mut self,
         stmt: Cursor<'tu>,
-        indent: usize,
-        pad: &str,
-    ) -> Result<Vec<String>, String> {
+    ) -> Result<Vec<RustStmt>, String> {
         let ch = stmt.children();
         let Some((&body, parts)) = ch.split_last() else {
             return Err("Malformed FOR_STMT".to_string());
@@ -1991,17 +1956,16 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         let (init, cond_decl, cond, inc) = self.parse_for_header(stmt, parts);
         // The init declaration's scope ends with the loop.
         self.with_lexical_scope(|this| {
-            let mut out = vec![format!("{pad}{{")];
+            let mut block = Vec::new();
             if let Some(init) = init {
-                out.extend(this.translate_stmt(init, indent + 1)?);
+                block.extend(this.translate_stmt(init)?);
             }
             let single_pass_inc = inc.is_some_and(|i| this.is_single_pass_for_inc_goto(i, body));
             let lp_lbl = (single_pass_inc || this.needs_loop_label(stmt))
                 .then(|| this.alloc_loop_label());
-            let lp_pfx = lp_lbl.as_ref().map(|l| format!("'{l}: ")).unwrap_or_default();
-            let mut cond_decl_lines = Vec::new();
+            let mut cond_decl_stmts = Vec::new();
             if let Some(cd) = cond_decl {
-                cond_decl_lines.extend(this.translate_var_decl(cd, indent + 2)?);
+                cond_decl_stmts.extend(this.translate_var_decl(cd)?);
                 let b = this
                     .env
                     .get(&cd.usr())
@@ -2012,23 +1976,25 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                     .or_else(|_| {
                         cond.map_or(Err("no cond".to_string()), |c| this.translate_bool_expr(c))
                     })?;
-                cond_decl_lines.push(format!("{pad}        if !({cond_rust}) {{ break; }}"));
+                cond_decl_stmts.push(RustStmt::InlineIf {
+                    cond: format!("!({cond_rust})"),
+                    body: vec![RustStmt::Break { label: None }],
+                });
             }
             // `loop` rather than `while true`: rustc knows the former
             // never completes, so a body that only returns typechecks.
-            let head = if cond_decl.is_some() {
-                format!("{lp_pfx}loop")
+            let while_cond = if cond_decl.is_some() {
+                None
             } else {
                 match cond {
-                    Some(c) => format!("{lp_pfx}while {}", this.translate_bool_expr(c)?),
-                    None => format!("{lp_pfx}loop"),
+                    Some(c) => Some(this.translate_bool_expr(c)?),
+                    None => None,
                 }
             };
             let wrap_body =
                 !single_pass_inc && inc.is_some() && Self::has_unscoped_continue(body);
             let body_lbl = wrap_body.then(|| this.alloc_loop_label());
-            let body_indent = if wrap_body { indent + 3 } else { indent + 2 };
-            let body_lines = this.with_loop_target(
+            let inner_body = this.with_loop_target(
                 LoopTarget {
                     break_lbl: lp_lbl.clone(),
                     continue_lbl: if wrap_body { body_lbl.clone() } else { lp_lbl.clone() },
@@ -2036,42 +2002,39 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                 },
                 |this| {
                     if body.kind() == K::COMPOUND_STMT {
-                        this.translate_compound(body, body_indent)
+                        this.translate_compound(body)
                     } else {
-                        this.translate_stmt(body, body_indent)
+                        this.translate_stmt(body)
                     }
                 },
             )?;
-            let inc_lines = if single_pass_inc {
-                let lbl = lp_lbl.as_deref().unwrap_or("");
-                vec![format!("{pad}        break '{lbl};")]
+            let inc_stmts = if single_pass_inc {
+                vec![RustStmt::Break { label: lp_lbl.clone() }]
             } else {
                 match inc {
-                    Some(i) => this.translate_stmt(i, indent + 2)?,
+                    Some(i) => this.translate_stmt(i)?,
                     None => Vec::new(),
                 }
             };
-            out.push(format!("{pad}    {head} {{"));
-            out.extend(cond_decl_lines);
-            if let Some(ref bl) = body_lbl {
-                out.push(format!("{pad}        '{bl}: {{"));
-                out.extend(body_lines);
-                out.push(format!("{pad}        }}"));
-            } else {
-                out.extend(body_lines);
+            let mut loop_body = cond_decl_stmts;
+            match body_lbl {
+                Some(bl) => loop_body.push(RustStmt::LabeledBlock { label: bl, body: inner_body }),
+                None => loop_body.extend(inner_body),
             }
-            out.extend(inc_lines);
-            out.push(format!("{pad}    }}"));
-            out.push(format!("{pad}}}"));
-            Ok(out)
+            loop_body.extend(inc_stmts);
+            let loop_stmt = match while_cond {
+                Some(cond) => RustStmt::While { label: lp_lbl, cond, body: loop_body },
+                None => RustStmt::Loop { label: lp_lbl, body: loop_body },
+            };
+            block.push(loop_stmt);
+            Ok(vec![RustStmt::Block(block)])
         })
     }
 
     fn translate_decl_stmt(
         &mut self,
         stmt: Cursor<'tu>,
-        indent: usize,
-    ) -> Result<Vec<String>, String> {
+    ) -> Result<Vec<RustStmt>, String> {
         let mut out = Vec::new();
         for decl in stmt.children() {
             // A type, alias or namespace introduced in the body (the
@@ -2096,14 +2059,14 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
             }
             if decl.kind() == K::UNEXPOSED_DECL {
                 if self.tu.tokens(decl.extent()).iter().any(|t| t.spelling == "[") {
-                    out.extend(self.translate_decomposition_decl(decl, indent)?);
+                    out.extend(self.translate_decomposition_decl(decl)?);
                 }
                 continue;
             }
             if decl.kind() != K::VAR_DECL {
                 return Err(format!("Unsupported decl in DECL_STMT: {:?}", decl.kind()));
             }
-            out.extend(self.translate_var_decl(decl, indent)?);
+            out.extend(self.translate_var_decl(decl)?);
         }
         Ok(out)
     }
@@ -2111,9 +2074,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
     fn translate_switch_stmt(
         &mut self,
         stmt: Cursor<'tu>,
-        indent: usize,
-        pad: &str,
-    ) -> Result<Vec<String>, String> {
+    ) -> Result<Vec<RustStmt>, String> {
         let ch = stmt.children();
         if ch.len() < 2 {
             return Err("Malformed SWITCH_STMT".to_string());
@@ -2152,20 +2113,15 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         let has_init_scope = has_init || !recovered_inits.is_empty();
         self.with_lexical_scope(|this| {
             let mut out = Vec::new();
-            let sw_pad = if has_init_scope {
-                out.push(format!("{pad}{{"));
+            if has_init_scope {
                 if has_init {
-                    out.extend(this.translate_stmt(ch[0], indent + 1)?);
+                    out.extend(this.translate_stmt(ch[0])?);
                 } else {
                     for init_v in &recovered_inits {
-                        out.extend(this.translate_var_decl(*init_v, indent + 1)?);
+                        out.extend(this.translate_var_decl(*init_v)?);
                     }
                 }
-                format!("{pad}    ")
-            } else {
-                pad.to_string()
-            };
-            let sw_indent = if has_init_scope { indent + 1 } else { indent };
+            }
             let rest = if has_init { &ch[1..] } else { &ch[..] };
             if rest.len() < 2 {
                 return Err("Malformed SWITCH_STMT after init".to_string());
@@ -2174,7 +2130,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                 if rest.len() < 3 {
                     return Err("Malformed SWITCH_STMT condition decl".to_string());
                 }
-                out.extend(this.translate_var_decl(rest[0], sw_indent)?);
+                out.extend(this.translate_var_decl(rest[0])?);
                 let b = this
                     .env
                     .get(&rest[0].usr())
@@ -2214,49 +2170,58 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                 .last()
                 .map(|t| (t.continue_lbl.clone(), t.continue_uses_break))
                 .unwrap_or((None, false));
-            this.with_loop_target(
+            let sw_body = this.with_loop_target(
                 LoopTarget {
                     break_lbl: Some(sw_lbl.clone()),
                     continue_lbl: prev_cont,
                     continue_uses_break: prev_uses_break,
                 },
-                |this| -> Result<(), String> {
-                    out.push(format!("{sw_pad}'{sw_lbl}: {{"));
+                |this| -> Result<Vec<RustStmt>, String> {
+                    let mut sw_body = Vec::new();
                     for d_stmt in pre_arm_decls {
-                        out.extend(this.translate_stmt(d_stmt, sw_indent + 1)?);
+                        sw_body.extend(this.translate_stmt(d_stmt)?);
                     }
-                    out.push(format!("{sw_pad}    let mut __oxid_sw = ({cond_rust}) as i64;"));
+                    sw_body.push(RustStmt::Let {
+                        pattern: LetPattern::mut_ident("__oxid_sw"),
+                        ty: None,
+                        init: Some(format!("({cond_rust}) as i64")),
+                    });
                     for (arm_idx, arm_stmts) in arms.iter().enumerate() {
-                        out.push(format!("{sw_pad}    if __oxid_sw == {arm_idx}i64 {{"));
+                        let mut arm_body = Vec::new();
                         for &s in arm_stmts {
                             if s.kind() == K::COMPOUND_STMT {
-                                out.push(format!("{sw_pad}        {{"));
-                                out.extend(this.translate_compound(s, sw_indent + 3)?);
-                                out.push(format!("{sw_pad}        }}"));
+                                arm_body.push(RustStmt::Block(this.translate_compound(s)?));
                             } else {
-                                out.extend(this.translate_stmt(s, sw_indent + 2)?);
+                                arm_body.extend(this.translate_stmt(s)?);
                             }
                         }
-                        let next_arm = arm_idx + 1;
-                        out.push(format!("{sw_pad}        __oxid_sw = {next_arm}i64;"));
-                        out.push(format!("{sw_pad}    }}"));
+                        arm_body.push(RustStmt::assign(
+                            "__oxid_sw",
+                            "=",
+                            format!("{}i64", arm_idx + 1),
+                        ));
+                        sw_body.push(RustStmt::If {
+                            cond: format!("__oxid_sw == {arm_idx}i64"),
+                            then_body: arm_body,
+                            else_body: None,
+                        });
                     }
-                    out.push(format!("{sw_pad}}}"));
-                    Ok(())
+                    Ok(sw_body)
                 },
             )?;
+            out.push(RustStmt::LabeledBlock { label: sw_lbl, body: sw_body });
             if has_init_scope {
-                out.push(format!("{pad}}}"));
+                Ok(vec![RustStmt::Block(out)])
+            } else {
+                Ok(out)
             }
-            Ok(out)
         })
     }
 
     fn try_translate_local_assign_stmt(
         &mut self,
         stmt: Cursor<'tu>,
-        pad: &str,
-    ) -> Result<Option<Vec<String>>, String> {
+    ) -> Result<Option<Vec<RustStmt>>, String> {
         let ch = stmt.children();
         if ch.len() != 2 {
             return Ok(None);
@@ -2294,12 +2259,13 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         if b.type_info.category == TypeCategory::Bool && op != "=" {
             let r_bool = self.translate_bool_expr(rhs)?;
             if matches!(op.as_str(), "|=" | "&=" | "^=") {
-                return Ok(Some(vec![format!("{pad}{} {op} {r_bool};", b.rust_name)]));
+                return Ok(Some(vec![RustStmt::assign(b.rust_name, op, r_bool)]));
             }
             let bin_op = &op[..op.len() - 1];
-            return Ok(Some(vec![format!(
-                "{pad}{} = (({} as i64) {bin_op} ({r_bool} as i64)) != 0;",
-                b.rust_name, b.rust_name
+            return Ok(Some(vec![RustStmt::assign(
+                b.rust_name.clone(),
+                "=",
+                format!("(({} as i64) {bin_op} ({r_bool} as i64)) != 0", b.rust_name),
             )]));
         }
         let next_ctx = if is_ptr_var && self.expr_borrows_this_or_local(rhs) {
@@ -2332,20 +2298,23 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
             ) {
                 let bin_op = &op[..op.len() - 1];
                 if rhs_cat == TypeCategory::Float && matches!(bin_op, "+" | "-" | "*" | "/" | "%") {
-                    return Ok(Some(vec![format!(
-                        "{pad}{} = (({} as f64) {bin_op} ({r_rhs} as f64)) as {lhs_ty};",
-                        b.rust_name, b.rust_name
+                    return Ok(Some(vec![RustStmt::assign(
+                        b.rust_name.clone(),
+                        "=",
+                        format!("(({} as f64) {bin_op} ({r_rhs} as f64)) as {lhs_ty}", b.rust_name),
                     )]));
                 }
                 if matches!(op.as_str(), "<<=" | ">>=") {
-                    return Ok(Some(vec![format!(
-                        "{pad}{} {op} ({r_rhs}) as u32;",
-                        b.rust_name
+                    return Ok(Some(vec![RustStmt::assign(
+                        b.rust_name,
+                        op,
+                        format!("({r_rhs}) as u32"),
                     )]));
                 }
-                return Ok(Some(vec![format!(
-                    "{pad}{} {op} ({r_rhs}) as {lhs_ty};",
-                    b.rust_name
+                return Ok(Some(vec![RustStmt::assign(
+                    b.rust_name,
+                    op,
+                    format!("({r_rhs}) as {lhs_ty}"),
                 )]));
             }
             if b.type_info.category == TypeCategory::Float {
@@ -2354,9 +2323,10 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                 } else {
                     format!("({r_rhs})")
                 };
-                return Ok(Some(vec![format!(
-                    "{pad}{} {op} {cast_src} as {lhs_ty};",
-                    b.rust_name
+                return Ok(Some(vec![RustStmt::assign(
+                    b.rust_name,
+                    op,
+                    format!("{cast_src} as {lhs_ty}"),
                 )]));
             }
         }
@@ -2391,18 +2361,17 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                 }
             }
         }
-        Ok(Some(vec![format!("{pad}{} {op} {r_rhs};", b.rust_name)]))
+        Ok(Some(vec![RustStmt::assign(b.rust_name, op, r_rhs)]))
     }
 
     fn translate_expr_stmt(
         &mut self,
         stmt: Cursor<'tu>,
-        pad: &str,
-    ) -> Result<Vec<String>, String> {
+    ) -> Result<Vec<RustStmt>, String> {
         let k = stmt.kind();
         if matches!(k, K::BINARY_OPERATOR | K::COMPOUND_ASSIGN_OPERATOR) {
-            if let Some(lines) = self.try_translate_local_assign_stmt(stmt, pad)? {
-                return Ok(lines);
+            if let Some(stmts) = self.try_translate_local_assign_stmt(stmt)? {
+                return Ok(stmts);
             }
         }
         let stmt_ti = classify_type(stmt.ty()).unwrap_or_else(|_| TypeInfo::void());
@@ -2434,18 +2403,16 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         {
             let void_ti = TypeInfo::void();
             let r_expr = self.emit_value_thunk(stmt, &void_ti)?;
-            return Ok(vec![format!("{pad}{r_expr};")]);
+            return Ok(vec![RustStmt::Expr(r_expr)]);
         }
         let r_expr = self.translate_expr(stmt)?;
-        Ok(vec![format!("{pad}{r_expr};")])
+        Ok(vec![RustStmt::Expr(r_expr)])
     }
 
     pub(super) fn translate_var_decl(
         &mut self,
         decl: Cursor<'tu>,
-        indent: usize,
-    ) -> Result<Vec<String>, String> {
-        let pad = "    ".repeat(indent);
+    ) -> Result<Vec<RustStmt>, String> {
         let mut out = Vec::new();
         if decl.is_thread_local() {
             let mentions_local = decl.walk().into_iter().any(|n| {
@@ -2457,7 +2424,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
             if mentions_local {
                 let void_ti = TypeInfo::void();
                 let init_call = self.emit_value_thunk(decl, &void_ti)?;
-                out.push(format!("{pad}{init_call};"));
+                out.push(RustStmt::Expr(init_call));
             }
             return Ok(out);
         }
@@ -2478,7 +2445,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
             if mentions_local {
                 let void_ti = TypeInfo::void();
                 let init_call = self.emit_value_thunk(decl, &void_ti)?;
-                out.push(format!("{pad}{init_call};"));
+                out.push(RustStmt::Expr(init_call));
             }
             if !analyzer::is_safe_static_var(decl) {
                 let has_ref = self.fn_cursor.walk().into_iter().any(|n| {
@@ -2497,7 +2464,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                     match analyzer::decide_lazy_lock_sync(inner_ty, mentions_local, false) {
                         analyzer::StaticSyncCheck::Sync => {}
                         analyzer::StaticSyncCheck::NotSync => {
-                            out.push(format!("{pad}require_sync_value::<*mut ()>();"));
+                            out.push(RustStmt::Expr("require_sync_value::<*mut ()>()".to_string()));
                         }
                         analyzer::StaticSyncCheck::Undecided => {
                             return Err(format!("unverified_sync_static:{}", decl.spelling()));
@@ -2587,20 +2554,32 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                 }
             }
             let drop_guard_name = format!("_drop_guard_{v_name}_{slot_idx}");
+            let pair_ty = RustType::Tuple {
+                elems: vec![
+                    RustType::cpp_slot_drop_guard(Lifetime::Elided, v_ti.nominal_ty.clone()),
+                    v_ti.rust_type(Lifetime::Elided),
+                ],
+                trailing_comma: false,
+            };
             if self.hoisted_vars.contains(&u) {
-                out.push(format!(
-                    "{pad}let ({drop_guard_name}, __hoisted_tmp_{v_name}): (CppSlotDropGuard<'_, {}>, {}) = {init_call};",
-                    v_ti.nominal_ty,
-                    v_ti.rust_type_elided()
+                let tmp_name = format!("__hoisted_tmp_{v_name}");
+                out.push(RustStmt::Let {
+                    pattern: LetPattern::pair((false, drop_guard_name.clone()), (false, tmp_name.clone())),
+                    ty: Some(pair_ty),
+                    init: Some(init_call),
+                });
+                out.push(RustStmt::assign(
+                    format!("_hoisted_dg_{v_name}"),
+                    "=",
+                    format!("Some({drop_guard_name})"),
                 ));
-                out.push(format!("{pad}_hoisted_dg_{v_name} = Some({drop_guard_name});"));
-                out.push(format!("{pad}{v_name} = __hoisted_tmp_{v_name};"));
+                out.push(RustStmt::assign(v_name.clone(), "=", tmp_name));
             } else {
-                out.push(format!(
-                    "{pad}let ({drop_guard_name}, mut {v_name}): (CppSlotDropGuard<'_, {}>, {}) = {init_call};",
-                    v_ti.nominal_ty,
-                    v_ti.rust_type_elided()
-                ));
+                out.push(RustStmt::Let {
+                    pattern: LetPattern::pair((false, drop_guard_name), (true, v_name.clone())),
+                    ty: Some(pair_ty),
+                    init: Some(init_call),
+                });
             }
         } else {
             let decl_ext = decl.extent();
@@ -2847,12 +2826,13 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                 self.emit_value_thunk(decl, &v_ti)?
             };
             if self.hoisted_vars.contains(&u) {
-                out.push(format!("{pad}{v_name} = {r_init};"));
+                out.push(RustStmt::assign(v_name.clone(), "=", r_init));
             } else {
-                out.push(format!(
-                    "{pad}let mut {v_name}: {} = {r_init};",
-                    v_ti.rust_type_elided()
-                ));
+                out.push(RustStmt::Let {
+                    pattern: LetPattern::mut_ident(v_name.clone()),
+                    ty: Some(v_ti.rust_type(Lifetime::Elided)),
+                    init: Some(r_init),
+                });
             }
         }
         self.env.insert(
@@ -2870,9 +2850,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
     pub(super) fn translate_decomposition_decl(
         &mut self,
         decl: Cursor<'tu>,
-        indent: usize,
-    ) -> Result<Vec<String>, String> {
-        let pad = "    ".repeat(indent);
+    ) -> Result<Vec<RustStmt>, String> {
         let mut bindings = Vec::new();
         let mut inits = Vec::new();
         for c in decl.children() {
@@ -2923,11 +2901,23 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                         is_non_owning,
                     )
                 })?;
-                out.push(format!(
-                    "{pad}let (_drop_guard_decomp_{slot_idx}, mut {decomp_name}): (CppSlotDropGuard<'_, {}>, {}) = {init_call};",
-                    decomp_ti.nominal_ty,
-                    decomp_ti.rust_type_elided()
-                ));
+                out.push(RustStmt::Let {
+                    pattern: LetPattern::pair(
+                        (false, format!("_drop_guard_decomp_{slot_idx}")),
+                        (true, decomp_name.clone()),
+                    ),
+                    ty: Some(RustType::Tuple {
+                        elems: vec![
+                            RustType::cpp_slot_drop_guard(
+                                Lifetime::Elided,
+                                decomp_ti.nominal_ty.clone(),
+                            ),
+                            decomp_ti.rust_type(Lifetime::Elided),
+                        ],
+                        trailing_comma: false,
+                    }),
+                    init: Some(init_call),
+                });
                 let arg_expr = if is_const {
                     format!("{decomp_name}.as_ref()")
                 } else {
@@ -2944,10 +2934,11 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                 let r_init = self.with_eval_ctx(next_ctx, |this| {
                     this.emit_value_thunk(init_node, &decomp_ti)
                 })?;
-                out.push(format!(
-                    "{pad}let mut {decomp_name}: {} = {r_init};",
-                    decomp_ti.rust_type_elided()
-                ));
+                out.push(RustStmt::Let {
+                    pattern: LetPattern::mut_ident(decomp_name.clone()),
+                    ty: Some(decomp_ti.rust_type(Lifetime::Elided)),
+                    init: Some(r_init),
+                });
                 let arg_expr = if is_const {
                     decomp_name.clone()
                 } else {
@@ -2962,15 +2953,14 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
             }
         };
 
-        let proj_line = self.emit_decomposition_projection(
+        let proj_stmt = self.emit_decomposition_projection(
             &proj_arg_expr,
             &decomp_nominal,
             decomp_is_const,
             decomp_by_ref,
             &bindings,
-            indent,
         )?;
-        out.push(proj_line);
+        out.push(proj_stmt);
         Ok(out)
     }
 
@@ -2981,9 +2971,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         decomp_is_const: bool,
         decomp_by_ref: bool,
         bindings: &[Cursor<'tu>],
-        indent: usize,
-    ) -> Result<String, String> {
-        let pad = "    ".repeat(indent);
+    ) -> Result<RustStmt, String> {
         let proj_idx = self.next_thunk_idx();
         let proj_name = format!("__oxid_thunk_{}_{proj_idx}_proj", self.mod_prefix);
         let p0_ty = if decomp_is_const {
@@ -2992,8 +2980,8 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
             RustType::cpp_mut(Lifetime::Param(0), decomp_nominal)
         };
 
-        let mut pat_parts = Vec::new();
-        let mut let_ty_parts = Vec::new();
+        let mut pat_elems = Vec::new();
+        let mut let_tys = Vec::new();
         let mut wrap_ret_tys = Vec::new();
         let mut proj_elems = Vec::new();
 
@@ -3072,8 +3060,8 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                     ));
                 }
             };
-            pat_parts.push(format!("mut {b_name}"));
-            let_ty_parts.push(b_ti.rust_type_elided());
+            pat_elems.push((true, b_name.clone()));
+            let_tys.push(b_ti.rust_type(Lifetime::Elided));
             wrap_ret_tys.push(w_ret);
             proj_elems.push(ProjectionElem { wrapper_ty, callee: sub_fn });
 
@@ -3105,20 +3093,17 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                 elems: proj_elems,
             },
         });
-        Ok(format!(
-            "{pad}let ({},): ({},) = super::{}_ffi::call_{proj_name}({proj_arg_expr});",
-            pat_parts.join(", "),
-            let_ty_parts.join(", "),
-            self.module_name
-        ))
+        Ok(RustStmt::Let {
+            pattern: LetPattern::Tuple { elems: pat_elems, trailing_comma: true },
+            ty: Some(RustType::Tuple { elems: let_tys, trailing_comma: true }),
+            init: Some(format!("super::{}_ffi::call_{proj_name}({proj_arg_expr})", self.module_name)),
+        })
     }
 
     pub(super) fn translate_for_range_stmt(
         &mut self,
         stmt: Cursor<'tu>,
-        indent: usize,
-    ) -> Result<Vec<String>, String> {
-        let pad = "    ".repeat(indent);
+    ) -> Result<Vec<RustStmt>, String> {
         let ch = stmt.children();
         let Some((&body_stmt, prefix)) = ch.split_last() else {
             return Err("Malformed CXX_FOR_RANGE_STMT".to_string());
@@ -3201,7 +3186,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
             || analyzer::type_has_attr(range_expr.ty(), "rust::snapshot_iter");
 
         let saved_borrowed = self.borrowed_source_rust_names.clone();
-        let mut pre_loop_lines = Vec::new();
+        let mut pre_loop_stmts = Vec::new();
         let hoisted_range_nom = if !is_simple_lvalue {
             let range_is_lval = synth_range_var.map_or_else(
                 || {
@@ -3242,9 +3227,11 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                 let r_range = self.with_eval_ctx(next_ctx, |this| {
                     this.emit_value_thunk(range_expr, &ref_ti)
                 })?;
-                pre_loop_lines.push(format!(
-                    "{pad}    let __oxid_range_borrow: CppRef<'_, {range_nom}> = {r_range};"
-                ));
+                pre_loop_stmts.push(RustStmt::Let {
+                    pattern: LetPattern::ident("__oxid_range_borrow"),
+                    ty: Some(RustType::cpp_ref(Lifetime::Elided, range_nom.clone())),
+                    init: Some(r_range),
+                });
                 Some(range_nom)
             } else {
                 let mut range_ti = classify_type(raw_range_ty)?;
@@ -3267,9 +3254,11 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                     } else {
                         ".as_const()"
                     };
-                    pre_loop_lines.push(format!(
-                        "{pad}    let __oxid_range_borrow: CppRef<'_, {ptr_nom}> = ({r_range}){as_const_op};"
-                    ));
+                    pre_loop_stmts.push(RustStmt::Let {
+                        pattern: LetPattern::ident("__oxid_range_borrow"),
+                        ty: Some(RustType::cpp_ref(Lifetime::Elided, ptr_nom.clone())),
+                        init: Some(format!("({r_range}){as_const_op}")),
+                    });
                     Some(ptr_nom)
                 } else {
                     let is_non_owning_range = analyzer::is_non_owning_type(raw_range_ty);
@@ -3295,12 +3284,25 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                             is_non_owning_range && !is_snapshot_iter,
                         )
                     })?;
-                    pre_loop_lines.push(format!(
-                        "{pad}    let (_drop_guard_range_{r_slot_idx}, __oxid_range_rec): (CppSlotDropGuard<'_, {range_nom}>, CppScopedRecord<'_, {range_nom}>) = {init_call};"
-                    ));
-                    pre_loop_lines.push(format!(
-                        "{pad}    let __oxid_range_borrow: CppRef<'_, {range_nom}> = __oxid_range_rec.as_ref();"
-                    ));
+                    pre_loop_stmts.push(RustStmt::Let {
+                        pattern: LetPattern::pair(
+                            (false, format!("_drop_guard_range_{r_slot_idx}")),
+                            (false, "__oxid_range_rec"),
+                        ),
+                        ty: Some(RustType::Tuple {
+                            elems: vec![
+                                RustType::cpp_slot_drop_guard(Lifetime::Elided, range_nom.clone()),
+                                RustType::cpp_scoped_record(Lifetime::Elided, range_nom.clone()),
+                            ],
+                            trailing_comma: false,
+                        }),
+                        init: Some(init_call),
+                    });
+                    pre_loop_stmts.push(RustStmt::Let {
+                        pattern: LetPattern::ident("__oxid_range_borrow"),
+                        ty: Some(RustType::cpp_ref(Lifetime::Elided, range_nom.clone())),
+                        init: Some("__oxid_range_rec.as_ref()".to_string()),
+                    });
                     Some(range_nom)
                 }
             }
@@ -3323,7 +3325,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         // The element binding's scope is the loop: a later statement must
         // not see it as a live local of its type (the same-type alias
         // arguments of a thunk would name it).
-        let (decomp_proj_line, lp_pfx, body_lines) = self.with_lexical_scope(|this| {
+        let (decomp_proj_stmt, lp_lbl, body_stmts) = self.with_lexical_scope(|this| {
             let var_usr = loop_var.usr();
             if !var_usr.is_empty() {
                 this.env.insert(
@@ -3337,7 +3339,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                 );
             }
 
-            let mut decomp_proj_line = None;
+            let mut decomp_proj_stmt = None;
             if loop_var.kind() == K::UNEXPOSED_DECL {
                 let mut bindings = Vec::new();
                 for b_decl in loop_var.children() {
@@ -3365,64 +3367,75 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                         TypeCategory::MutRef => format!("{var_name}.reborrow()"),
                         _ => var_name.clone(),
                     };
-                    decomp_proj_line = Some(this.emit_decomposition_projection(
+                    decomp_proj_stmt = Some(this.emit_decomposition_projection(
                         &proj_arg,
                         &var_ti.nominal_ty,
                         lv_is_const,
                         lv_by_ref,
                         &bindings,
-                        indent + 2,
                     )?);
                 }
             }
 
             let lp_lbl = this.needs_loop_label(stmt).then(|| this.alloc_loop_label());
-            let lp_pfx = lp_lbl
-                .as_ref()
-                .map(|l| format!("'{l}: "))
-                .unwrap_or_default();
-            let body_lines = this.with_loop_target(
+            let body_stmts = this.with_loop_target(
                 LoopTarget {
                     break_lbl: lp_lbl.clone(),
-                    continue_lbl: lp_lbl,
+                    continue_lbl: lp_lbl.clone(),
                     continue_uses_break: false,
                 },
-                |this| this.translate_scoped_branch(body_stmt, indent + 2),
+                |this| this.translate_scoped_branch(body_stmt),
             );
             this.borrowed_source_rust_names = saved_borrowed;
-            Ok::<_, String>((decomp_proj_line, lp_pfx, body_lines?))
+            Ok::<_, String>((decomp_proj_stmt, lp_lbl, body_stmts?))
         })?;
 
-        let mut out = vec![format!("{pad}{{")];
-        out.extend(pre_loop_lines);
-        if let Some(ref rb_init) = range_borrow_init {
-            out.push(format!("{pad}    {rb_init}"));
+        let mut block = pre_loop_stmts;
+        if let Some(rb_init) = range_borrow_init {
+            block.push(rb_init);
         }
-        out.push(format!("{pad}    let mut __oxid_iter_idx: usize = 0;"));
-        out.push(format!("{pad}    {lp_pfx}while {has_next_call} {{"));
+        block.push(RustStmt::Let {
+            pattern: LetPattern::mut_ident("__oxid_iter_idx"),
+            ty: Some(RustType::usize_ty()),
+            init: Some("0".to_string()),
+        });
+        let mut loop_body = Vec::new();
         if let Some((_, _, slot_idx)) = elem_slot_info {
-            out.push(format!(
-                "{pad}        let (_drop_guard_elem_{slot_idx}, mut {var_name}): (CppSlotDropGuard<'_, {}>, {}) = {get_elem_call};",
-                var_ti.nominal_ty,
-                var_ti.rust_type_elided()
-            ));
+            loop_body.push(RustStmt::Let {
+                pattern: LetPattern::pair(
+                    (false, format!("_drop_guard_elem_{slot_idx}")),
+                    (true, var_name),
+                ),
+                ty: Some(RustType::Tuple {
+                    elems: vec![
+                        RustType::cpp_slot_drop_guard(Lifetime::Elided, var_ti.nominal_ty.clone()),
+                        var_ti.rust_type(Lifetime::Elided),
+                    ],
+                    trailing_comma: false,
+                }),
+                init: Some(get_elem_call),
+            });
         } else {
-            out.push(format!(
-                "{pad}        let mut {var_name}: {} = {get_elem_call};",
-                var_ti.rust_type_elided()
-            ));
+            loop_body.push(RustStmt::Let {
+                pattern: LetPattern::mut_ident(var_name),
+                ty: Some(var_ti.rust_type(Lifetime::Elided)),
+                init: Some(get_elem_call),
+            });
         }
-        if let Some(proj) = decomp_proj_line {
-            out.push(proj);
+        if let Some(proj) = decomp_proj_stmt {
+            loop_body.push(proj);
         }
-        out.push(format!("{pad}        __oxid_iter_idx += 1;"));
-        out.extend(body_lines);
-        out.push(format!("{pad}    }}"));
+        loop_body.push(RustStmt::assign("__oxid_iter_idx", "+=", "1"));
+        loop_body.extend(body_stmts);
+        block.push(RustStmt::While {
+            label: lp_lbl,
+            cond: has_next_call,
+            body: loop_body,
+        });
         if has_range_borrow {
-            out.push(format!("{pad}    keep_alive(__oxid_range_borrow);"));
+            block.push(RustStmt::Expr("keep_alive(__oxid_range_borrow)".to_string()));
         }
-        out.push(format!("{pad}}}"));
-        Ok(out)
+        Ok(vec![RustStmt::Block(block)])
     }
 
     pub(super) fn emit_range_for_thunks(
@@ -3432,7 +3445,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         elem_ti: &TypeInfo,
         elem_slot: Option<(&str, bool)>,
         hold_loop_borrow: bool,
-    ) -> Result<(String, String, Option<String>), String> {
+    ) -> Result<(String, String, Option<RustStmt>), String> {
         let has_idx = self.next_thunk_idx();
         let has_name = format!("__oxid_thunk_{}_{has_idx}_has", self.mod_prefix);
         let get_name = format!("__oxid_thunk_{}_{has_idx}_get", self.mod_prefix);
@@ -3452,10 +3465,14 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                 if self.sig.has_this && first.caller_rust_expr.starts_with("__oxid_this") {
                     if hold_loop_borrow {
                         self.borrowed_source_rust_names.insert("__oxid_this".to_string());
-                        range_borrow_init = Some(format!(
-                            "let __oxid_range_borrow: CppRef<'_, {}> = __oxid_this.borrow_const();",
-                            self.sig.this_nominal
-                        ));
+                        range_borrow_init = Some(RustStmt::Let {
+                            pattern: LetPattern::ident("__oxid_range_borrow"),
+                            ty: Some(RustType::cpp_ref(
+                                Lifetime::Elided,
+                                self.sig.this_nominal.clone(),
+                            )),
+                            init: Some("__oxid_this.borrow_const()".to_string()),
+                        });
                     }
                     first.wrapper_rust_ty =
                         RustType::cpp_ref(Lifetime::Param(0), self.sig.this_nominal.clone());
@@ -3479,9 +3496,11 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                         ) {
                             let nom = b.type_info.nominal_ty.clone();
                             self.borrowed_source_rust_names.insert(base_var.clone());
-                            range_borrow_init = Some(format!(
-                                "let __oxid_range_borrow: CppRef<'_, {nom}> = {base_var}.borrow_const();"
-                            ));
+                            range_borrow_init = Some(RustStmt::Let {
+                                pattern: LetPattern::ident("__oxid_range_borrow"),
+                                ty: Some(RustType::cpp_ref(Lifetime::Elided, nom.clone())),
+                                init: Some(format!("{base_var}.borrow_const()")),
+                            });
                             first.wrapper_rust_ty = RustType::cpp_ref(Lifetime::Param(0), nom);
                             first.wrapper_to_raw = "p0.raw()".to_string();
                             first.caller_rust_expr = "__oxid_range_borrow".to_string();
