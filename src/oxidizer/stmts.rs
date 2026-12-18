@@ -1389,502 +1389,23 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         }
 
         if k == K::RETURN_STMT {
-            let ch = stmt.children();
-            let Some(&expr) = ch.first() else {
-                return Ok(vec![format!("{pad}return;")]);
-            };
-            if self.sig.ret_info.category == TypeCategory::Record {
-                let call_rust = self.emit_record_out_thunk(expr, "__oxid_out")?;
-                return Ok(vec![format!("{pad}{call_rust};"), format!("{pad}return;")]);
-            }
-            let e_clean = analyzer::strip_implicit(expr);
-            let next_ctx = if matches!(
-                self.sig.ret_info.category,
-                TypeCategory::Ptr | TypeCategory::ConstRef | TypeCategory::MutRef
-            ) && !crate::kernel::is_independent_ptr_load(expr)
-            {
-                self.eval_ctx.with_return_expr(true)
-            } else {
-                self.eval_ctx
-            };
-            let r_expr = self.with_eval_ctx(next_ctx, |this| {
-                if matches!(
-                    this.sig.ret_info.category,
-                    TypeCategory::ConstRef | TypeCategory::MutRef
-                ) {
-                    if this.sig.ret_info.pointee_ty.is_empty() {
-                        if matches!(
-                            e_clean.kind(),
-                            K::CXX_NULL_PTR_LITERAL_EXPR | K::GNU_NULL_EXPR
-                        ) {
-                            Ok(format!("CppMut::<{}>::null()", this.sig.ret_info.nominal_ty))
-                        } else if e_clean.kind() == K::DECL_REF_EXPR
-                            && e_clean
-                                .referenced()
-                                .and_then(|rc| this.env.get(&rc.usr()))
-                                .is_some_and(|b| b.type_info.category == TypeCategory::MutRef)
-                        {
-                            let r = this.translate_expr(expr)?;
-                            if r.ends_with(".into_mut()") || r.ends_with(".reborrow()") {
-                                Ok(r)
-                            } else {
-                                Ok(format!("{r}.into_mut()"))
-                            }
-                        } else if this.is_direct_oxidized_call(e_clean) {
-                            let r = this.translate_expr(e_clean)?;
-                            let tsig_opt = e_clean
-                                .referenced()
-                                .and_then(|rc| this.sig_by_usr.get(&rc.usr()))
-                                .cloned();
-                            let target_is_mut = tsig_opt
-                                .as_ref()
-                                .is_some_and(|tsig| tsig.ret_info.category == TypeCategory::MutRef);
-                            let mut out = if target_is_mut {
-                                r
-                            } else {
-                                format!("{r}.reborrow()")
-                            };
-                            if let Some(tsig) = tsig_opt {
-                                let ret_nom = &this.sig.ret_info.nominal_ty;
-                                if !ret_nom.is_empty()
-                                    && tsig.ret_info.nominal_ty != *ret_nom
-                                    && !out.ends_with(&format!(".upcast::<{ret_nom}>()"))
-                                    && (tsig.ret_info.base_nominals.contains(ret_nom)
-                                        || (this.sig.ret_info.pointee_ty.is_empty()
-                                            && (ret_nom == "CppType_void"
-                                                || (crate::kernel::is_c_mode()
-                                                    && tsig.ret_info.nominal_ty == "CppType_void"))
-                                            && (!tsig.ret_info.points_to_code
-                                                || crate::kernel::is_c_mode())))
-                                {
-                                    this.upcasts.insert((
-                                        tsig.ret_info.nominal_ty.clone(),
-                                        ret_nom.clone(),
-                                    ));
-                                    out = format!("{out}.upcast::<{ret_nom}>()");
-                                }
-                            }
-                            Ok(out)
-                        } else {
-                            this.emit_value_thunk(expr, &this.sig.ret_info)
-                        }
-                    } else {
-                        this.emit_value_thunk(expr, &this.sig.ret_info)
-                    }
-                } else {
-                    // A const method's `T*` result (`const_view_result`) is
-                    // produced by a thunk typed as the view, which borrows
-                    // `this` shared; the expression's own `T*` type would ask
-                    // for an exclusive `this` the method does not have.
-                    let view_thunk = this.sig.const_view_result
-                        && !this.is_direct_oxidized_call(e_clean)
-                        && !matches!(e_clean.kind(), K::DECL_REF_EXPR | K::CXX_NULL_PTR_LITERAL_EXPR)
-                        && classify_type(expr.ty()).is_ok_and(|t| t.category == TypeCategory::MutRef);
-                    let mut r = if view_thunk {
-                        this.emit_value_thunk(expr, &this.sig.ret_info)?
-                    } else if this.sig.ret_info.category == TypeCategory::Ptr
-                        && e_clean.kind() == K::CXX_NULL_PTR_LITERAL_EXPR
-                    {
-                        format!("CppPtr::<{}>::null()", this.sig.ret_info.nominal_ty)
-                    } else {
-                        this.translate_expr(expr)?
-                    };
-                    if this.sig.ret_info.category == TypeCategory::Ptr {
-                        if !r.contains(".into_ptr()") && !r.contains(".as_ptr()") {
-                            if this.is_direct_oxidized_call(e_clean) {
-                                if let Some(tsig) = e_clean
-                                    .referenced()
-                                    .and_then(|rc| this.sig_by_usr.get(&rc.usr()))
-                                    .cloned()
-                                {
-                                    if tsig.ret_info.category == TypeCategory::MutRef {
-                                        r = format!("{r}.into_ptr()");
-                                    }
-                                    let ret_nom = &this.sig.ret_info.nominal_ty;
-                                    if !ret_nom.is_empty()
-                                        && tsig.ret_info.nominal_ty != *ret_nom
-                                        && !r.ends_with(&format!(".upcast::<{ret_nom}>()"))
-                                        && (tsig.ret_info.base_nominals.contains(ret_nom)
-                                            || (this.sig.ret_info.pointee_ty.is_empty()
-                                                && (ret_nom == "CppType_void"
-                                                    || crate::kernel::is_c_mode())
-                                                && (!tsig.ret_info.points_to_code
-                                                    || crate::kernel::is_c_mode())))
-                                    {
-                                        this.upcasts.insert((
-                                            tsig.ret_info.nominal_ty.clone(),
-                                            ret_nom.clone(),
-                                        ));
-                                        r = format!("{r}.upcast::<{ret_nom}>()");
-                                    }
-                                }
-                            } else if e_clean.kind() == K::DECL_REF_EXPR {
-                                if e_clean
-                                    .referenced()
-                                    .and_then(|rc| this.env.get(&rc.usr()))
-                                    .is_some_and(|b| b.type_info.category == TypeCategory::MutRef)
-                                {
-                                    r = format!("{r}.into_ptr()");
-                                }
-                            }
-                        }
-                    }
-                    if crate::kernel::is_c_mode() {
-                        if let Ok(e_ti) = classify_type(expr.ty()) {
-                            let ret_ti = &this.sig.ret_info;
-                            if matches!(ret_ti.category, TypeCategory::Ptr | TypeCategory::MutRef)
-                                && ret_ti.pointee_ty.is_empty()
-                                && matches!(e_ti.category, TypeCategory::Ptr | TypeCategory::MutRef)
-                                && !ret_ti.nominal_ty.is_empty()
-                                && !e_ti.nominal_ty.is_empty()
-                                && e_ti.nominal_ty != ret_ti.nominal_ty
-                                && !r.ends_with(&format!(".upcast::<{}>()", ret_ti.nominal_ty))
-                            {
-                                this.upcasts.insert((e_ti.nominal_ty, ret_ti.nominal_ty.clone()));
-                                r = format!("{r}.upcast::<{}>()", ret_ti.nominal_ty);
-                            } else if matches!(
-                                ret_ti.category,
-                                TypeCategory::Int
-                                    | TypeCategory::Uint
-                                    | TypeCategory::Float
-                                    | TypeCategory::Enum
-                            ) && matches!(
-                                e_ti.category,
-                                TypeCategory::Bool
-                                    | TypeCategory::Int
-                                    | TypeCategory::Uint
-                                    | TypeCategory::Float
-                                    | TypeCategory::Enum
-                            ) && e_ti.rust_scalar_ty != ret_ti.rust_scalar_ty
-                            {
-                                r = format!("({r} as {})", ret_ti.rust_scalar_ty);
-                            }
-                        }
-                    }
-                    Ok(r)
-                }
-            })?;
-            return Ok(vec![format!("{pad}return {r_expr};")]);
+            return self.translate_return_stmt(stmt, &pad);
         }
 
         if k == K::IF_STMT {
-            let ch = stmt.children();
-            if ch.len() < 2 {
-                return Err("Malformed IF_STMT".to_string());
-            }
-            let init_semi = self.find_header_init_semi(stmt);
-            let has_init = ch[0].kind() != K::VAR_DECL
-                && (ch.len() >= 4
-                    || matches!(ch[0].kind(), K::DECL_STMT | K::NULL_STMT)
-                    || ch.get(1).is_some_and(|c| c.kind() == K::VAR_DECL)
-                    || init_semi.is_some_and(|so| ch[0].extent().start_offset < so));
-            if has_init || ch[0].kind() == K::VAR_DECL {
-                return self.with_lexical_scope(|this| {
-                    let mut out = vec![format!("{pad}{{")];
-                    let rest = if has_init {
-                        out.extend(this.translate_stmt(ch[0], indent + 1)?);
-                        &ch[1..]
-                    } else {
-                        &ch[..]
-                    };
-                    if rest.len() < 2 {
-                        return Err("Malformed IF_STMT after init".to_string());
-                    }
-                    // libclang emits both the condition `VAR_DECL` and the
-                    // synthesized boolean conversion expression before the
-                    // branch statements.
-                    let (cond_rust, branches) = if rest[0].kind() == K::VAR_DECL {
-                        if rest.len() < 3 {
-                            return Err("Malformed IF_STMT condition decl".to_string());
-                        }
-                        out.extend(this.translate_var_decl(rest[0], indent + 1)?);
-                        let b = this
-                            .env
-                            .get(&rest[0].usr())
-                            .cloned()
-                            .ok_or_else(|| "Missing condition var in env".to_string())?;
-                        let cond = this
-                            .cond_var_bool_expr(rest[0], &b)
-                            .or_else(|_| this.translate_bool_expr(rest[1]))?;
-                        (cond, &rest[2..])
-                    } else {
-                        (this.translate_bool_expr(rest[0])?, &rest[1..])
-                    };
-                    let then_lines = this.translate_scoped_branch(branches[0], indent + 2)?;
-                    let else_lines = if branches.len() >= 2 {
-                        Some(this.translate_scoped_branch(branches[1], indent + 2)?)
-                    } else {
-                        None
-                    };
-                    out.push(format!("{pad}    if {cond_rust} {{"));
-                    out.extend(then_lines);
-                    if let Some(el) = else_lines {
-                        out.push(format!("{pad}    }} else {{"));
-                        out.extend(el);
-                    }
-                    out.push(format!("{pad}    }}"));
-                    out.push(format!("{pad}}}"));
-                    Ok(out)
-                });
-            }
-            let cond_rust = self.translate_bool_expr(ch[0])?;
-            let then_lines = self.translate_scoped_branch(ch[1], indent + 1)?;
-            let mut out = vec![format!("{pad}if {cond_rust} {{")];
-            out.extend(then_lines);
-            if ch.len() >= 3 {
-                let else_lines = self.translate_scoped_branch(ch[2], indent + 1)?;
-                out.push(format!("{pad}}} else {{"));
-                out.extend(else_lines);
-            }
-            out.push(format!("{pad}}}"));
-            return Ok(out);
+            return self.translate_if_stmt(stmt, indent, &pad);
         }
 
         if k == K::WHILE_STMT {
-            let ch = stmt.children();
-            if ch.len() < 2 {
-                return Err("Malformed WHILE_STMT".to_string());
-            }
-            let lp_lbl = self.needs_loop_label(stmt).then(|| self.alloc_loop_label());
-            let lp_pfx = lp_lbl
-                .as_ref()
-                .map(|l| format!("'{l}: "))
-                .unwrap_or_default();
-            if ch[0].kind() == K::VAR_DECL {
-                if ch.len() < 3 {
-                    return Err("Malformed WHILE_STMT condition decl".to_string());
-                }
-                let target = LoopTarget {
-                    break_lbl: lp_lbl.clone(),
-                    continue_lbl: lp_lbl,
-                    continue_uses_break: false,
-                };
-                return self.with_lexical_scope(|this| {
-                    this.with_loop_target(target, |this| {
-                        let mut out = vec![format!("{pad}{lp_pfx}loop {{")];
-                        out.extend(this.translate_var_decl(ch[0], indent + 1)?);
-                        let b = this
-                            .env
-                            .get(&ch[0].usr())
-                            .cloned()
-                            .ok_or_else(|| "Missing condition var in env".to_string())?;
-                        let cond_rust = this
-                            .cond_var_bool_expr(ch[0], &b)
-                            .or_else(|_| this.translate_bool_expr(ch[1]))?;
-                        out.push(format!("{pad}    if !({cond_rust}) {{ break; }}"));
-                        let body_lines = this.translate_scoped_branch(ch[2], indent + 1)?;
-                        out.extend(body_lines);
-                        out.push(format!("{pad}}}"));
-                        Ok(out)
-                    })
-                });
-            }
-            let cond_rust = self.translate_bool_expr(ch[0])?;
-            let body_lines = self.with_loop_target(
-                LoopTarget {
-                    break_lbl: lp_lbl.clone(),
-                    continue_lbl: lp_lbl,
-                    continue_uses_break: false,
-                },
-                |this| this.translate_scoped_branch(ch[1], indent + 1),
-            )?;
-            let mut out = vec![format!("{pad}{lp_pfx}while {cond_rust} {{")];
-            out.extend(body_lines);
-            out.push(format!("{pad}}}"));
-            return Ok(out);
+            return self.translate_while_stmt(stmt, indent, &pad);
         }
 
         if k == K::DO_STMT {
-            let ch = stmt.children();
-            if ch.len() < 2 {
-                return Err("Malformed DO_STMT".to_string());
-            }
-            let lp_lbl = self.needs_loop_label(stmt).then(|| self.alloc_loop_label());
-            let lp_pfx = lp_lbl
-                .as_ref()
-                .map(|l| format!("'{l}: "))
-                .unwrap_or_default();
-            let wrap_body = Self::has_unscoped_continue(ch[0]);
-            let body_lbl = wrap_body.then(|| self.alloc_loop_label());
-            let body_indent = if wrap_body { indent + 2 } else { indent + 1 };
-            let body_lines = self.with_loop_target(
-                LoopTarget {
-                    break_lbl: lp_lbl.clone(),
-                    continue_lbl: if wrap_body { body_lbl.clone() } else { lp_lbl },
-                    continue_uses_break: wrap_body,
-                },
-                |this| this.translate_scoped_branch(ch[0], body_indent),
-            )?;
-            let cond_rust = self.translate_bool_expr(ch[1])?;
-            let mut out = vec![format!("{pad}{lp_pfx}loop {{")];
-            if let Some(ref bl) = body_lbl {
-                out.push(format!("{pad}    '{bl}: {{"));
-                out.extend(body_lines);
-                out.push(format!("{pad}    }}"));
-            } else {
-                out.extend(body_lines);
-            }
-            out.push(format!("{pad}    if !({cond_rust}) {{ break; }}"));
-            out.push(format!("{pad}}}"));
-            return Ok(out);
+            return self.translate_do_stmt(stmt, indent, &pad);
         }
 
         if k == K::FOR_STMT {
-            let ch = stmt.children();
-            let Some((&body, parts)) = ch.split_last() else {
-                return Err("Malformed FOR_STMT".to_string());
-            };
-            // libclang omits an absent init, condition or increment from
-            // the children; when fewer than three parts are present, the two
-            // `;` of the header say which is which.
-            let (mut init, mut cond_decl, mut cond, mut inc) = (None, None, None, None);
-            if parts.len() == 3 && !parts.iter().any(|p| p.kind() == K::VAR_DECL) {
-                init = Some(parts[0]);
-                cond = Some(parts[1]);
-                inc = Some(parts[2]);
-            } else {
-                let toks = self.tu.tokens(stmt.extent());
-                let mut semis = Vec::new();
-                if toks.first().is_some_and(|t| t.spelling == "for") {
-                    let mut depth = 0i32;
-                    for t in &toks {
-                        match t.spelling.as_str() {
-                            "(" | "[" | "{" => depth += 1,
-                            ")" | "]" | "}" => depth -= 1,
-                            ";" if depth == 1 => semis.push(t.start_offset),
-                            _ => {}
-                        }
-                        if semis.len() == 2 {
-                            break;
-                        }
-                    }
-                }
-                if semis.len() == 2 {
-                    for &c in parts {
-                        let at = c.extent().start_offset;
-                        if at < semis[0] {
-                            init = Some(c);
-                        } else if at < semis[1] {
-                            if c.kind() == K::VAR_DECL {
-                                cond_decl = Some(c);
-                            } else {
-                                cond = Some(c);
-                            }
-                        } else {
-                            inc = Some(c);
-                        }
-                    }
-                } else {
-                    match parts.len() {
-                        0 => {}
-                        1 => {
-                            if parts[0].kind() == K::DECL_STMT
-                                || parts[0].ty().canonical().kind() == TK::VOID
-                            {
-                                init = Some(parts[0]);
-                            } else {
-                                cond = Some(parts[0]);
-                            }
-                        }
-                        2 => {
-                            let p0_is_init = parts[0].kind() == K::DECL_STMT
-                                || parts[0].ty().canonical().kind() == TK::VOID
-                                || (parts[0].kind() == K::BINARY_OPERATOR
-                                    && parts[0].binary_operator_spelling() == "="
-                                    && (parts[1].kind() != K::BINARY_OPERATOR
-                                        || parts[1].binary_operator_spelling() != "="));
-                            if p0_is_init {
-                                init = Some(parts[0]);
-                                if parts[1].ty().canonical().kind() == TK::VOID {
-                                    inc = Some(parts[1]);
-                                } else {
-                                    cond = Some(parts[1]);
-                                }
-                            } else {
-                                cond = Some(parts[0]);
-                                inc = Some(parts[1]);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            // The init declaration's scope ends with the loop.
-            return self.with_lexical_scope(|this| {
-                let mut out = vec![format!("{pad}{{")];
-                if let Some(init) = init {
-                    out.extend(this.translate_stmt(init, indent + 1)?);
-                }
-                let single_pass_inc = inc.is_some_and(|i| this.is_single_pass_for_inc_goto(i, body));
-                let lp_lbl = (single_pass_inc || this.needs_loop_label(stmt))
-                    .then(|| this.alloc_loop_label());
-                let lp_pfx = lp_lbl
-                    .as_ref()
-                    .map(|l| format!("'{l}: "))
-                    .unwrap_or_default();
-                let mut cond_decl_lines = Vec::new();
-                if let Some(cd) = cond_decl {
-                    cond_decl_lines.extend(this.translate_var_decl(cd, indent + 2)?);
-                    let b = this
-                        .env
-                        .get(&cd.usr())
-                        .cloned()
-                        .ok_or_else(|| "Missing for-condition var in env".to_string())?;
-                    let cond_rust = this
-                        .cond_var_bool_expr(cd, &b)
-                        .or_else(|_| cond.map_or(Err("no cond".to_string()), |c| this.translate_bool_expr(c)))?;
-                    cond_decl_lines.push(format!("{pad}        if !({cond_rust}) {{ break; }}"));
-                }
-                // `loop` rather than `while true`: rustc knows the former
-                // never completes, so a body that only returns typechecks.
-                let head = if cond_decl.is_some() {
-                    format!("{lp_pfx}loop")
-                } else {
-                    match cond {
-                        Some(c) => format!("{lp_pfx}while {}", this.translate_bool_expr(c)?),
-                        None => format!("{lp_pfx}loop"),
-                    }
-                };
-                let wrap_body = !single_pass_inc && inc.is_some() && Self::has_unscoped_continue(body);
-                let body_lbl = wrap_body.then(|| this.alloc_loop_label());
-                let body_indent = if wrap_body { indent + 3 } else { indent + 2 };
-                let body_lines = this.with_loop_target(
-                    LoopTarget {
-                        break_lbl: lp_lbl.clone(),
-                        continue_lbl: if wrap_body { body_lbl.clone() } else { lp_lbl.clone() },
-                        continue_uses_break: wrap_body,
-                    },
-                    |this| {
-                        if body.kind() == K::COMPOUND_STMT {
-                            this.translate_compound(body, body_indent)
-                        } else {
-                            this.translate_stmt(body, body_indent)
-                        }
-                    },
-                )?;
-                let inc_lines = if single_pass_inc {
-                    let lbl = lp_lbl.as_deref().unwrap_or("");
-                    vec![format!("{pad}        break '{lbl};")]
-                } else {
-                    match inc {
-                        Some(i) => this.translate_stmt(i, indent + 2)?,
-                        None => Vec::new(),
-                    }
-                };
-                out.push(format!("{pad}    {head} {{"));
-                out.extend(cond_decl_lines);
-                if let Some(ref bl) = body_lbl {
-                    out.push(format!("{pad}        '{bl}: {{"));
-                    out.extend(body_lines);
-                    out.push(format!("{pad}        }}"));
-                } else {
-                    out.extend(body_lines);
-                }
-                out.extend(inc_lines);
-                out.push(format!("{pad}    }}"));
-                out.push(format!("{pad}}}"));
-                Ok(out)
-            });
+            return self.translate_for_stmt(stmt, indent, &pad);
         }
 
         if k == K::CXX_FOR_RANGE_STMT {
@@ -1892,40 +1413,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         }
 
         if k == K::DECL_STMT {
-            let mut out = Vec::new();
-            for decl in stmt.children() {
-                // A type, alias or namespace introduced in the body (the
-                // local `struct` of `TRACE_EVENT`, a `using`, a
-                // `static_assert`) declares and runs nothing; a later use of
-                // the type is translated where it occurs.
-                if matches!(
-                    decl.kind(),
-                    K::STRUCT_DECL
-                        | K::CLASS_DECL
-                        | K::UNION_DECL
-                        | K::ENUM_DECL
-                        | K::TYPEDEF_DECL
-                        | K::TYPE_ALIAS_DECL
-                        | K::NAMESPACE_ALIAS
-                        | K::USING_DIRECTIVE
-                        | K::USING_DECLARATION
-                        | K::STATIC_ASSERT
-                        | K::FUNCTION_DECL
-                ) {
-                    continue;
-                }
-                if decl.kind() == K::UNEXPOSED_DECL {
-                    if self.tu.tokens(decl.extent()).iter().any(|t| t.spelling == "[") {
-                        out.extend(self.translate_decomposition_decl(decl, indent)?);
-                    }
-                    continue;
-                }
-                if decl.kind() != K::VAR_DECL {
-                    return Err(format!("Unsupported decl in DECL_STMT: {:?}", decl.kind()));
-                }
-                out.extend(self.translate_var_decl(decl, indent)?);
-            }
-            return Ok(out);
+            return self.translate_decl_stmt(stmt, indent);
         }
 
         if is_check_switch(stmt) {
@@ -1939,142 +1427,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         }
 
         if k == K::SWITCH_STMT {
-            let ch = stmt.children();
-            if ch.len() < 2 {
-                return Err("Malformed SWITCH_STMT".to_string());
-            }
-            let init_semi = self.find_header_init_semi(stmt);
-            let has_init = ch[0].kind() != K::VAR_DECL
-                && (ch.len() >= 3
-                    || matches!(ch[0].kind(), K::DECL_STMT | K::NULL_STMT)
-                    || ch.get(1).is_some_and(|c| c.kind() == K::VAR_DECL)
-                    || init_semi.is_some_and(|so| ch[0].extent().start_offset < so));
-            // LLVM 21 libclang omits `SwitchStmt::getInit()` from `children()`;
-            // recover any init `VAR_DECL` declared before `init_semi` via its
-            // references in the condition or body.
-            let mut recovered_inits: Vec<Cursor<'tu>> = Vec::new();
-            if !has_init {
-                if let Some(semi_off) = init_semi {
-                    let sw_start = stmt.extent().start_offset;
-                    let mut seen_init_usrs = HashSet::new();
-                    for n in stmt.walk() {
-                        if n.kind() == K::DECL_REF_EXPR {
-                            if let Some(r) = n.referenced() {
-                                if r.kind() == K::VAR_DECL
-                                    && !self.env.contains_key(&r.usr())
-                                    && r.extent().start_offset >= sw_start
-                                    && r.extent().end_offset <= semi_off
-                                    && seen_init_usrs.insert(r.usr())
-                                {
-                                    recovered_inits.push(r);
-                                }
-                            }
-                        }
-                    }
-                    recovered_inits.sort_by_key(|v| v.extent().start_offset);
-                }
-            }
-            let has_init_scope = has_init || !recovered_inits.is_empty();
-            return self.with_lexical_scope(|this| {
-                let mut out = Vec::new();
-                let sw_pad = if has_init_scope {
-                    out.push(format!("{pad}{{"));
-                    if has_init {
-                        out.extend(this.translate_stmt(ch[0], indent + 1)?);
-                    } else {
-                        for init_v in &recovered_inits {
-                            out.extend(this.translate_var_decl(*init_v, indent + 1)?);
-                        }
-                    }
-                    format!("{pad}    ")
-                } else {
-                    pad.clone()
-                };
-                let sw_indent = if has_init_scope { indent + 1 } else { indent };
-                let rest = if has_init { &ch[1..] } else { &ch[..] };
-                if rest.len() < 2 {
-                    return Err("Malformed SWITCH_STMT after init".to_string());
-                }
-                let (cond_rust, body_stmt) = if rest[0].kind() == K::VAR_DECL {
-                    if rest.len() < 3 {
-                        return Err("Malformed SWITCH_STMT condition decl".to_string());
-                    }
-                    out.extend(this.translate_var_decl(rest[0], sw_indent)?);
-                    let b = this
-                        .env
-                        .get(&rest[0].usr())
-                        .cloned()
-                        .ok_or_else(|| "Missing switch condition var in env".to_string())?;
-                    (b.rust_name, rest[2])
-                } else {
-                    (this.translate_expr(rest[0])?, rest[1])
-                };
-                let mut pre_arm_decls: Vec<Cursor<'tu>> = Vec::new();
-                let mut arms: Vec<Vec<Cursor<'tu>>> = Vec::new();
-                for mut item in body_stmt.children() {
-                    if matches!(item.kind(), K::CASE_STMT | K::DEFAULT_STMT) {
-                        while matches!(item.kind(), K::CASE_STMT | K::DEFAULT_STMT) {
-                            let sub = item.children();
-                            let Some(&last) = sub.last() else {
-                                break;
-                            };
-                            item = last;
-                        }
-                        arms.push(vec![item]);
-                    } else if arms.is_empty() && item.kind() == K::DECL_STMT {
-                        pre_arm_decls.push(item);
-                    } else {
-                        if arms.is_empty() {
-                            arms.push(Vec::new());
-                        }
-                        arms.last_mut().unwrap().push(item);
-                    }
-                }
-                // Lower `switch` to a labeled block (never a `loop`) so an
-                // enclosing loop's `continue;` cannot accidentally target the
-                // switch and borrowck sees single-pass execution.
-                let sw_lbl = this.alloc_loop_label();
-                let (prev_cont, prev_uses_break) = this
-                    .loop_stack
-                    .last()
-                    .map(|t| (t.continue_lbl.clone(), t.continue_uses_break))
-                    .unwrap_or((None, false));
-                this.with_loop_target(
-                    LoopTarget {
-                        break_lbl: Some(sw_lbl.clone()),
-                        continue_lbl: prev_cont,
-                        continue_uses_break: prev_uses_break,
-                    },
-                    |this| -> Result<(), String> {
-                        out.push(format!("{sw_pad}'{sw_lbl}: {{"));
-                        for d_stmt in pre_arm_decls {
-                            out.extend(this.translate_stmt(d_stmt, sw_indent + 1)?);
-                        }
-                        out.push(format!("{sw_pad}    let mut __oxid_sw = ({cond_rust}) as i64;"));
-                        for (arm_idx, arm_stmts) in arms.iter().enumerate() {
-                            out.push(format!("{sw_pad}    if __oxid_sw == {arm_idx}i64 {{"));
-                            for &s in arm_stmts {
-                                if s.kind() == K::COMPOUND_STMT {
-                                    out.push(format!("{sw_pad}        {{"));
-                                    out.extend(this.translate_compound(s, sw_indent + 3)?);
-                                    out.push(format!("{sw_pad}        }}"));
-                                } else {
-                                    out.extend(this.translate_stmt(s, sw_indent + 2)?);
-                                }
-                            }
-                            let next_arm = arm_idx + 1;
-                            out.push(format!("{sw_pad}        __oxid_sw = {next_arm}i64;"));
-                            out.push(format!("{sw_pad}    }}"));
-                        }
-                        out.push(format!("{sw_pad}}}"));
-                        Ok(())
-                    },
-                )?;
-                if has_init_scope {
-                    out.push(format!("{pad}}}"));
-                }
-                Ok(out)
-            });
+            return self.translate_switch_stmt(stmt, indent, &pad);
         }
 
         if matches!(
@@ -2133,208 +1486,902 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                 | K::STMT_EXPR
                 | K::DECL_REF_EXPR
         ) {
-            if matches!(k, K::BINARY_OPERATOR | K::COMPOUND_ASSIGN_OPERATOR) {
-                let ch = stmt.children();
-                if ch.len() == 2 {
-                    let (lhs, rhs) = (ch[0], ch[1]);
-                    let op = stmt.binary_operator_spelling();
-                    if !op.is_empty() {
-                        if matches!(
-                            op.as_str(),
-                            "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>="
-                        ) && lhs.kind() == K::DECL_REF_EXPR
-                        {
-                            if let Some(r) = lhs.referenced() {
-                                if let Some(b) = self.env.get(&r.usr()).cloned() {
-                                    let is_ptr_var = b.type_info.pointee_ty.is_empty()
-                                        && matches!(
-                                            b.type_info.category,
-                                            TypeCategory::Ptr | TypeCategory::MutRef
-                                        );
-                                    if matches!(
-                                        b.type_info.category,
-                                        TypeCategory::Bool
-                                            | TypeCategory::Int
-                                            | TypeCategory::Uint
-                                            | TypeCategory::Float
-                                            | TypeCategory::Enum
-                                    ) || (op == "=" && is_ptr_var)
-                                    {
-                                        if b.type_info.category == TypeCategory::Bool && op != "=" {
-                                            let r_bool = self.translate_bool_expr(rhs)?;
-                                            if matches!(op.as_str(), "|=" | "&=" | "^=") {
-                                                return Ok(vec![format!(
-                                                    "{pad}{} {op} {r_bool};",
-                                                    b.rust_name
-                                                )]);
-                                            }
-                                            let bin_op = &op[..op.len() - 1];
-                                            return Ok(vec![format!(
-                                                "{pad}{} = (({} as i64) {bin_op} ({r_bool} as i64)) != 0;",
-                                                b.rust_name, b.rust_name
-                                            )]);
-                                        }
-                                        let next_ctx = if is_ptr_var && self.expr_borrows_this_or_local(rhs) {
-                                            self.eval_ctx.with_local_ref_init(true)
-                                        } else {
-                                            self.eval_ctx
-                                        };
-                                        let mut r_rhs =
-                                            self.with_eval_ctx(next_ctx, |this| this.translate_expr(rhs))?;
-                                        if b.type_info.category == TypeCategory::MutRef {
-                                            let rhs_clean = analyzer::strip_implicit(rhs);
-                                            if rhs_clean.kind() == K::DECL_REF_EXPR
-                                                && rhs_clean
-                                                    .referenced()
-                                                    .and_then(|rc| self.env.get(&rc.usr()))
-                                                    .is_some_and(|rb| {
-                                                        rb.type_info.category == TypeCategory::MutRef
-                                                    })
-                                                && !r_rhs.ends_with(".reborrow()")
-                                                && !r_rhs.ends_with(".into_mut()")
-                                            {
-                                                r_rhs = format!("{r_rhs}.reborrow()");
-                                            }
-                                        }
-                                        if op != "=" {
-                                            let lhs_ty = &b.type_info.rust_scalar_ty;
-                                            let rhs_cat = classify_type(rhs.ty())
-                                                .map(|t| t.category)
-                                                .unwrap_or(TypeCategory::Int);
-                                            if matches!(
-                                                b.type_info.category,
-                                                TypeCategory::Int
-                                                    | TypeCategory::Uint
-                                                    | TypeCategory::Enum
-                                            ) {
-                                                let bin_op = &op[..op.len() - 1];
-                                                if rhs_cat == TypeCategory::Float
-                                                    && matches!(
-                                                        bin_op,
-                                                        "+" | "-" | "*" | "/" | "%"
-                                                    )
-                                                {
-                                                    return Ok(vec![format!(
-                                                        "{pad}{} = (({} as f64) {bin_op} ({r_rhs} as f64)) as {lhs_ty};",
-                                                        b.rust_name, b.rust_name
-                                                    )]);
-                                                }
-                                                if matches!(op.as_str(), "<<=" | ">>=") {
-                                                    return Ok(vec![format!(
-                                                        "{pad}{} {op} ({r_rhs}) as u32;",
-                                                        b.rust_name
-                                                    )]);
-                                                }
-                                                return Ok(vec![format!(
-                                                    "{pad}{} {op} ({r_rhs}) as {lhs_ty};",
-                                                    b.rust_name
-                                                )]);
-                                            }
-                                            if b.type_info.category == TypeCategory::Float {
-                                                let cast_src = if rhs_cat == TypeCategory::Bool {
-                                                    format!("({r_rhs} as u8)")
-                                                } else {
-                                                    format!("({r_rhs})")
-                                                };
-                                                return Ok(vec![format!(
-                                                    "{pad}{} {op} {cast_src} as {lhs_ty};",
-                                                    b.rust_name
-                                                )]);
-                                            }
-                                        }
-                                        if op == "=" && crate::kernel::is_c_mode() {
-                                            if let Ok(rhs_ti) = classify_type(rhs.ty()) {
-                                                if is_ptr_var
-                                                    && matches!(
-                                                        rhs_ti.category,
-                                                        TypeCategory::Ptr | TypeCategory::MutRef
-                                                    )
-                                                    && !b.type_info.nominal_ty.is_empty()
-                                                    && !rhs_ti.nominal_ty.is_empty()
-                                                    && rhs_ti.nominal_ty != b.type_info.nominal_ty
-                                                    && !r_rhs.ends_with(&format!(
-                                                        ".upcast::<{}>()",
-                                                        b.type_info.nominal_ty
-                                                    ))
-                                                {
-                                                    self.upcasts.insert((
-                                                        rhs_ti.nominal_ty,
-                                                        b.type_info.nominal_ty.clone(),
-                                                    ));
-                                                    r_rhs = format!(
-                                                        "{r_rhs}.upcast::<{}>()",
-                                                        b.type_info.nominal_ty
-                                                    );
-                                                } else if matches!(
-                                                    b.type_info.category,
-                                                    TypeCategory::Int
-                                                        | TypeCategory::Uint
-                                                        | TypeCategory::Float
-                                                        | TypeCategory::Enum
-                                                ) && matches!(
-                                                    rhs_ti.category,
-                                                    TypeCategory::Bool
-                                                        | TypeCategory::Int
-                                                        | TypeCategory::Uint
-                                                        | TypeCategory::Float
-                                                        | TypeCategory::Enum
-                                                ) && rhs_ti.rust_scalar_ty
-                                                    != b.type_info.rust_scalar_ty
-                                                {
-                                                    r_rhs = format!(
-                                                        "({r_rhs} as {})",
-                                                        b.type_info.rust_scalar_ty
-                                                    );
-                                                }
-                                            }
-                                        }
-                                        return Ok(vec![format!(
-                                            "{pad}{} {op} {r_rhs};",
-                                            b.rust_name
-                                        )]);
-                                    }
+            return self.translate_expr_stmt(stmt, &pad);
+        }
+
+        Err(format!("Unsupported statement kind: {:?} at line {}", k, stmt.location().line))
+    }
+
+    fn translate_return_stmt(
+        &mut self,
+        stmt: Cursor<'tu>,
+        pad: &str,
+    ) -> Result<Vec<String>, String> {
+        let ch = stmt.children();
+        let Some(&expr) = ch.first() else {
+            return Ok(vec![format!("{pad}return;")]);
+        };
+        if self.sig.ret_info.category == TypeCategory::Record {
+            let call_rust = self.emit_record_out_thunk(expr, "__oxid_out")?;
+            return Ok(vec![format!("{pad}{call_rust};"), format!("{pad}return;")]);
+        }
+        let e_clean = analyzer::strip_implicit(expr);
+        let next_ctx = if matches!(
+            self.sig.ret_info.category,
+            TypeCategory::Ptr | TypeCategory::ConstRef | TypeCategory::MutRef
+        ) && !crate::kernel::is_independent_ptr_load(expr)
+        {
+            self.eval_ctx.with_return_expr(true)
+        } else {
+            self.eval_ctx
+        };
+        let r_expr = self.with_eval_ctx(next_ctx, |this| {
+            if matches!(
+                this.sig.ret_info.category,
+                TypeCategory::ConstRef | TypeCategory::MutRef
+            ) {
+                if this.sig.ret_info.pointee_ty.is_empty() {
+                    if matches!(
+                        e_clean.kind(),
+                        K::CXX_NULL_PTR_LITERAL_EXPR | K::GNU_NULL_EXPR
+                    ) {
+                        Ok(format!("CppMut::<{}>::null()", this.sig.ret_info.nominal_ty))
+                    } else if e_clean.kind() == K::DECL_REF_EXPR
+                        && e_clean
+                            .referenced()
+                            .and_then(|rc| this.env.get(&rc.usr()))
+                            .is_some_and(|b| b.type_info.category == TypeCategory::MutRef)
+                    {
+                        let r = this.translate_expr(expr)?;
+                        if r.ends_with(".into_mut()") || r.ends_with(".reborrow()") {
+                            Ok(r)
+                        } else {
+                            Ok(format!("{r}.into_mut()"))
+                        }
+                    } else if this.is_direct_oxidized_call(e_clean) {
+                        let r = this.translate_expr(e_clean)?;
+                        let tsig_opt = e_clean
+                            .referenced()
+                            .and_then(|rc| this.sig_by_usr.get(&rc.usr()))
+                            .cloned();
+                        let target_is_mut = tsig_opt
+                            .as_ref()
+                            .is_some_and(|tsig| tsig.ret_info.category == TypeCategory::MutRef);
+                        let mut out = if target_is_mut {
+                            r
+                        } else {
+                            format!("{r}.reborrow()")
+                        };
+                        if let Some(tsig) = tsig_opt {
+                            let ret_nom = &this.sig.ret_info.nominal_ty;
+                            if !ret_nom.is_empty()
+                                && tsig.ret_info.nominal_ty != *ret_nom
+                                && !out.ends_with(&format!(".upcast::<{ret_nom}>()"))
+                                && (tsig.ret_info.base_nominals.contains(ret_nom)
+                                    || (this.sig.ret_info.pointee_ty.is_empty()
+                                        && (ret_nom == "CppType_void"
+                                            || (crate::kernel::is_c_mode()
+                                                && tsig.ret_info.nominal_ty == "CppType_void"))
+                                        && (!tsig.ret_info.points_to_code
+                                            || crate::kernel::is_c_mode())))
+                            {
+                                this.upcasts
+                                    .insert((tsig.ret_info.nominal_ty.clone(), ret_nom.clone()));
+                                out = format!("{out}.upcast::<{ret_nom}>()");
+                            }
+                        }
+                        Ok(out)
+                    } else {
+                        this.emit_value_thunk(expr, &this.sig.ret_info)
+                    }
+                } else {
+                    this.emit_value_thunk(expr, &this.sig.ret_info)
+                }
+            } else {
+                // A const method's `T*` result (`const_view_result`) is
+                // produced by a thunk typed as the view, which borrows
+                // `this` shared; the expression's own `T*` type would ask
+                // for an exclusive `this` the method does not have.
+                let view_thunk = this.sig.const_view_result
+                    && !this.is_direct_oxidized_call(e_clean)
+                    && !matches!(e_clean.kind(), K::DECL_REF_EXPR | K::CXX_NULL_PTR_LITERAL_EXPR)
+                    && classify_type(expr.ty()).is_ok_and(|t| t.category == TypeCategory::MutRef);
+                let mut r = if view_thunk {
+                    this.emit_value_thunk(expr, &this.sig.ret_info)?
+                } else if this.sig.ret_info.category == TypeCategory::Ptr
+                    && e_clean.kind() == K::CXX_NULL_PTR_LITERAL_EXPR
+                {
+                    format!("CppPtr::<{}>::null()", this.sig.ret_info.nominal_ty)
+                } else {
+                    this.translate_expr(expr)?
+                };
+                if this.sig.ret_info.category == TypeCategory::Ptr {
+                    if !r.contains(".into_ptr()") && !r.contains(".as_ptr()") {
+                        if this.is_direct_oxidized_call(e_clean) {
+                            if let Some(tsig) = e_clean
+                                .referenced()
+                                .and_then(|rc| this.sig_by_usr.get(&rc.usr()))
+                                .cloned()
+                            {
+                                if tsig.ret_info.category == TypeCategory::MutRef {
+                                    r = format!("{r}.into_ptr()");
                                 }
+                                let ret_nom = &this.sig.ret_info.nominal_ty;
+                                if !ret_nom.is_empty()
+                                    && tsig.ret_info.nominal_ty != *ret_nom
+                                    && !r.ends_with(&format!(".upcast::<{ret_nom}>()"))
+                                    && (tsig.ret_info.base_nominals.contains(ret_nom)
+                                        || (this.sig.ret_info.pointee_ty.is_empty()
+                                            && (ret_nom == "CppType_void"
+                                                || crate::kernel::is_c_mode())
+                                            && (!tsig.ret_info.points_to_code
+                                                || crate::kernel::is_c_mode())))
+                                {
+                                    this.upcasts
+                                        .insert((tsig.ret_info.nominal_ty.clone(), ret_nom.clone()));
+                                    r = format!("{r}.upcast::<{ret_nom}>()");
+                                }
+                            }
+                        } else if e_clean.kind() == K::DECL_REF_EXPR {
+                            if e_clean
+                                .referenced()
+                                .and_then(|rc| this.env.get(&rc.usr()))
+                                .is_some_and(|b| b.type_info.category == TypeCategory::MutRef)
+                            {
+                                r = format!("{r}.into_ptr()");
                             }
                         }
                     }
                 }
+                if crate::kernel::is_c_mode() {
+                    if let Ok(e_ti) = classify_type(expr.ty()) {
+                        let ret_ti = &this.sig.ret_info;
+                        if matches!(ret_ti.category, TypeCategory::Ptr | TypeCategory::MutRef)
+                            && ret_ti.pointee_ty.is_empty()
+                            && matches!(e_ti.category, TypeCategory::Ptr | TypeCategory::MutRef)
+                            && !ret_ti.nominal_ty.is_empty()
+                            && !e_ti.nominal_ty.is_empty()
+                            && e_ti.nominal_ty != ret_ti.nominal_ty
+                            && !r.ends_with(&format!(".upcast::<{}>()", ret_ti.nominal_ty))
+                        {
+                            this.upcasts.insert((e_ti.nominal_ty, ret_ti.nominal_ty.clone()));
+                            r = format!("{r}.upcast::<{}>()", ret_ti.nominal_ty);
+                        } else if matches!(
+                            ret_ti.category,
+                            TypeCategory::Int
+                                | TypeCategory::Uint
+                                | TypeCategory::Float
+                                | TypeCategory::Enum
+                        ) && matches!(
+                            e_ti.category,
+                            TypeCategory::Bool
+                                | TypeCategory::Int
+                                | TypeCategory::Uint
+                                | TypeCategory::Float
+                                | TypeCategory::Enum
+                        ) && e_ti.rust_scalar_ty != ret_ti.rust_scalar_ty
+                        {
+                            r = format!("({r} as {})", ret_ti.rust_scalar_ty);
+                        }
+                    }
+                }
+                Ok(r)
             }
-            let stmt_ti = classify_type(stmt.ty()).unwrap_or_else(|_| TypeInfo::void());
-            if (matches!(
-                stmt_ti.category,
-                TypeCategory::Record
-                    | TypeCategory::ScopedRecord
-                    | TypeCategory::MutRef
-                    | TypeCategory::ConstRef
-                    | TypeCategory::Ptr
-            ) && !self.is_direct_oxidized_call(analyzer::strip_implicit(stmt)))
-                || matches!(
-                    k,
-                    K::BINARY_OPERATOR
-                        | K::COMPOUND_ASSIGN_OPERATOR
-                        | K::UNARY_OPERATOR
-                        | K::UNARY_EXPR
-                        | K::PAREN_EXPR
-                        | K::CSTYLE_CAST_EXPR
-                        | K::CXX_STATIC_CAST_EXPR
-                        | K::CXX_REINTERPRET_CAST_EXPR
-                        | K::CXX_CONST_CAST_EXPR
-                        | K::CXX_FUNCTIONAL_CAST_EXPR
-                        | K::CXX_TEMPORARY_OBJECT_EXPR
-                        | K::COMPOUND_LITERAL_EXPR
-                        | K::STMT_EXPR
-                        | K::DECL_REF_EXPR
-                )
+        })?;
+        Ok(vec![format!("{pad}return {r_expr};")])
+    }
+
+    fn translate_if_stmt(
+        &mut self,
+        stmt: Cursor<'tu>,
+        indent: usize,
+        pad: &str,
+    ) -> Result<Vec<String>, String> {
+        let ch = stmt.children();
+        if ch.len() < 2 {
+            return Err("Malformed IF_STMT".to_string());
+        }
+        let init_semi = self.find_header_init_semi(stmt);
+        let has_init = ch[0].kind() != K::VAR_DECL
+            && (ch.len() >= 4
+                || matches!(ch[0].kind(), K::DECL_STMT | K::NULL_STMT)
+                || ch.get(1).is_some_and(|c| c.kind() == K::VAR_DECL)
+                || init_semi.is_some_and(|so| ch[0].extent().start_offset < so));
+        if has_init || ch[0].kind() == K::VAR_DECL {
+            return self.with_lexical_scope(|this| {
+                let mut out = vec![format!("{pad}{{")];
+                let rest = if has_init {
+                    out.extend(this.translate_stmt(ch[0], indent + 1)?);
+                    &ch[1..]
+                } else {
+                    &ch[..]
+                };
+                if rest.len() < 2 {
+                    return Err("Malformed IF_STMT after init".to_string());
+                }
+                // libclang emits both the condition `VAR_DECL` and the
+                // synthesized boolean conversion expression before the
+                // branch statements.
+                let (cond_rust, branches) = if rest[0].kind() == K::VAR_DECL {
+                    if rest.len() < 3 {
+                        return Err("Malformed IF_STMT condition decl".to_string());
+                    }
+                    out.extend(this.translate_var_decl(rest[0], indent + 1)?);
+                    let b = this
+                        .env
+                        .get(&rest[0].usr())
+                        .cloned()
+                        .ok_or_else(|| "Missing condition var in env".to_string())?;
+                    let cond = this
+                        .cond_var_bool_expr(rest[0], &b)
+                        .or_else(|_| this.translate_bool_expr(rest[1]))?;
+                    (cond, &rest[2..])
+                } else {
+                    (this.translate_bool_expr(rest[0])?, &rest[1..])
+                };
+                let then_lines = this.translate_scoped_branch(branches[0], indent + 2)?;
+                let else_lines = if branches.len() >= 2 {
+                    Some(this.translate_scoped_branch(branches[1], indent + 2)?)
+                } else {
+                    None
+                };
+                out.push(format!("{pad}    if {cond_rust} {{"));
+                out.extend(then_lines);
+                if let Some(el) = else_lines {
+                    out.push(format!("{pad}    }} else {{"));
+                    out.extend(el);
+                }
+                out.push(format!("{pad}    }}"));
+                out.push(format!("{pad}}}"));
+                Ok(out)
+            });
+        }
+        let cond_rust = self.translate_bool_expr(ch[0])?;
+        let then_lines = self.translate_scoped_branch(ch[1], indent + 1)?;
+        let mut out = vec![format!("{pad}if {cond_rust} {{")];
+        out.extend(then_lines);
+        if ch.len() >= 3 {
+            let else_lines = self.translate_scoped_branch(ch[2], indent + 1)?;
+            out.push(format!("{pad}}} else {{"));
+            out.extend(else_lines);
+        }
+        out.push(format!("{pad}}}"));
+        Ok(out)
+    }
+
+    fn translate_while_stmt(
+        &mut self,
+        stmt: Cursor<'tu>,
+        indent: usize,
+        pad: &str,
+    ) -> Result<Vec<String>, String> {
+        let ch = stmt.children();
+        if ch.len() < 2 {
+            return Err("Malformed WHILE_STMT".to_string());
+        }
+        let lp_lbl = self.needs_loop_label(stmt).then(|| self.alloc_loop_label());
+        let lp_pfx = lp_lbl.as_ref().map(|l| format!("'{l}: ")).unwrap_or_default();
+        if ch[0].kind() == K::VAR_DECL {
+            if ch.len() < 3 {
+                return Err("Malformed WHILE_STMT condition decl".to_string());
+            }
+            let target = LoopTarget {
+                break_lbl: lp_lbl.clone(),
+                continue_lbl: lp_lbl,
+                continue_uses_break: false,
+            };
+            return self.with_lexical_scope(|this| {
+                this.with_loop_target(target, |this| {
+                    let mut out = vec![format!("{pad}{lp_pfx}loop {{")];
+                    out.extend(this.translate_var_decl(ch[0], indent + 1)?);
+                    let b = this
+                        .env
+                        .get(&ch[0].usr())
+                        .cloned()
+                        .ok_or_else(|| "Missing condition var in env".to_string())?;
+                    let cond_rust = this
+                        .cond_var_bool_expr(ch[0], &b)
+                        .or_else(|_| this.translate_bool_expr(ch[1]))?;
+                    out.push(format!("{pad}    if !({cond_rust}) {{ break; }}"));
+                    let body_lines = this.translate_scoped_branch(ch[2], indent + 1)?;
+                    out.extend(body_lines);
+                    out.push(format!("{pad}}}"));
+                    Ok(out)
+                })
+            });
+        }
+        let cond_rust = self.translate_bool_expr(ch[0])?;
+        let body_lines = self.with_loop_target(
+            LoopTarget {
+                break_lbl: lp_lbl.clone(),
+                continue_lbl: lp_lbl,
+                continue_uses_break: false,
+            },
+            |this| this.translate_scoped_branch(ch[1], indent + 1),
+        )?;
+        let mut out = vec![format!("{pad}{lp_pfx}while {cond_rust} {{")];
+        out.extend(body_lines);
+        out.push(format!("{pad}}}"));
+        Ok(out)
+    }
+
+    fn translate_do_stmt(
+        &mut self,
+        stmt: Cursor<'tu>,
+        indent: usize,
+        pad: &str,
+    ) -> Result<Vec<String>, String> {
+        let ch = stmt.children();
+        if ch.len() < 2 {
+            return Err("Malformed DO_STMT".to_string());
+        }
+        let lp_lbl = self.needs_loop_label(stmt).then(|| self.alloc_loop_label());
+        let lp_pfx = lp_lbl.as_ref().map(|l| format!("'{l}: ")).unwrap_or_default();
+        let wrap_body = Self::has_unscoped_continue(ch[0]);
+        let body_lbl = wrap_body.then(|| self.alloc_loop_label());
+        let body_indent = if wrap_body { indent + 2 } else { indent + 1 };
+        let body_lines = self.with_loop_target(
+            LoopTarget {
+                break_lbl: lp_lbl.clone(),
+                continue_lbl: if wrap_body { body_lbl.clone() } else { lp_lbl },
+                continue_uses_break: wrap_body,
+            },
+            |this| this.translate_scoped_branch(ch[0], body_indent),
+        )?;
+        let cond_rust = self.translate_bool_expr(ch[1])?;
+        let mut out = vec![format!("{pad}{lp_pfx}loop {{")];
+        if let Some(ref bl) = body_lbl {
+            out.push(format!("{pad}    '{bl}: {{"));
+            out.extend(body_lines);
+            out.push(format!("{pad}    }}"));
+        } else {
+            out.extend(body_lines);
+        }
+        out.push(format!("{pad}    if !({cond_rust}) {{ break; }}"));
+        out.push(format!("{pad}}}"));
+        Ok(out)
+    }
+
+    /// libclang omits an absent init, condition or increment from `FOR_STMT`
+    /// children; when fewer than three parts are present, the two `;` of the
+    /// header say which is which.
+    fn parse_for_header(
+        &self,
+        stmt: Cursor<'tu>,
+        parts: &[Cursor<'tu>],
+    ) -> (Option<Cursor<'tu>>, Option<Cursor<'tu>>, Option<Cursor<'tu>>, Option<Cursor<'tu>>) {
+        let (mut init, mut cond_decl, mut cond, mut inc) = (None, None, None, None);
+        if parts.len() == 3 && !parts.iter().any(|p| p.kind() == K::VAR_DECL) {
+            return (Some(parts[0]), None, Some(parts[1]), Some(parts[2]));
+        }
+        let toks = self.tu.tokens(stmt.extent());
+        let mut semis = Vec::new();
+        if toks.first().is_some_and(|t| t.spelling == "for") {
+            let mut depth = 0i32;
+            for t in &toks {
+                match t.spelling.as_str() {
+                    "(" | "[" | "{" => depth += 1,
+                    ")" | "]" | "}" => depth -= 1,
+                    ";" if depth == 1 => semis.push(t.start_offset),
+                    _ => {}
+                }
+                if semis.len() == 2 {
+                    break;
+                }
+            }
+        }
+        if semis.len() == 2 {
+            for &c in parts {
+                let at = c.extent().start_offset;
+                if at < semis[0] {
+                    init = Some(c);
+                } else if at < semis[1] {
+                    if c.kind() == K::VAR_DECL {
+                        cond_decl = Some(c);
+                    } else {
+                        cond = Some(c);
+                    }
+                } else {
+                    inc = Some(c);
+                }
+            }
+        } else {
+            match parts.len() {
+                0 => {}
+                1 => {
+                    if parts[0].kind() == K::DECL_STMT
+                        || parts[0].ty().canonical().kind() == TK::VOID
+                    {
+                        init = Some(parts[0]);
+                    } else {
+                        cond = Some(parts[0]);
+                    }
+                }
+                2 => {
+                    let p0_is_init = parts[0].kind() == K::DECL_STMT
+                        || parts[0].ty().canonical().kind() == TK::VOID
+                        || (parts[0].kind() == K::BINARY_OPERATOR
+                            && parts[0].binary_operator_spelling() == "="
+                            && (parts[1].kind() != K::BINARY_OPERATOR
+                                || parts[1].binary_operator_spelling() != "="));
+                    if p0_is_init {
+                        init = Some(parts[0]);
+                        if parts[1].ty().canonical().kind() == TK::VOID {
+                            inc = Some(parts[1]);
+                        } else {
+                            cond = Some(parts[1]);
+                        }
+                    } else {
+                        cond = Some(parts[0]);
+                        inc = Some(parts[1]);
+                    }
+                }
+                _ => {}
+            }
+        }
+        (init, cond_decl, cond, inc)
+    }
+
+    fn translate_for_stmt(
+        &mut self,
+        stmt: Cursor<'tu>,
+        indent: usize,
+        pad: &str,
+    ) -> Result<Vec<String>, String> {
+        let ch = stmt.children();
+        let Some((&body, parts)) = ch.split_last() else {
+            return Err("Malformed FOR_STMT".to_string());
+        };
+        let (init, cond_decl, cond, inc) = self.parse_for_header(stmt, parts);
+        // The init declaration's scope ends with the loop.
+        self.with_lexical_scope(|this| {
+            let mut out = vec![format!("{pad}{{")];
+            if let Some(init) = init {
+                out.extend(this.translate_stmt(init, indent + 1)?);
+            }
+            let single_pass_inc = inc.is_some_and(|i| this.is_single_pass_for_inc_goto(i, body));
+            let lp_lbl = (single_pass_inc || this.needs_loop_label(stmt))
+                .then(|| this.alloc_loop_label());
+            let lp_pfx = lp_lbl.as_ref().map(|l| format!("'{l}: ")).unwrap_or_default();
+            let mut cond_decl_lines = Vec::new();
+            if let Some(cd) = cond_decl {
+                cond_decl_lines.extend(this.translate_var_decl(cd, indent + 2)?);
+                let b = this
+                    .env
+                    .get(&cd.usr())
+                    .cloned()
+                    .ok_or_else(|| "Missing for-condition var in env".to_string())?;
+                let cond_rust = this
+                    .cond_var_bool_expr(cd, &b)
+                    .or_else(|_| {
+                        cond.map_or(Err("no cond".to_string()), |c| this.translate_bool_expr(c))
+                    })?;
+                cond_decl_lines.push(format!("{pad}        if !({cond_rust}) {{ break; }}"));
+            }
+            // `loop` rather than `while true`: rustc knows the former
+            // never completes, so a body that only returns typechecks.
+            let head = if cond_decl.is_some() {
+                format!("{lp_pfx}loop")
+            } else {
+                match cond {
+                    Some(c) => format!("{lp_pfx}while {}", this.translate_bool_expr(c)?),
+                    None => format!("{lp_pfx}loop"),
+                }
+            };
+            let wrap_body =
+                !single_pass_inc && inc.is_some() && Self::has_unscoped_continue(body);
+            let body_lbl = wrap_body.then(|| this.alloc_loop_label());
+            let body_indent = if wrap_body { indent + 3 } else { indent + 2 };
+            let body_lines = this.with_loop_target(
+                LoopTarget {
+                    break_lbl: lp_lbl.clone(),
+                    continue_lbl: if wrap_body { body_lbl.clone() } else { lp_lbl.clone() },
+                    continue_uses_break: wrap_body,
+                },
+                |this| {
+                    if body.kind() == K::COMPOUND_STMT {
+                        this.translate_compound(body, body_indent)
+                    } else {
+                        this.translate_stmt(body, body_indent)
+                    }
+                },
+            )?;
+            let inc_lines = if single_pass_inc {
+                let lbl = lp_lbl.as_deref().unwrap_or("");
+                vec![format!("{pad}        break '{lbl};")]
+            } else {
+                match inc {
+                    Some(i) => this.translate_stmt(i, indent + 2)?,
+                    None => Vec::new(),
+                }
+            };
+            out.push(format!("{pad}    {head} {{"));
+            out.extend(cond_decl_lines);
+            if let Some(ref bl) = body_lbl {
+                out.push(format!("{pad}        '{bl}: {{"));
+                out.extend(body_lines);
+                out.push(format!("{pad}        }}"));
+            } else {
+                out.extend(body_lines);
+            }
+            out.extend(inc_lines);
+            out.push(format!("{pad}    }}"));
+            out.push(format!("{pad}}}"));
+            Ok(out)
+        })
+    }
+
+    fn translate_decl_stmt(
+        &mut self,
+        stmt: Cursor<'tu>,
+        indent: usize,
+    ) -> Result<Vec<String>, String> {
+        let mut out = Vec::new();
+        for decl in stmt.children() {
+            // A type, alias or namespace introduced in the body (the
+            // local `struct` of `TRACE_EVENT`, a `using`, a
+            // `static_assert`) declares and runs nothing; a later use of
+            // the type is translated where it occurs.
+            if matches!(
+                decl.kind(),
+                K::STRUCT_DECL
+                    | K::CLASS_DECL
+                    | K::UNION_DECL
+                    | K::ENUM_DECL
+                    | K::TYPEDEF_DECL
+                    | K::TYPE_ALIAS_DECL
+                    | K::NAMESPACE_ALIAS
+                    | K::USING_DIRECTIVE
+                    | K::USING_DECLARATION
+                    | K::STATIC_ASSERT
+                    | K::FUNCTION_DECL
+            ) {
+                continue;
+            }
+            if decl.kind() == K::UNEXPOSED_DECL {
+                if self.tu.tokens(decl.extent()).iter().any(|t| t.spelling == "[") {
+                    out.extend(self.translate_decomposition_decl(decl, indent)?);
+                }
+                continue;
+            }
+            if decl.kind() != K::VAR_DECL {
+                return Err(format!("Unsupported decl in DECL_STMT: {:?}", decl.kind()));
+            }
+            out.extend(self.translate_var_decl(decl, indent)?);
+        }
+        Ok(out)
+    }
+
+    fn translate_switch_stmt(
+        &mut self,
+        stmt: Cursor<'tu>,
+        indent: usize,
+        pad: &str,
+    ) -> Result<Vec<String>, String> {
+        let ch = stmt.children();
+        if ch.len() < 2 {
+            return Err("Malformed SWITCH_STMT".to_string());
+        }
+        let init_semi = self.find_header_init_semi(stmt);
+        let has_init = ch[0].kind() != K::VAR_DECL
+            && (ch.len() >= 3
+                || matches!(ch[0].kind(), K::DECL_STMT | K::NULL_STMT)
+                || ch.get(1).is_some_and(|c| c.kind() == K::VAR_DECL)
+                || init_semi.is_some_and(|so| ch[0].extent().start_offset < so));
+        // LLVM 21 libclang omits `SwitchStmt::getInit()` from `children()`;
+        // recover any init `VAR_DECL` declared before `init_semi` via its
+        // references in the condition or body.
+        let mut recovered_inits: Vec<Cursor<'tu>> = Vec::new();
+        if !has_init {
+            if let Some(semi_off) = init_semi {
+                let sw_start = stmt.extent().start_offset;
+                let mut seen_init_usrs = HashSet::new();
+                for n in stmt.walk() {
+                    if n.kind() == K::DECL_REF_EXPR {
+                        if let Some(r) = n.referenced() {
+                            if r.kind() == K::VAR_DECL
+                                && !self.env.contains_key(&r.usr())
+                                && r.extent().start_offset >= sw_start
+                                && r.extent().end_offset <= semi_off
+                                && seen_init_usrs.insert(r.usr())
+                            {
+                                recovered_inits.push(r);
+                            }
+                        }
+                    }
+                }
+                recovered_inits.sort_by_key(|v| v.extent().start_offset);
+            }
+        }
+        let has_init_scope = has_init || !recovered_inits.is_empty();
+        self.with_lexical_scope(|this| {
+            let mut out = Vec::new();
+            let sw_pad = if has_init_scope {
+                out.push(format!("{pad}{{"));
+                if has_init {
+                    out.extend(this.translate_stmt(ch[0], indent + 1)?);
+                } else {
+                    for init_v in &recovered_inits {
+                        out.extend(this.translate_var_decl(*init_v, indent + 1)?);
+                    }
+                }
+                format!("{pad}    ")
+            } else {
+                pad.to_string()
+            };
+            let sw_indent = if has_init_scope { indent + 1 } else { indent };
+            let rest = if has_init { &ch[1..] } else { &ch[..] };
+            if rest.len() < 2 {
+                return Err("Malformed SWITCH_STMT after init".to_string());
+            }
+            let (cond_rust, body_stmt) = if rest[0].kind() == K::VAR_DECL {
+                if rest.len() < 3 {
+                    return Err("Malformed SWITCH_STMT condition decl".to_string());
+                }
+                out.extend(this.translate_var_decl(rest[0], sw_indent)?);
+                let b = this
+                    .env
+                    .get(&rest[0].usr())
+                    .cloned()
+                    .ok_or_else(|| "Missing switch condition var in env".to_string())?;
+                (b.rust_name, rest[2])
+            } else {
+                (this.translate_expr(rest[0])?, rest[1])
+            };
+            let mut pre_arm_decls: Vec<Cursor<'tu>> = Vec::new();
+            let mut arms: Vec<Vec<Cursor<'tu>>> = Vec::new();
+            for mut item in body_stmt.children() {
+                if matches!(item.kind(), K::CASE_STMT | K::DEFAULT_STMT) {
+                    while matches!(item.kind(), K::CASE_STMT | K::DEFAULT_STMT) {
+                        let sub = item.children();
+                        let Some(&last) = sub.last() else {
+                            break;
+                        };
+                        item = last;
+                    }
+                    arms.push(vec![item]);
+                } else if arms.is_empty() && item.kind() == K::DECL_STMT {
+                    pre_arm_decls.push(item);
+                } else {
+                    if arms.is_empty() {
+                        arms.push(Vec::new());
+                    }
+                    arms.last_mut().unwrap().push(item);
+                }
+            }
+            // Lower `switch` to a labeled block (never a `loop`) so an
+            // enclosing loop's `continue;` cannot accidentally target the
+            // switch and borrowck sees single-pass execution.
+            let sw_lbl = this.alloc_loop_label();
+            let (prev_cont, prev_uses_break) = this
+                .loop_stack
+                .last()
+                .map(|t| (t.continue_lbl.clone(), t.continue_uses_break))
+                .unwrap_or((None, false));
+            this.with_loop_target(
+                LoopTarget {
+                    break_lbl: Some(sw_lbl.clone()),
+                    continue_lbl: prev_cont,
+                    continue_uses_break: prev_uses_break,
+                },
+                |this| -> Result<(), String> {
+                    out.push(format!("{sw_pad}'{sw_lbl}: {{"));
+                    for d_stmt in pre_arm_decls {
+                        out.extend(this.translate_stmt(d_stmt, sw_indent + 1)?);
+                    }
+                    out.push(format!("{sw_pad}    let mut __oxid_sw = ({cond_rust}) as i64;"));
+                    for (arm_idx, arm_stmts) in arms.iter().enumerate() {
+                        out.push(format!("{sw_pad}    if __oxid_sw == {arm_idx}i64 {{"));
+                        for &s in arm_stmts {
+                            if s.kind() == K::COMPOUND_STMT {
+                                out.push(format!("{sw_pad}        {{"));
+                                out.extend(this.translate_compound(s, sw_indent + 3)?);
+                                out.push(format!("{sw_pad}        }}"));
+                            } else {
+                                out.extend(this.translate_stmt(s, sw_indent + 2)?);
+                            }
+                        }
+                        let next_arm = arm_idx + 1;
+                        out.push(format!("{sw_pad}        __oxid_sw = {next_arm}i64;"));
+                        out.push(format!("{sw_pad}    }}"));
+                    }
+                    out.push(format!("{sw_pad}}}"));
+                    Ok(())
+                },
+            )?;
+            if has_init_scope {
+                out.push(format!("{pad}}}"));
+            }
+            Ok(out)
+        })
+    }
+
+    fn try_translate_local_assign_stmt(
+        &mut self,
+        stmt: Cursor<'tu>,
+        pad: &str,
+    ) -> Result<Option<Vec<String>>, String> {
+        let ch = stmt.children();
+        if ch.len() != 2 {
+            return Ok(None);
+        }
+        let (lhs, rhs) = (ch[0], ch[1]);
+        let op = stmt.binary_operator_spelling();
+        if op.is_empty()
+            || !matches!(
+                op.as_str(),
+                "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>="
+            )
+            || lhs.kind() != K::DECL_REF_EXPR
+        {
+            return Ok(None);
+        }
+        let Some(r) = lhs.referenced() else {
+            return Ok(None);
+        };
+        let Some(b) = self.env.get(&r.usr()).cloned() else {
+            return Ok(None);
+        };
+        let is_ptr_var = b.type_info.pointee_ty.is_empty()
+            && matches!(b.type_info.category, TypeCategory::Ptr | TypeCategory::MutRef);
+        if !(matches!(
+            b.type_info.category,
+            TypeCategory::Bool
+                | TypeCategory::Int
+                | TypeCategory::Uint
+                | TypeCategory::Float
+                | TypeCategory::Enum
+        ) || (op == "=" && is_ptr_var))
+        {
+            return Ok(None);
+        }
+        if b.type_info.category == TypeCategory::Bool && op != "=" {
+            let r_bool = self.translate_bool_expr(rhs)?;
+            if matches!(op.as_str(), "|=" | "&=" | "^=") {
+                return Ok(Some(vec![format!("{pad}{} {op} {r_bool};", b.rust_name)]));
+            }
+            let bin_op = &op[..op.len() - 1];
+            return Ok(Some(vec![format!(
+                "{pad}{} = (({} as i64) {bin_op} ({r_bool} as i64)) != 0;",
+                b.rust_name, b.rust_name
+            )]));
+        }
+        let next_ctx = if is_ptr_var && self.expr_borrows_this_or_local(rhs) {
+            self.eval_ctx.with_local_ref_init(true)
+        } else {
+            self.eval_ctx
+        };
+        let mut r_rhs = self.with_eval_ctx(next_ctx, |this| this.translate_expr(rhs))?;
+        if b.type_info.category == TypeCategory::MutRef {
+            let rhs_clean = analyzer::strip_implicit(rhs);
+            if rhs_clean.kind() == K::DECL_REF_EXPR
+                && rhs_clean
+                    .referenced()
+                    .and_then(|rc| self.env.get(&rc.usr()))
+                    .is_some_and(|rb| rb.type_info.category == TypeCategory::MutRef)
+                && !r_rhs.ends_with(".reborrow()")
+                && !r_rhs.ends_with(".into_mut()")
             {
-                let void_ti = TypeInfo::void();
-                let r_expr = self.emit_value_thunk(stmt, &void_ti)?;
-                return Ok(vec![format!("{pad}{r_expr};")]);
+                r_rhs = format!("{r_rhs}.reborrow()");
             }
-            let r_expr = self.translate_expr(stmt)?;
+        }
+        if op != "=" {
+            let lhs_ty = &b.type_info.rust_scalar_ty;
+            let rhs_cat = classify_type(rhs.ty())
+                .map(|t| t.category)
+                .unwrap_or(TypeCategory::Int);
+            if matches!(
+                b.type_info.category,
+                TypeCategory::Int | TypeCategory::Uint | TypeCategory::Enum
+            ) {
+                let bin_op = &op[..op.len() - 1];
+                if rhs_cat == TypeCategory::Float && matches!(bin_op, "+" | "-" | "*" | "/" | "%") {
+                    return Ok(Some(vec![format!(
+                        "{pad}{} = (({} as f64) {bin_op} ({r_rhs} as f64)) as {lhs_ty};",
+                        b.rust_name, b.rust_name
+                    )]));
+                }
+                if matches!(op.as_str(), "<<=" | ">>=") {
+                    return Ok(Some(vec![format!(
+                        "{pad}{} {op} ({r_rhs}) as u32;",
+                        b.rust_name
+                    )]));
+                }
+                return Ok(Some(vec![format!(
+                    "{pad}{} {op} ({r_rhs}) as {lhs_ty};",
+                    b.rust_name
+                )]));
+            }
+            if b.type_info.category == TypeCategory::Float {
+                let cast_src = if rhs_cat == TypeCategory::Bool {
+                    format!("({r_rhs} as u8)")
+                } else {
+                    format!("({r_rhs})")
+                };
+                return Ok(Some(vec![format!(
+                    "{pad}{} {op} {cast_src} as {lhs_ty};",
+                    b.rust_name
+                )]));
+            }
+        }
+        if op == "=" && crate::kernel::is_c_mode() {
+            if let Ok(rhs_ti) = classify_type(rhs.ty()) {
+                if is_ptr_var
+                    && matches!(rhs_ti.category, TypeCategory::Ptr | TypeCategory::MutRef)
+                    && !b.type_info.nominal_ty.is_empty()
+                    && !rhs_ti.nominal_ty.is_empty()
+                    && rhs_ti.nominal_ty != b.type_info.nominal_ty
+                    && !r_rhs.ends_with(&format!(".upcast::<{}>()", b.type_info.nominal_ty))
+                {
+                    self.upcasts
+                        .insert((rhs_ti.nominal_ty, b.type_info.nominal_ty.clone()));
+                    r_rhs = format!("{r_rhs}.upcast::<{}>()", b.type_info.nominal_ty);
+                } else if matches!(
+                    b.type_info.category,
+                    TypeCategory::Int
+                        | TypeCategory::Uint
+                        | TypeCategory::Float
+                        | TypeCategory::Enum
+                ) && matches!(
+                    rhs_ti.category,
+                    TypeCategory::Bool
+                        | TypeCategory::Int
+                        | TypeCategory::Uint
+                        | TypeCategory::Float
+                        | TypeCategory::Enum
+                ) && rhs_ti.rust_scalar_ty != b.type_info.rust_scalar_ty
+                {
+                    r_rhs = format!("({r_rhs} as {})", b.type_info.rust_scalar_ty);
+                }
+            }
+        }
+        Ok(Some(vec![format!("{pad}{} {op} {r_rhs};", b.rust_name)]))
+    }
+
+    fn translate_expr_stmt(
+        &mut self,
+        stmt: Cursor<'tu>,
+        pad: &str,
+    ) -> Result<Vec<String>, String> {
+        let k = stmt.kind();
+        if matches!(k, K::BINARY_OPERATOR | K::COMPOUND_ASSIGN_OPERATOR) {
+            if let Some(lines) = self.try_translate_local_assign_stmt(stmt, pad)? {
+                return Ok(lines);
+            }
+        }
+        let stmt_ti = classify_type(stmt.ty()).unwrap_or_else(|_| TypeInfo::void());
+        if (matches!(
+            stmt_ti.category,
+            TypeCategory::Record
+                | TypeCategory::ScopedRecord
+                | TypeCategory::MutRef
+                | TypeCategory::ConstRef
+                | TypeCategory::Ptr
+        ) && !self.is_direct_oxidized_call(analyzer::strip_implicit(stmt)))
+            || matches!(
+                k,
+                K::BINARY_OPERATOR
+                    | K::COMPOUND_ASSIGN_OPERATOR
+                    | K::UNARY_OPERATOR
+                    | K::UNARY_EXPR
+                    | K::PAREN_EXPR
+                    | K::CSTYLE_CAST_EXPR
+                    | K::CXX_STATIC_CAST_EXPR
+                    | K::CXX_REINTERPRET_CAST_EXPR
+                    | K::CXX_CONST_CAST_EXPR
+                    | K::CXX_FUNCTIONAL_CAST_EXPR
+                    | K::CXX_TEMPORARY_OBJECT_EXPR
+                    | K::COMPOUND_LITERAL_EXPR
+                    | K::STMT_EXPR
+                    | K::DECL_REF_EXPR
+            )
+        {
+            let void_ti = TypeInfo::void();
+            let r_expr = self.emit_value_thunk(stmt, &void_ti)?;
             return Ok(vec![format!("{pad}{r_expr};")]);
         }
-
-        Err(format!("Unsupported statement kind: {:?} at line {}", k, stmt.location().line))
+        let r_expr = self.translate_expr(stmt)?;
+        Ok(vec![format!("{pad}{r_expr};")])
     }
 
     pub(super) fn translate_var_decl(
