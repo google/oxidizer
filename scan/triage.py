@@ -134,10 +134,15 @@ def header_source(path, name):
   if len(parts) < 2:
     return ''
   cls = parts[-2]
-  hdr_rel = re.sub(r'\.(c|cc|cpp|mm)$', '.h', path)
-  hdr_abs = os.path.join(SRC, hdr_rel)
-  if hdr_rel == path or not os.path.exists(hdr_abs):
+  hdr_rel = None
+  for ext in ('.h', '.hpp'):
+    cand = re.sub(r'\.(c|cc|cpp|cxx|mm)$', ext, path)
+    if cand != path and os.path.exists(os.path.join(SRC, cand)):
+      hdr_rel = cand
+      break
+  if not hdr_rel:
     return ''
+  hdr_abs = os.path.join(SRC, hdr_rel)
   with open(hdr_abs, encoding='utf-8', errors='replace') as f:
     lines = f.read().split('\n')
   pat = re.compile(rf'^(\s*)(?:class|struct)\s+(?:\w+\s+)*{re.escape(cls)}\b')
@@ -280,11 +285,21 @@ def main():
     '--filter-cmd', help='command that scores a bundle (stdin) as JSON'
   )
   parser.add_argument('--limit', type=int, default=100)
-  parser.add_argument('--src-root', help='source root directory (defaults to Chromium src)')
+  parser.add_argument(
+    '--src-root',
+    help='source root directory (defaults to src_root recorded in scan summary.json)',
+  )
   args = parser.parse_args()
+  global SRC
   if args.src_root:
-    global SRC
     SRC = os.path.abspath(args.src_root)
+  else:
+    summary_path = os.path.join(args.scan, 'summary.json')
+    if os.path.exists(summary_path):
+      with open(summary_path, encoding='utf-8') as f:
+        recorded_root = json.load(f).get('src_root')
+      if recorded_root and os.path.isdir(recorded_root):
+        SRC = os.path.abspath(recorded_root)
 
   rows = []
   with open(os.path.join(args.scan, 'verdicts.jsonl'), encoding='utf-8') as f:

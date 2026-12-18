@@ -13,19 +13,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Runs the oxidizable translator over every in-scope translation unit of a
-build directory and writes one scan: per-TU reports and models, a verdict
-per function, and a summary.
+"""Runs the oxidizer translator over every in-scope translation unit of a
+build directory or compile database and writes one scan: per-TU reports
+and models, a verdict per function, and a summary.
 
-The compile database of the build directory is the source of truth for
-which files exist and with which flags they compile. The translator sees
-each file exactly as the compiler did. Translation units are cached by the
-content of everything that decides a verdict: the translator binary, the
-flags, the source, and every header the compile read (from the depfile the
-compile wrote), so a second scan of an unchanged tree costs nothing but
-hashing.
+The compile database is the source of truth for which files exist and
+with which flags they compile. The translator sees each file exactly as
+the compiler did. Translation units are cached by the content of
+everything that decides a verdict: the translator binary, the flags, the
+source, and every header the compile read (from the depfile the compile
+wrote), so a second scan of an unchanged tree costs nothing but hashing.
 
-  scan.py --build-dir out/android_x64 --out /tmp/scans/1 [--build]
+  scan.py --src-root /path/to/chrome/src --build-dir /path/to/chrome/src/out/android_x64 --out /tmp/scans/1 [--build]
+  scan.py --src-root /path/to/project --compdb /path/to/build/compile_commands.json --out /tmp/scans/1
 
 Outputs under --out:
   reports/<path>.json   the translator's report per TU
@@ -34,7 +34,8 @@ Outputs under --out:
                         verdict, codes, cpp_line, reason
   VERDICTS.txt          the same, one readable line per function
   summary.json          counts, unknown reasons, timings, identity of the
-                        scan (revision, translator, scope, compile database)
+                        scan (revision, src_root, profile, translator,
+                        scope, build directory)
 """
 
 import argparse
@@ -51,17 +52,36 @@ import sys
 import tempfile
 import time
 
+def is_chromium_checkout(src_root):
+  return os.path.exists(os.path.join(src_root, 'DEPS')) and os.path.exists(
+    os.path.join(src_root, 'third_party')
+  )
+
+
+def default_oxidizer():
+  candidates = []
+  cargo_target = os.environ.get('CARGO_TARGET_DIR')
+  if cargo_target:
+    candidates.append(os.path.join(cargo_target, 'release', 'oxidizer'))
+    candidates.append(os.path.join(cargo_target, 'debug', 'oxidizer'))
+  candidates.extend([
+    os.path.join(_REPO_ROOT, 'target', 'release', 'oxidizer'),
+    os.path.join(_REPO_ROOT, 'target', 'debug', 'oxidizer'),
+  ])
+  on_path = shutil.which('oxidizer')
+  if on_path:
+    candidates.append(on_path)
+  for cand in candidates:
+    if os.path.exists(cand):
+      return cand
+  return candidates[0]
+
+
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 _REPO_ROOT = os.path.dirname(_SCRIPT_DIR)
 _FOUR_UP = os.path.dirname(os.path.dirname(_REPO_ROOT))
-SRC = (
-  _FOUR_UP
-  if os.path.exists(os.path.join(_FOUR_UP, 'DEPS'))
-  and os.path.exists(os.path.join(_FOUR_UP, 'third_party'))
-  else _REPO_ROOT
-)
+SRC = _FOUR_UP if is_chromium_checkout(_FOUR_UP) else _REPO_ROOT
 DEFAULT_SCOPE = os.path.join(_SCRIPT_DIR, 'scope.txt')
-OXIDIZER_NINJA_TARGET = 'clang_x64/oxidizer'
 # Flags whose value is a path into the build directory and nothing else; they
 # do not decide a verdict and would defeat the cache across build dirs.
 NON_SEMANTIC_FLAGS_WITH_VALUE = ('-o', '-MF', '-MT', '-MQ')
@@ -133,8 +153,9 @@ def src_relative(base_dir, file_in_command, src_root=SRC):
 
 def split_command(command, file_in_command=''):
   """The compiler flags of a compile database entry: no compiler, no source,
-  no output or depfile paths."""
-  argv = shlex.split(command)
+  no output or depfile paths. Accepts either a shell string (`command`) or
+  an argument vector (`arguments`)."""
+  argv = shlex.split(command) if isinstance(command, str) else list(command)
   flags = []
   i = 1  # argv[0] is the compiler.
   while i < len(argv):
@@ -203,11 +224,17 @@ def resource_dir(src_root=SRC):
   )
   if dirs:
     return sorted(dirs)[-1]
+  libclang_path = os.environ.get('LIBCLANG_PATH')
+  if libclang_path:
+    lc_dirs = glob.glob(os.path.join(libclang_path, 'clang', '*'))
+    if lc_dirs:
+      return sorted(lc_dirs)[-1]
   for clang_bin in (
     'clang',
     'clang-21',
     'clang-20',
     'clang-19',
+    'clang-18',
     '/usr/lib/llvm-21/bin/clang',
   ):
     resolved = shutil.which(clang_bin) if not os.path.isabs(clang_bin) else clang_bin
@@ -225,31 +252,33 @@ def resource_dir(src_root=SRC):
 
 class Scan:
   def __init__(self, args):
-    self.build_dir = os.path.abspath(args.build_dir)
-    self.src_root = os.path.abspath(args.src_root) if args.src_root else SRC
     self.compdb_path = os.path.abspath(args.compdb) if args.compdb else None
+    if args.build_dir:
+      self.build_dir = os.path.abspath(args.build_dir)
+    elif self.compdb_path:
+      self.build_dir = os.path.dirname(self.compdb_path)
+    else:
+      sys.exit('Provide --build-dir or --compdb')
+    self.src_root = os.path.abspath(args.src_root) if args.src_root else SRC
+    self.is_chromium = is_chromium_checkout(self.src_root)
     self.out = os.path.abspath(args.out)
     self.jobs = args.jobs or os.cpu_count()
     self.timeout = args.timeout
     self.cache_dir = os.path.abspath(args.cache_dir) if args.cache_dir else None
     self.profile = args.profile
-    if args.scope and os.path.exists(args.scope):
+    if args.scope:
+      if not os.path.exists(args.scope):
+        sys.exit(f'scope file not found: {args.scope}')
       self.rules = read_scope(args.scope)
       self.scope_hash = sha256_file(args.scope)
+    elif self.is_chromium and not self.compdb_path and os.path.exists(DEFAULT_SCOPE):
+      self.rules = read_scope(DEFAULT_SCOPE)
+      self.scope_hash = sha256_file(DEFAULT_SCOPE)
     else:
       self.rules = [(True, '*')]
       self.scope_hash = 'all'
-    if args.oxidizer:
-      self.oxidizer = os.path.abspath(args.oxidizer)
-    else:
-      candidates = [
-        os.path.join(self.build_dir, OXIDIZER_NINJA_TARGET),
-        os.path.join(self.build_dir, 'oxidizer'),
-        os.path.join(self.src_root, 'out', 'Default', OXIDIZER_NINJA_TARGET),
-        os.path.join(_REPO_ROOT, 'target', 'release', 'oxidizer'),
-        os.path.join(_REPO_ROOT, 'target', 'debug', 'oxidizer'),
-      ]
-      self.oxidizer = next((c for c in candidates if os.path.exists(c)), candidates[0])
+    self.explicit_oxidizer = bool(args.oxidizer)
+    self.oxidizer = os.path.abspath(args.oxidizer) if args.oxidizer else default_oxidizer()
     if args.rustc:
       self.rustc = os.path.abspath(args.rustc)
     else:
@@ -267,9 +296,10 @@ class Scan:
   def ensure_translator(self):
     if os.path.exists(self.oxidizer):
       return
-    subprocess.check_call(
-      ['autoninja', '-C', self.build_dir, OXIDIZER_NINJA_TARGET]
-    )
+    if self.explicit_oxidizer:
+      sys.exit(f'{self.oxidizer} does not exist')
+    subprocess.check_call(['cargo', 'build', '--release'], cwd=_REPO_ROOT)
+    self.oxidizer = default_oxidizer()
 
   def select(self, db):
     by_path = {}
@@ -279,14 +309,17 @@ class Scan:
         continue
       entry_dir = e.get('directory', self.build_dir)
       rel = src_relative(entry_dir, f_raw, self.src_root)
+      if rel == '..' or rel.startswith('..' + os.sep):
+        continue
       if not in_scope(self.rules, rel):
         continue
+      cmd = e.get('arguments') if 'arguments' in e else e['command']
       cand = {
         'path': rel,
         'abs_path': os.path.normpath(os.path.join(entry_dir, f_raw)),
         'directory': entry_dir,
         'output': e.get('output', rel + '.o'),
-        'flags': split_command(e['command'], f_raw),
+        'flags': split_command(cmd, f_raw),
       }
       prev = by_path.get(rel)
       if prev is None or (
@@ -298,14 +331,21 @@ class Scan:
   def build_objects(self, entries):
     """Compiles the in-scope objects so that generated headers and depfiles
     exist. Objects already present on disk are skipped unless force-built."""
+    if not os.path.exists(os.path.join(self.build_dir, 'build.ninja')):
+      return
     outputs = [
       e['output']
       for e in entries
       if not os.path.exists(os.path.join(self.build_dir, e['output']))
     ]
+    builder = (
+      (shutil.which('autoninja') or find_ninja(self.src_root))
+      if self.is_chromium
+      else find_ninja(self.src_root)
+    )
     for i in range(0, len(outputs), 500):
       subprocess.check_call(
-        ['autoninja', '-C', self.build_dir] + outputs[i : i + 500]
+        [builder, '-C', self.build_dir] + outputs[i : i + 500]
       )
 
   def cache_key(self, entry, translator_hash):
@@ -329,7 +369,9 @@ class Scan:
   def entry_profile(self, entry):
     if self.profile:
       return self.profile
-    return None if entry['path'].endswith('.c') else 'chromium'
+    if entry['path'].endswith('.c'):
+      return None
+    return 'chromium' if self.is_chromium else None
 
   def run_one(self, entry, translator_hash):
     """Returns (report dict, timing dict, cache_hit)."""
@@ -522,9 +564,14 @@ def main():
   parser = argparse.ArgumentParser(
     description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
   )
-  parser.add_argument('--build-dir', required=True)
+  parser.add_argument(
+    '--build-dir',
+    help='build directory (optional when --compdb is given)',
+  )
   parser.add_argument('--compdb', help='explicit compile_commands.json path')
-  parser.add_argument('--src-root', help='source root directory (defaults to Chrome src)')
+  parser.add_argument(
+    '--src-root', help='source root directory (defaults to repo or enclosing Chromium src)'
+  )
   parser.add_argument('--oxidizer', help='explicit oxidizer binary path')
   parser.add_argument('--rustc', help='explicit rustc binary path')
   parser.add_argument('--out', required=True, help='directory for this scan')
@@ -533,25 +580,26 @@ def main():
   parser.add_argument('--timeout', type=int, default=120, help='seconds per TU')
   parser.add_argument(
     '--profile',
-    help='explicit oxidizer profile (defaults to chromium for C++ TUs, inferred for .c)',
+    help='explicit oxidizer profile (defaults to chromium on Chromium checkouts, inferred otherwise)',
   )
   parser.add_argument('--cache-dir', help='reuse reports of unchanged TUs')
   parser.add_argument(
     '--build',
     action='store_true',
     help='compile the in-scope objects first (generated '
-    'headers and depfiles), and the translator if missing',
+    'headers and depfiles), and build oxidizer via cargo if missing',
   )
   parser.add_argument('--limit', type=int, help='scan only the first N TUs')
   args = parser.parse_args()
-  if args.scope is None and not args.compdb and not args.src_root:
-    args.scope = DEFAULT_SCOPE
 
   scan = Scan(args)
   if args.build:
     scan.ensure_translator()
   if not os.path.exists(scan.oxidizer):
-    sys.exit(f'{scan.oxidizer} is missing; pass --build')
+    sys.exit(
+      f'{scan.oxidizer} is missing; build with `cargo build --release`, '
+      f'pass --oxidizer, or pass --build'
+    )
   translator_hash = sha256_file(scan.oxidizer)[:16]
 
   started = time.monotonic()
@@ -622,7 +670,9 @@ def main():
   revision = rev_proc.stdout.strip() if rev_proc.returncode == 0 else 'unknown'
   summary = {
     'revision': revision,
+    'src_root': scan.src_root,
     'build_dir': scan.build_dir,
+    'profile': scan.profile or ('chromium' if scan.is_chromium else 'auto'),
     'translator': translator_hash,
     'scope': scan.scope_hash,
     'translation_units': len(entries),

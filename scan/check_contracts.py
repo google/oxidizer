@@ -13,11 +13,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Audits src/chrome.rs contract rule coverage against real C++ TUs.
+"""Audits built-in Chrome and Abseil contract rule coverage against real C++ TUs.
 
 Invokes `oxidizer --audit-chrome-contracts` across one or more sources (or a
-build directory's compile database via `--build-dir`) and prints matched vs.
-unmatched rules to catch upstream Chromium type/method signature drift.
+build directory's compile database via `--build-dir` / `--compdb`) and prints
+matched vs. unmatched rules to catch upstream type/method signature drift.
 """
 
 import argparse
@@ -49,9 +49,12 @@ def audit_one(oxidizer, source, cwd, clang_flags, work_dir, idx):
 
 def main():
   parser = argparse.ArgumentParser(description=__doc__)
-  parser.add_argument('--oxidizer', required=True, help='path to oxidizer binary')
-  parser.add_argument('--build-dir', help='Chromium build dir to sample TUs from')
-  parser.add_argument('--src-root', help='source root (defaults to Chrome src)')
+  parser.add_argument(
+    '--oxidizer',
+    help='path to oxidizer binary (defaults to cargo target/release/oxidizer)',
+  )
+  parser.add_argument('--build-dir', help='build dir to sample TUs from')
+  parser.add_argument('--src-root', help='source root (defaults to repo or enclosing Chromium src)')
   parser.add_argument('--compdb', help='explicit compile_commands.json path')
   parser.add_argument('--limit', type=int, default=64, help='max TUs from compdb')
   parser.add_argument('--jobs', type=int, default=min(16, os.cpu_count() or 4))
@@ -69,22 +72,37 @@ def main():
     argv, extra_clang = argv[:split], argv[split + 1 :]
   args = parser.parse_args(argv)
 
+  oxidizer_bin = os.path.abspath(args.oxidizer) if args.oxidizer else scan_lib.default_oxidizer()
+  if not os.path.exists(oxidizer_bin):
+    sys.exit(f'{oxidizer_bin} not found; build with `cargo build --release` or pass --oxidizer')
+
   tasks = []
-  if args.build_dir:
-    build_dir = os.path.abspath(args.build_dir)
+  if args.build_dir or args.compdb:
+    compdb_path = os.path.abspath(args.compdb) if args.compdb else None
+    build_dir = (
+      os.path.abspath(args.build_dir)
+      if args.build_dir
+      else os.path.dirname(compdb_path)
+    )
     src_root = os.path.abspath(args.src_root) if args.src_root else scan_lib.SRC
     rdir = scan_lib.resource_dir(src_root)
-    db = scan_lib.compile_database(build_dir, args.compdb, src_root)
-    for entry in db[: args.limit]:
-      src = entry.get('abs_path') or os.path.join(src_root, entry['path'])
+    db = scan_lib.compile_database(build_dir, compdb_path, src_root)
+    for entry in db:
+      if len(tasks) >= args.limit:
+        break
+      f_raw = entry['file']
+      if f_raw.endswith(('.S', '.s', '.mod.c')):
+        continue
       cwd = entry.get('directory') or build_dir
-      flags = entry['flags'] + ['-resource-dir', rdir] + extra_clang
+      src = os.path.normpath(os.path.join(cwd, f_raw))
+      cmd = entry.get('arguments') if 'arguments' in entry else entry['command']
+      flags = scan_lib.split_command(cmd, f_raw) + ['-resource-dir', rdir] + extra_clang
       tasks.append((src, cwd, flags))
   for src in args.sources:
     tasks.append((os.path.abspath(src), os.getcwd(), extra_clang))
 
   if not tasks:
-    parser.error('Provide --build-dir or at least one source file')
+    parser.error('Provide --build-dir, --compdb, or at least one source file')
 
   matched = set()
   all_rules = set()
@@ -92,7 +110,7 @@ def main():
   with tempfile.TemporaryDirectory(prefix='oxid-audit-') as work_dir:
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
       futs = [
-        pool.submit(audit_one, args.oxidizer, src, cwd, flags, work_dir, i)
+        pool.submit(audit_one, oxidizer_bin, src, cwd, flags, work_dir, i)
         for i, (src, cwd, flags) in enumerate(tasks)
       ]
       for fut in concurrent.futures.as_completed(futs):
@@ -107,7 +125,7 @@ def main():
   unmatched = sorted(all_rules - matched)
   print(
     f'Audited {len(tasks)} TUs ({len(errors)} errors): '
-    f'{len(matched)}/{len(all_rules)} Chromium contract rules matched'
+    f'{len(matched)}/{len(all_rules)} built-in contract rules matched'
   )
   for err in errors[:10]:
     print(f'ERROR: {err}', file=sys.stderr)
