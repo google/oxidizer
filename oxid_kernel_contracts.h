@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#ifndef TOOLS_OXIDIZABLE_OXID_KERNEL_CONTRACTS_H_
-#define TOOLS_OXIDIZABLE_OXID_KERNEL_CONTRACTS_H_
+#ifndef OXIDIZER_OXID_KERNEL_CONTRACTS_H_
+#define OXIDIZER_OXID_KERNEL_CONTRACTS_H_
 
 struct __attribute__((annotate("rust::atomic"))) refcount_struct;
 struct __attribute__((annotate("rust::atomic"))) static_key;
@@ -29,4 +29,4 @@ struct __attribute__((annotate("rust::lock"))) raw_spinlock;
 struct __attribute__((annotate("rust::lock"))) mutex;
 struct __attribute__((annotate("rust::lock"))) rw_semaphore;
 
-#endif  // TOOLS_OXIDIZABLE_OXID_KERNEL_CONTRACTS_H_
+#endif  // OXIDIZER_OXID_KERNEL_CONTRACTS_H_

@@ -15,23 +15,31 @@ code without migrating the production codebase.
   translator (`oxidizer`).
 * `oxid_std_contracts.h`, `oxid_kernel_contracts.h`: Header-level lifetime,
   borrow, and thread-safety contract annotations (both libc++ and libstdc++
-  are supported). Chromium, Blink, Abseil, Oilpan, and JNI contracts are
-  maintained in a single source of truth in `src/chrome.rs`.
+  are supported). Built-in out-of-line contracts for Abseil (`src/abseil.rs`)
+  apply under both `cpp` and `chromium` profiles; Chromium, Blink, Oilpan, and
+  JNI contracts (`src/chrome.rs`) apply under `chromium`.
 * `CONTRACTS.md`: Reference for all supported `rust::*`, `gsl::*`, `clang::*`,
   and thread-safety contract annotations.
-* `tests/`: Standalone Rust integration tests runnable via `cargo test`.
+* `tests/`: Standalone Rust integration tests runnable via `cargo test`
+  (including standalone coverage of all 11 canonical bug archetypes).
 * `testdata/` and `check_testdata.py`: Golden translation and verdict test suite.
 * `specimens/`: Synthetic C++ regression specimens covering ownership,
   aliasing, and concurrency bug archetypes.
-* `scan/`: Batch scripts (`scan.py`, `triage.py`, `delta.py`) for running
-  `oxidizer` across a build directory and triaging findings.
+* `scan/`: Batch scripts (`scan.py`, `triage.py`, `delta.py`,
+  `check_contracts.py`) for running `oxidizer` across a build directory or
+  `compile_commands.json`, triaging findings, and auditing built-in contracts.
 
 ## Requirements
 
-* Rust toolchain 1.85 or newer (`cargo` and `rustc`, supporting Rust edition 2024).
-* `libclang` (LLVM 19+; tested with LLVM 21). Set `LIBCLANG_PATH` if
-  `libclang.so` is not in the default linker search path (for example,
-  `LIBCLANG_PATH=/usr/lib/llvm-21/lib`).
+* Rust toolchain 1.85 or newer (`cargo` and `rustc`; the crate compiles as Rust
+  edition 2021 and invokes `rustc --edition=2024` to check generated shadow
+  models).
+* `libclang` (LLVM 21+, required for `clang_visitCXXMethods`; tested with LLVM
+  21 and 24). Set `LIBCLANG_PATH` when `libclang` is not in the default linker
+  search path (for example, `LIBCLANG_PATH=/usr/lib/llvm-21/lib` on
+  Debian/Ubuntu or `LIBCLANG_PATH=$(brew --prefix llvm)/lib` on macOS).
+  `build.rs` embeds `-Wl,-rpath,$LIBCLANG_PATH` so the built binary locates
+  `libclang` at runtime.
 
 ## Building and Running
 
@@ -54,19 +62,21 @@ LIBCLANG_PATH=/usr/lib/llvm-21/lib cargo build --release
 * `--profile <cpp|chromium|c|linux-kernel>`: Optional. Analysis profile. When
   omitted, inferred from the file extension and clang flags (`-D__KERNEL__` or
   `-D__ANDROID_COMMON_KERNEL__` selects `linux-kernel`; `.c` or `-x c` /
-  `-std=c*` selects plain `c`; everything else selects pure `cpp`). Pure `cpp`
-  loads only standard library contracts (`oxid_std_contracts.h`). Chromium
-  domain rules and out-of-line contracts apply only under `chromium`. Plain `c`
-  stays fail-closed on mutable globals and external pointer escapes; Linux
-  kernel domain rules apply only under `linux-kernel`.
+  `-std=c*` selects plain `c`; everything else selects `cpp`). `cpp` loads
+  standard library contracts (`oxid_std_contracts.h`) and Abseil contracts
+  (`src/abseil.rs`). Chromium domain rules and out-of-line contracts
+  (`src/chrome.rs`) apply only under `chromium`. Plain `c` stays fail-closed on
+  mutable globals and external pointer escapes; Linux kernel domain rules apply
+  only under `linux-kernel`.
 * `--contracts <header>`: Optional, repeatable. Pre-include an additional
   contract header (`-include <header>`).
 * `--no-default-contracts`: Optional. Disable automatic pre-inclusion of
   `oxid_std_contracts.h` / `oxid_kernel_contracts.h` and built-in out-of-line
-  core library contracts.
+  Abseil and Chromium contracts.
 * `--audit-chrome-contracts <path>`: Optional. Walk declarations in the parsed
   TU (including included headers) and write a JSON report of matched and
-  unmatched `src/chrome.rs` contract rules to detect upstream signature drift.
+  unmatched built-in contract rules (`src/chrome.rs` and `src/abseil.rs`) to
+  detect upstream signature drift.
 * `-- <clang-flags...>`: Flags forwarded to `libclang`.
 
 ## Running Tests

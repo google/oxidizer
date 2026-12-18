@@ -7,14 +7,22 @@ unit boundaries.
 
 Bundled headers (`oxid_std_contracts.h` for C++ libc++/libstdc++ and
 `oxid_kernel_contracts.h` for `--profile=linux-kernel`) and built-in
-out-of-line contracts for Chromium, Blink, Oilpan, Abseil, and JNI APIs
-(`src/chrome.rs`, covering type, method, parameter, enum-trait, lock, and
-Mojo `*Proxy` callback rules under `--profile=chromium`) are active
-automatically for their respective profile unless `--no-default-contracts`
-is passed. Pure `--profile=cpp` loads only `oxid_std_contracts.h` and
-disables Chromium rules and contracts. Custom headers can be added via
-`--contracts <path>`, and `--audit-chrome-contracts <path>` audits rule
-coverage against real headers to detect upstream signature drift.
+out-of-line contracts are active automatically for their respective profile
+unless `--no-default-contracts` is passed:
+
+* `src/abseil.rs`: Abseil C++ (`absl::Mutex`, `absl::MutexLock`,
+  `absl::WriterMutexLock`, `absl::Notification`, `absl::Status`,
+  `absl::StatusOr`, `absl::Duration`, `absl::Time`, `absl::InlinedVector`,
+  `absl::FixedArray`, hash/btree containers, `absl::Span`, `absl::FunctionRef`,
+  `absl::AnyInvocable`), active under both `--profile=cpp` and
+  `--profile=chromium`.
+* `src/chrome.rs`: Chromium, Blink, Oilpan, and JNI APIs (covering type,
+  method, parameter, enum-trait, lock, and Mojo `*Proxy` callback rules),
+  active under `--profile=chromium`.
+
+Custom headers can be added via `--contracts <path>`, and
+`--audit-chrome-contracts <path>` audits built-in rule coverage against real
+headers to detect upstream signature drift.
 
 ## Ownership, Views, and Containers
 
@@ -46,7 +54,7 @@ coverage against real headers to detect upstream signature drift.
 | `[[clang::annotate("rust::atomic")]]` | Class | Atomic primitive (`Send + Sync`, safe in static storage). |
 | `[[clang::annotate("rust::lazy_lock")]]` | Class / template | Thread-safe lazy initialization wrapper (e.g. `base::NoDestructor`); inner type must be `Sync`. |
 | `[[clang::annotate("rust::lock")]]` | Class | Mutex/lock primitive (e.g. `base::Lock`, `base::internal::CheckedLock`, `absl::Mutex`). |
-| `[[clang::annotate("rust::lock_guard")]]` | Class | Scoped lock acquisition guard (e.g. `base::AutoLock`, `absl::MutexLock`). |
+| `[[clang::annotate("rust::lock_guard")]]` | Class | Scoped exclusive lock acquisition guard (e.g. `base::AutoLock`, `absl::MutexLock`, `absl::WriterMutexLock`). Shared or releasable guards such as `absl::ReaderMutexLock` and `absl::ReleasableMutexLock` are excluded. |
 | `[[clang::annotate("rust::lock_release")]]` | Class | Scoped lock suspension guard (e.g. `base::AutoUnlock`). |
 | `[[clang::annotate("rust::reentrant")]]` | Class | Reentrant lock (disables non-reentrant aliasing assumptions across external calls). |
 | `GUARDED_BY(mu)` / `ABSL_GUARDED_BY(mu)` / `PT_GUARDED_BY(mu)` | Field | Enforces that `mu` (declared on this class or a base class) is held whenever the field is accessed. |
@@ -56,7 +64,7 @@ coverage against real headers to detect upstream signature drift.
 
 | Annotation | Applies to | Semantics |
 | --- | --- | --- |
-| `[[clang::annotate("rust::fn_mut")]]` | Class / template | Callback/closure wrapper (e.g. `std::function`, `base::OnceCallback`). |
+| `[[clang::annotate("rust::fn_mut")]]` | Class / template | Callback/closure wrapper (e.g. `std::function`, `absl::AnyInvocable`, `absl::FunctionRef`, `base::OnceCallback`). |
 | `[[clang::annotate("rust::rc_clone")]]` | Function | Callback binder whose arguments are captured into the returned callback (e.g. `base::BindOnce`). |
 | `[[clang::annotate("rust::args_to_target")]]` | Function | Call whose arguments cross directly to a target sequence/thread. |
 | `[[clang::annotate("rust::requires(<bounds>)")]]` | Parameter | Declares required capture bounds (`Send`, `Sync`, `'static`, joined with `+`; empty `rust::requires()` means no bounds). Checked at call sites and verified against the callee body via `CanCall`. |

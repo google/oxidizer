@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#ifndef TOOLS_OXIDIZABLE_OXID_STD_CONTRACTS_H_
-#define TOOLS_OXIDIZABLE_OXID_STD_CONTRACTS_H_
+#ifndef OXIDIZER_OXID_STD_CONTRACTS_H_
+#define OXIDIZER_OXID_STD_CONTRACTS_H_
 
 #if __has_include(<__config>)
 #include <__config>
@@ -155,4 +155,4 @@ class [[clang::annotate("rust::owns_args")]] list;
 #endif
 #endif
 
-#endif  // TOOLS_OXIDIZABLE_OXID_STD_CONTRACTS_H_
+#endif  // OXIDIZER_OXID_STD_CONTRACTS_H_

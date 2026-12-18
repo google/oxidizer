@@ -16,6 +16,7 @@
 name = "oxidizer"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.85"
 license = "Apache-2.0"
 description = "Static C++/C borrow, lifetime, and thread-safety verifier backed by rustc"
 repository = "https://github.com/google/oxidizer"

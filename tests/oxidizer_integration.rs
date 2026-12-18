@@ -59,12 +59,27 @@ struct FnVerdict {
 }
 
 fn find_clang_resource_dir() -> Option<String> {
+    if let Ok(libclang_dir) = std::env::var("LIBCLANG_PATH") {
+        let clang_root = Path::new(&libclang_dir).join("clang");
+        if let Ok(entries) = fs::read_dir(&clang_root) {
+            let mut dirs: Vec<PathBuf> = entries
+                .filter_map(Result::ok)
+                .map(|e| e.path())
+                .filter(|p| p.is_dir())
+                .collect();
+            dirs.sort();
+            if let Some(last) = dirs.last() {
+                return Some(last.to_string_lossy().into_owned());
+            }
+        }
+    }
     for bin in [
         "clang-21",
         "/usr/lib/llvm-21/bin/clang",
         "clang",
         "clang-20",
         "clang-19",
+        "clang-18",
     ] {
         if let Ok(out) = Command::new(bin).arg("-print-resource-dir").output() {
             if out.status.success() {
@@ -2466,4 +2481,258 @@ void read_static_status_ok() {
     assert_eq!(map_off["post_btree_int_ok"].verdict, "non_oxidizable");
     assert_eq!(map_off["post_notification_ok"].verdict, "non_oxidizable");
     assert_eq!(map_off["bump_guarded_static_unknown"].verdict, "non_oxidizable");
+}
+
+#[test]
+fn standalone_eleven_canonical_archetypes() {
+    let src = r#"
+#include <functional>
+#include <map>
+#include <memory>
+#include <set>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#define GUARDED_BY(x) __attribute__((guarded_by(x)))
+
+class [[clang::annotate("rust::send"), clang::annotate("rust::sync"), clang::annotate("rust::lock")]] Mutex {
+ public:
+  void Lock();
+  void Unlock();
+};
+
+class [[clang::annotate("rust::lock_guard")]] LockGuard {
+ public:
+  explicit LockGuard(Mutex& mu) : mu_(mu) {}
+  ~LockGuard() {}
+ private:
+  Mutex& mu_;
+};
+
+template <typename T>
+class [[gsl::Pointer, clang::annotate("rust::raw_ptr")]] RawPtr {
+ public:
+  RawPtr() = default;
+  explicit RawPtr(T* p) : ptr_(p) {}
+  T* get() const { return ptr_; }
+  T* operator->() const { return ptr_; }
+  T& operator*() const { return *ptr_; }
+ private:
+  T* ptr_ = nullptr;
+};
+
+template <typename T>
+class [[gsl::Pointer, clang::annotate("rust::raw_ptr")]] RawRef {
+ public:
+  explicit RawRef(T& r) : ptr_(&r) {}
+  T& get() const { return *ptr_; }
+ private:
+  T* ptr_;
+};
+
+class [[clang::annotate("rust::rc"), clang::annotate("rust::rc_atomic")]] AtomicRefBase {};
+class [[clang::annotate("rust::rc")]] NonAtomicRefBase {};
+
+template <typename T>
+class [[clang::annotate("rust::rc")]] Rc {
+ public:
+  T* get() const { return ptr_; }
+  T* operator->() const { return ptr_; }
+  T& operator*() const { return *ptr_; }
+ private:
+  T* ptr_ = nullptr;
+};
+
+template <typename T>
+class [[clang::annotate("rust::weak")]] WeakPtr {
+ public:
+  T* get() const { return ptr_; }
+ private:
+  T* ptr_ = nullptr;
+};
+
+template <typename T>
+class [[clang::annotate("rust::lazy_lock")]] LazyLock {
+ public:
+  T* get();
+  T* operator->();
+};
+
+[[clang::annotate("rust::posts_only")]] void post_send(
+    std::function<void()> fn [[clang::annotate("rust::requires(Send + 'static)")]]);
+[[clang::annotate("rust::posts_only")]] void post_static(
+    std::function<void()> fn [[clang::annotate("rust::requires('static)")]]);
+void observe_int(int x);
+void observe_sv(std::string_view sv);
+
+// Archetype 1: Partial locking (GUARDED_BY mixed with unguarded field; `this` handed to worker).
+struct WorkerRef {
+  void Initialize(void* s);
+};
+struct PartialLockOwner {
+  void arch01_partial_lock_this_handoff_bad(WorkerRef* r) {
+    LockGuard g(mu_);
+    playing_ = true;
+    r->Initialize(this);
+  }
+  Mutex mu_;
+  bool playing_ GUARDED_BY(mu_) = false;
+  int unguarded_ = 0;
+};
+
+// Archetype 2: Unsynchronized container shared across threads via RawRef adapter.
+struct MapOwner {
+  std::map<int, int> entries_;
+};
+struct MapAdapter {
+  RawRef<MapOwner> owner_;
+};
+void arch02_raw_ref_adapter_cross_thread_bad(MapAdapter adapter) {
+  post_send([adapter]() { observe_int(static_cast<int>(adapter.owner_.get().entries_.size())); });
+}
+
+// Archetype 3: RefCountedThreadSafe (Arc) object with unguarded field shared across threads.
+struct ArcState : AtomicRefBase {
+  int count_ = 0;
+};
+struct ArcConstState : AtomicRefBase {
+  const int id_ = 7;
+};
+void arch03_arc_unguarded_member_mutation_bad(Rc<ArcState> s) {
+  post_send([s]() { s->count_ += 1; });
+}
+void arch03_arc_const_read_ok(Rc<ArcConstState> s) {
+  post_send([s]() { observe_int(s->id_); });
+}
+
+// Archetype 4: Process-wide LazyLock/NoDestructor container mutated without sync.
+void arch04_lazy_lock_static_vector_mutation_bad(int v) {
+  static LazyLock<std::vector<int>> g_items;
+  g_items->push_back(v);
+}
+
+// Archetype 5: Pointer into GUARDED_BY map escapes lock guard scope.
+struct GuardedMap {
+  const int* arch05_lock_guard_map_ptr_escape_bad(int k) const {
+    LockGuard g(mu_);
+    auto it = m_.find(k);
+    return it != m_.end() ? &it->second : nullptr;
+  }
+  int arch05_lock_guard_copy_ok(int k) const {
+    LockGuard g(mu_);
+    auto it = m_.find(k);
+    return it != m_.end() ? it->second : 0;
+  }
+  mutable Mutex mu_;
+  std::map<int, int> m_ GUARDED_BY(mu_);
+};
+
+// Archetype 6: WeakPtr (!Send) crossed to another thread.
+struct WeakTarget {
+  int v = 0;
+};
+void arch06_weak_ptr_cross_thread_bad(WeakPtr<WeakTarget> w) {
+  post_send([w]() { (void)w.get(); });
+}
+
+// Archetype 7: Sequence-affine type with user-defined dtor (!Send) crossed to worker.
+struct SeqAffineResource {
+  ~SeqAffineResource();
+  int handle = 0;
+};
+void arch07_sequence_affine_dtor_cross_thread_bad(SeqAffineResource res) {
+  post_send([r = std::move(res)]() { observe_int(r.handle); });
+}
+
+// Archetype 8: Non-atomic RefCounted (Rc) shared across threads.
+struct NonAtomicNode : NonAtomicRefBase {
+  int v = 0;
+};
+void arch08_non_atomic_rc_cross_thread_bad(Rc<NonAtomicNode> n) {
+  post_send([n]() { observe_int(n->v); });
+}
+
+// Archetype 9: Non-owning pointer bound into 'static callback outliving owner.
+struct CallbackOwner {
+  void arch09_unretained_pointer_callback_escape_bad() {
+    RawPtr<CallbackOwner> self(this);
+    post_static([self]() { observe_int(self->v_); });
+  }
+  int v_ = 0;
+};
+
+// Archetype 10: Container iterator bound into 'static callback across mutation.
+void arch10_set_iterator_bound_across_erase_bad(const std::set<int>& s, int x) {
+  auto it = s.find(x);
+  if (it != s.end()) {
+    post_static([it]() { observe_int(*it); });
+  }
+}
+
+// Archetype 11: std::string_view over stack std::string crosses async post.
+void arch11_stack_string_view_across_post_bad() {
+  std::string local = "ephemeral";
+  std::string_view sv = local;
+  post_static([sv]() { observe_sv(sv); });
+}
+
+// Positive control: owned value sent across threads.
+void arch_control_owned_send_ok(int x) {
+  post_send([x]() { observe_int(x); });
+}
+"#;
+    let (fns, rs) = run_oxidizer(
+        "eleven_archetypes",
+        "eleven_archetypes.cc",
+        src,
+        &["--profile=cpp"],
+        &["-std=c++20"],
+    );
+    let map = by_name(&fns);
+    let must_reject: &[(&str, &[&str])] = &[
+        ("PartialLockOwner::arch01_partial_lock_this_handoff_bad", &["E0499", "E0521"]),
+        ("arch02_raw_ref_adapter_cross_thread_bad", &["E0521", "E0277"]),
+        ("arch03_arc_unguarded_member_mutation_bad", &["E0277", "E0596"]),
+        ("arch04_lazy_lock_static_vector_mutation_bad", &["E0133", "E0596"]),
+        ("GuardedMap::arch05_lock_guard_map_ptr_escape_bad", &["E0515", "E0521", "E0597"]),
+        ("arch06_weak_ptr_cross_thread_bad", &["E0277"]),
+        ("arch07_sequence_affine_dtor_cross_thread_bad", &["E0277"]),
+        ("arch08_non_atomic_rc_cross_thread_bad", &["E0277"]),
+        ("CallbackOwner::arch09_unretained_pointer_callback_escape_bad", &["E0521", "E0308"]),
+        ("arch10_set_iterator_bound_across_erase_bad", &["E0521", "E0502", "E0597"]),
+        ("arch11_stack_string_view_across_post_bad", &["E0597", "E0521"]),
+    ];
+    for &(name, expected_codes) in must_reject {
+        let entry = map
+            .get(name)
+            .unwrap_or_else(|| panic!("missing function {name} in report"));
+        assert_eq!(
+            entry.verdict, "non_oxidizable",
+            "{name} expected non_oxidizable, got {} ({})\nrs:\n{rs}",
+            entry.verdict, entry.verification
+        );
+        assert!(
+            entry.diag_codes.iter().any(|c| expected_codes.contains(&c.as_str())),
+            "{name} expected one of {expected_codes:?}, got {:?} ({})\nrs:\n{rs}",
+            entry.diag_codes,
+            entry.verification
+        );
+    }
+    let must_accept = [
+        "arch03_arc_const_read_ok",
+        "GuardedMap::arch05_lock_guard_copy_ok",
+        "arch_control_owned_send_ok",
+    ];
+    for name in must_accept {
+        let entry = map
+            .get(name)
+            .unwrap_or_else(|| panic!("missing function {name} in report"));
+        assert_eq!(
+            entry.verdict, "oxidizable",
+            "{name} expected oxidizable, got {} ({})\nrs:\n{rs}",
+            entry.verdict, entry.verification
+        );
+    }
 }
