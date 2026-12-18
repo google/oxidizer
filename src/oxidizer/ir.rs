@@ -615,6 +615,32 @@ impl fmt::Display for LetPattern {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum InlineStmt {
+    AssignBool {
+        lhs: String,
+        value: bool,
+    },
+    Break {
+        label: Option<String>,
+    },
+    Continue {
+        label: Option<String>,
+    },
+}
+
+impl fmt::Display for InlineStmt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AssignBool { lhs, value } => write!(f, "{lhs} = {value};"),
+            Self::Break { label: None } => f.write_str("break;"),
+            Self::Break { label: Some(lbl) } => write!(f, "break '{lbl};"),
+            Self::Continue { label: None } => f.write_str("continue;"),
+            Self::Continue { label: Some(lbl) } => write!(f, "continue '{lbl};"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum RustStmt {
     LineMarker(u32),
     Block(Vec<RustStmt>),
@@ -622,7 +648,7 @@ pub(super) enum RustStmt {
         label: String,
         body: Vec<RustStmt>,
     },
-    InlineBlock(Vec<RustStmt>),
+    InlineBlock(Vec<InlineStmt>),
     If {
         cond: String,
         then_body: Vec<RustStmt>,
@@ -630,7 +656,7 @@ pub(super) enum RustStmt {
     },
     InlineIf {
         cond: String,
-        body: Vec<RustStmt>,
+        body: Vec<InlineStmt>,
     },
     While {
         label: Option<String>,
@@ -672,37 +698,6 @@ impl RustStmt {
         Self::Assign { lhs: lhs.into(), op: op.into(), rhs: rhs.into() }
     }
 
-    fn render_inline(&self) -> String {
-        match self {
-            Self::Let { pattern, ty, init } => {
-                let mut s = format!("let {pattern}");
-                if let Some(ty) = ty {
-                    s.push_str(&format!(": {ty}"));
-                }
-                if let Some(init) = init {
-                    s.push_str(&format!(" = {init}"));
-                }
-                s.push(';');
-                s
-            }
-            Self::Assign { lhs, op, rhs } => format!("{lhs} {op} {rhs};"),
-            Self::Return(None) => "return;".to_string(),
-            Self::Return(Some(expr)) => format!("return {expr};"),
-            Self::Break { label: None } => "break;".to_string(),
-            Self::Break { label: Some(lbl) } => format!("break '{lbl};"),
-            Self::Continue { label: None } => "continue;".to_string(),
-            Self::Continue { label: Some(lbl) } => format!("continue '{lbl};"),
-            Self::Assert(cond) => format!("assert!({cond});"),
-            Self::Expr(expr) => format!("{expr};"),
-            Self::Unreachable => "unreachable!();".to_string(),
-            _ => {
-                let mut lines = Vec::new();
-                self.render_into(0, &mut lines);
-                lines.join(" ")
-            }
-        }
-    }
-
     pub(super) fn render_into(&self, indent: usize, out: &mut Vec<String>) {
         let pad = "    ".repeat(indent);
         match self {
@@ -724,8 +719,7 @@ impl RustStmt {
                 out.push(format!("{pad}}}"));
             }
             Self::InlineBlock(body) => {
-                let inner = body.iter().map(Self::render_inline).collect::<Vec<_>>().join(" ");
-                out.push(format!("{pad}{{ {inner} }}"));
+                out.push(format!("{pad}{{ {} }}", join_display(body, " ")));
             }
             Self::If { cond, then_body, else_body } => {
                 out.push(format!("{pad}if {cond} {{"));
@@ -741,8 +735,7 @@ impl RustStmt {
                 out.push(format!("{pad}}}"));
             }
             Self::InlineIf { cond, body } => {
-                let inner = body.iter().map(Self::render_inline).collect::<Vec<_>>().join(" ");
-                out.push(format!("{pad}if {cond} {{ {inner} }}"));
+                out.push(format!("{pad}if {cond} {{ {} }}", join_display(body, " ")));
             }
             Self::While { label, cond, body } => {
                 let pfx = label.as_deref().map(|l| format!("'{l}: ")).unwrap_or_default();
@@ -760,15 +753,46 @@ impl RustStmt {
                 }
                 out.push(format!("{pad}}}"));
             }
-            Self::Let { .. }
-            | Self::Assign { .. }
-            | Self::Return(_)
-            | Self::Break { .. }
-            | Self::Continue { .. }
-            | Self::Assert(_)
-            | Self::Expr(_)
-            | Self::Unreachable => {
-                out.push(format!("{pad}{}", self.render_inline()));
+            Self::Let { pattern, ty, init } => {
+                let mut s = format!("{pad}let {pattern}");
+                if let Some(ty) = ty {
+                    s.push_str(&format!(": {ty}"));
+                }
+                if let Some(init) = init {
+                    s.push_str(&format!(" = {init}"));
+                }
+                s.push(';');
+                out.push(s);
+            }
+            Self::Assign { lhs, op, rhs } => {
+                out.push(format!("{pad}{lhs} {op} {rhs};"));
+            }
+            Self::Return(None) => {
+                out.push(format!("{pad}return;"));
+            }
+            Self::Return(Some(expr)) => {
+                out.push(format!("{pad}return {expr};"));
+            }
+            Self::Break { label: None } => {
+                out.push(format!("{pad}break;"));
+            }
+            Self::Break { label: Some(lbl) } => {
+                out.push(format!("{pad}break '{lbl};"));
+            }
+            Self::Continue { label: None } => {
+                out.push(format!("{pad}continue;"));
+            }
+            Self::Continue { label: Some(lbl) } => {
+                out.push(format!("{pad}continue '{lbl};"));
+            }
+            Self::Assert(cond) => {
+                out.push(format!("{pad}assert!({cond});"));
+            }
+            Self::Expr(expr) => {
+                out.push(format!("{pad}{expr};"));
+            }
+            Self::Unreachable => {
+                out.push(format!("{pad}unreachable!();"));
             }
         }
     }
@@ -930,7 +954,7 @@ mod tests {
                         body: vec![
                             RustStmt::InlineIf {
                                 cond: "!(x != 0)".to_string(),
-                                body: vec![RustStmt::Break {
+                                body: vec![InlineStmt::Break {
                                     label: Some("__oxid_lbl_done".to_string()),
                                 }],
                             },

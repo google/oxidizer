@@ -172,8 +172,8 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         if self.bwd_jump_flags.contains(lbl) {
             if jump_offset >= lbl_offset && is_backward {
                 return Ok(vec![RustStmt::InlineBlock(vec![
-                    RustStmt::assign(format!("__oxid_jmp_{lbl}"), "=", "true"),
-                    RustStmt::Continue { label: Some(format!("__oxid_bwd_{lbl}")) },
+                    InlineStmt::AssignBool { lhs: format!("__oxid_jmp_{lbl}"), value: true },
+                    InlineStmt::Continue { label: Some(format!("__oxid_bwd_{lbl}")) },
                 ])]);
             }
             return Ok(vec![RustStmt::Break { label: Some(format!("__oxid_lbl_{lbl}")) }]);
@@ -1287,8 +1287,8 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                     stmts.push(RustStmt::InlineIf {
                         cond: jmp_var.clone(),
                         body: vec![
-                            RustStmt::assign(jmp_var, "=", "false"),
-                            RustStmt::Break { label: Some(format!("__oxid_lbl_{}", blk.label)) },
+                            InlineStmt::AssignBool { lhs: jmp_var, value: false },
+                            InlineStmt::Break { label: Some(format!("__oxid_lbl_{}", blk.label)) },
                         ],
                     });
                 }
@@ -1815,7 +1815,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                         .or_else(|_| this.translate_bool_expr(ch[1]))?;
                     body.push(RustStmt::InlineIf {
                         cond: format!("!({cond_rust})"),
-                        body: vec![RustStmt::Break { label: None }],
+                        body: vec![InlineStmt::Break { label: None }],
                     });
                     body.extend(this.translate_scoped_branch(ch[2])?);
                     Ok(vec![RustStmt::Loop { label: lp_lbl, body }])
@@ -1860,7 +1860,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         };
         body.push(RustStmt::InlineIf {
             cond: format!("!({cond_rust})"),
-            body: vec![RustStmt::Break { label: None }],
+            body: vec![InlineStmt::Break { label: None }],
         });
         Ok(vec![RustStmt::Loop { label: lp_lbl, body }])
     }
@@ -1978,7 +1978,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                     })?;
                 cond_decl_stmts.push(RustStmt::InlineIf {
                     cond: format!("!({cond_rust})"),
-                    body: vec![RustStmt::Break { label: None }],
+                    body: vec![InlineStmt::Break { label: None }],
                 });
             }
             // `loop` rather than `while true`: rustc knows the former
