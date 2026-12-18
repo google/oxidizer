@@ -1,0 +1,639 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Typed Rust IR for shadow types, FFI boundary declarations, safe thunk
+//! wrappers, and module rendering.
+
+use std::fmt;
+
+use super::types::{TypeCategory, TypeInfo};
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Lifetime {
+    Static,
+    Scope,
+    Elided,
+    Param(usize),
+    Named(&'static str),
+}
+
+impl Lifetime {
+    pub(super) const RET: Self = Self::Named("a_ret");
+    pub(super) const OUT: Self = Self::Named("a_out");
+    pub(super) const BORROW: Self = Self::Named("a_borrow");
+    pub(super) const SLOT: Self = Self::Named("a_slot");
+    pub(super) const ELEM: Self = Self::Named("a_elem");
+}
+
+impl fmt::Display for Lifetime {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Static => f.write_str("'static"),
+            Self::Scope => f.write_str("'s"),
+            Self::Elided => f.write_str("'_"),
+            Self::Param(idx) => write!(f, "'a{idx}"),
+            Self::Named(name) => write!(f, "'{name}"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum RustType {
+    Unit,
+    Never,
+    Scalar(String),
+    Ref {
+        lt: Lifetime,
+        mutable: bool,
+        inner: Box<RustType>,
+    },
+    CppPtr {
+        lt: Lifetime,
+        nominal: String,
+    },
+    CppRef {
+        lt: Lifetime,
+        nominal: String,
+    },
+    CppMut {
+        lt: Lifetime,
+        nominal: String,
+    },
+    CppOwned {
+        nominal: String,
+    },
+    CppScopedRecord {
+        lt: Lifetime,
+        nominal: String,
+    },
+    CppLocalSlot {
+        lt: Lifetime,
+        nominal: String,
+    },
+    CppUninitSlot {
+        lt: Lifetime,
+        nominal: String,
+    },
+    CppSlotBorrow {
+        lt: Lifetime,
+        nominal: String,
+    },
+    CppSlotDropGuard {
+        lt: Lifetime,
+        nominal: String,
+    },
+    CppBound {
+        captures: String,
+    },
+    Tuple {
+        elems: Vec<RustType>,
+        trailing_comma: bool,
+    },
+}
+
+fn contains_lifetime_token(text: &str, needle: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut start = 0;
+    while let Some(pos) = text[start..].find(needle) {
+        let abs = start + pos;
+        let end = abs + needle.len();
+        let boundary_ok = end == bytes.len()
+            || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+        if boundary_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
+}
+
+fn replace_lifetime_token(text: &str, from: &str, to: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < text.len() {
+        if text[i..].starts_with(from) {
+            let end = i + from.len();
+            let boundary_ok = end == bytes.len()
+                || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+            if boundary_ok {
+                out.push_str(to);
+                i = end;
+                continue;
+            }
+        }
+        let ch = text[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+impl RustType {
+    pub(super) fn scalar(name: impl Into<String>) -> Self {
+        Self::Scalar(name.into())
+    }
+
+    pub(super) fn usize_ty() -> Self {
+        Self::Scalar("usize".to_string())
+    }
+
+    pub(super) fn bool_ty() -> Self {
+        Self::Scalar("bool".to_string())
+    }
+
+    pub(super) fn i32_ty() -> Self {
+        Self::Scalar("i32".to_string())
+    }
+
+    pub(super) fn reference(lt: Lifetime, mutable: bool, inner: RustType) -> Self {
+        Self::Ref { lt, mutable, inner: Box::new(inner) }
+    }
+
+    pub(super) fn cpp_ptr(lt: Lifetime, nominal: impl Into<String>) -> Self {
+        Self::CppPtr { lt, nominal: nominal.into() }
+    }
+
+    pub(super) fn cpp_ref(lt: Lifetime, nominal: impl Into<String>) -> Self {
+        Self::CppRef { lt, nominal: nominal.into() }
+    }
+
+    pub(super) fn cpp_mut(lt: Lifetime, nominal: impl Into<String>) -> Self {
+        Self::CppMut { lt, nominal: nominal.into() }
+    }
+
+    pub(super) fn cpp_owned(nominal: impl Into<String>) -> Self {
+        Self::CppOwned { nominal: nominal.into() }
+    }
+
+    pub(super) fn cpp_scoped_record(lt: Lifetime, nominal: impl Into<String>) -> Self {
+        Self::CppScopedRecord { lt, nominal: nominal.into() }
+    }
+
+    pub(super) fn cpp_local_slot(lt: Lifetime, nominal: impl Into<String>) -> Self {
+        Self::CppLocalSlot { lt, nominal: nominal.into() }
+    }
+
+    pub(super) fn cpp_uninit_slot(lt: Lifetime, nominal: impl Into<String>) -> Self {
+        Self::CppUninitSlot { lt, nominal: nominal.into() }
+    }
+
+    pub(super) fn cpp_slot_borrow(lt: Lifetime, nominal: impl Into<String>) -> Self {
+        Self::CppSlotBorrow { lt, nominal: nominal.into() }
+    }
+
+    pub(super) fn cpp_slot_drop_guard(lt: Lifetime, nominal: impl Into<String>) -> Self {
+        Self::CppSlotDropGuard { lt, nominal: nominal.into() }
+    }
+
+    pub(super) fn from_type_info(ti: &TypeInfo, lt: Lifetime) -> Self {
+        match ti.category {
+            TypeCategory::Void => Self::Unit,
+            TypeCategory::Bool
+            | TypeCategory::Int
+            | TypeCategory::Uint
+            | TypeCategory::Float
+            | TypeCategory::Enum => Self::Scalar(ti.rust_scalar_ty.clone()),
+            TypeCategory::Ptr if ti.points_to_code => {
+                Self::cpp_ptr(Lifetime::Static, ti.nominal_ty.clone())
+            }
+            TypeCategory::Ptr => Self::cpp_ptr(lt, ti.nominal_ty.clone()),
+            TypeCategory::ConstRef => Self::cpp_ref(lt, ti.nominal_ty.clone()),
+            TypeCategory::MutRef => Self::cpp_mut(lt, ti.nominal_ty.clone()),
+            TypeCategory::RvalueRef | TypeCategory::Record | TypeCategory::ScopedRecord
+                if ti.bound_captures.is_some() =>
+            {
+                Self::CppBound {
+                    captures: ti.bound_captures.clone().unwrap_or_default(),
+                }
+            }
+            TypeCategory::RvalueRef | TypeCategory::Record => {
+                Self::cpp_owned(ti.nominal_ty.clone())
+            }
+            TypeCategory::ScopedRecord => Self::cpp_scoped_record(lt, ti.nominal_ty.clone()),
+        }
+    }
+
+    pub(super) fn rebind_lifetime(&self, from: &Lifetime, to: &Lifetime) -> Self {
+        let map_lt = |lt: &Lifetime| if lt == from { to.clone() } else { lt.clone() };
+        match self {
+            Self::Unit | Self::Never | Self::Scalar(_) | Self::CppOwned { .. } => self.clone(),
+            Self::Ref { lt, mutable, inner } => Self::Ref {
+                lt: map_lt(lt),
+                mutable: *mutable,
+                inner: Box::new(inner.rebind_lifetime(from, to)),
+            },
+            Self::CppPtr { lt, nominal } => {
+                Self::CppPtr { lt: map_lt(lt), nominal: nominal.clone() }
+            }
+            Self::CppRef { lt, nominal } => {
+                Self::CppRef { lt: map_lt(lt), nominal: nominal.clone() }
+            }
+            Self::CppMut { lt, nominal } => {
+                Self::CppMut { lt: map_lt(lt), nominal: nominal.clone() }
+            }
+            Self::CppScopedRecord { lt, nominal } => {
+                Self::CppScopedRecord { lt: map_lt(lt), nominal: nominal.clone() }
+            }
+            Self::CppLocalSlot { lt, nominal } => {
+                Self::CppLocalSlot { lt: map_lt(lt), nominal: nominal.clone() }
+            }
+            Self::CppUninitSlot { lt, nominal } => {
+                Self::CppUninitSlot { lt: map_lt(lt), nominal: nominal.clone() }
+            }
+            Self::CppSlotBorrow { lt, nominal } => {
+                Self::CppSlotBorrow { lt: map_lt(lt), nominal: nominal.clone() }
+            }
+            Self::CppSlotDropGuard { lt, nominal } => {
+                Self::CppSlotDropGuard { lt: map_lt(lt), nominal: nominal.clone() }
+            }
+            Self::CppBound { captures } => Self::CppBound {
+                captures: replace_lifetime_token(captures, &from.to_string(), &to.to_string()),
+            },
+            Self::Tuple { elems, trailing_comma } => Self::Tuple {
+                elems: elems.iter().map(|e| e.rebind_lifetime(from, to)).collect(),
+                trailing_comma: *trailing_comma,
+            },
+        }
+    }
+
+    pub(super) fn contains_lifetime(&self, target: &Lifetime) -> bool {
+        match self {
+            Self::Unit | Self::Never | Self::Scalar(_) | Self::CppOwned { .. } => false,
+            Self::Ref { lt, inner, .. } => lt == target || inner.contains_lifetime(target),
+            Self::CppPtr { lt, .. }
+            | Self::CppRef { lt, .. }
+            | Self::CppMut { lt, .. }
+            | Self::CppScopedRecord { lt, .. }
+            | Self::CppLocalSlot { lt, .. }
+            | Self::CppUninitSlot { lt, .. }
+            | Self::CppSlotBorrow { lt, .. }
+            | Self::CppSlotDropGuard { lt, .. } => lt == target,
+            Self::CppBound { captures } => contains_lifetime_token(captures, &target.to_string()),
+            Self::Tuple { elems, .. } => elems.iter().any(|e| e.contains_lifetime(target)),
+        }
+    }
+
+    pub(super) fn has_any_lifetime(&self) -> bool {
+        match self {
+            Self::Unit | Self::Never | Self::Scalar(_) | Self::CppOwned { .. } => false,
+            Self::Ref { .. }
+            | Self::CppPtr { .. }
+            | Self::CppRef { .. }
+            | Self::CppMut { .. }
+            | Self::CppScopedRecord { .. }
+            | Self::CppLocalSlot { .. }
+            | Self::CppUninitSlot { .. }
+            | Self::CppSlotBorrow { .. }
+            | Self::CppSlotDropGuard { .. } => true,
+            Self::CppBound { captures } => captures.contains('\''),
+            Self::Tuple { elems, .. } => elems.iter().any(Self::has_any_lifetime),
+        }
+    }
+}
+
+impl fmt::Display for RustType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unit => f.write_str("()"),
+            Self::Never => f.write_str("!"),
+            Self::Scalar(s) => f.write_str(s),
+            Self::Ref { lt, mutable: true, inner } => write!(f, "&{lt} mut {inner}"),
+            Self::Ref { lt, mutable: false, inner } => write!(f, "&{lt} {inner}"),
+            Self::CppPtr { lt, nominal } => write!(f, "CppPtr<{lt}, {nominal}>"),
+            Self::CppRef { lt, nominal } => write!(f, "CppRef<{lt}, {nominal}>"),
+            Self::CppMut { lt, nominal } => write!(f, "CppMut<{lt}, {nominal}>"),
+            Self::CppOwned { nominal } => write!(f, "CppOwned<{nominal}>"),
+            Self::CppScopedRecord { lt, nominal } => {
+                write!(f, "CppScopedRecord<{lt}, {nominal}>")
+            }
+            Self::CppLocalSlot { lt, nominal } => write!(f, "CppLocalSlot<{lt}, {nominal}>"),
+            Self::CppUninitSlot { lt, nominal } => write!(f, "CppUninitSlot<{lt}, {nominal}>"),
+            Self::CppSlotBorrow { lt, nominal } => write!(f, "CppSlotBorrow<{lt}, {nominal}>"),
+            Self::CppSlotDropGuard { lt, nominal } => {
+                write!(f, "CppSlotDropGuard<{lt}, {nominal}>")
+            }
+            Self::CppBound { captures } => write!(f, "CppBound<{captures}>"),
+            Self::Tuple { elems, trailing_comma } => {
+                f.write_str("(")?;
+                for (i, e) in elems.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{e}")?;
+                }
+                if *trailing_comma {
+                    f.write_str(",")?;
+                }
+                f.write_str(")")
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct FnParam {
+    pub(super) mutable: bool,
+    pub(super) name: String,
+    pub(super) ty: RustType,
+}
+
+impl FnParam {
+    pub(super) fn immutable(name: impl Into<String>, ty: RustType) -> Self {
+        Self { mutable: false, name: name.into(), ty }
+    }
+
+    pub(super) fn mutable(name: impl Into<String>, ty: RustType) -> Self {
+        Self { mutable: true, name: name.into(), ty }
+    }
+}
+
+impl fmt::Display for FnParam {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.mutable {
+            write!(f, "mut {}: {}", self.name, self.ty)
+        } else {
+            write!(f, "{}: {}", self.name, self.ty)
+        }
+    }
+}
+
+fn join_display<T: fmt::Display>(items: &[T], sep: &str) -> String {
+    items.iter().map(ToString::to_string).collect::<Vec<_>>().join(sep)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ExternFnDecl {
+    pub(super) name: String,
+    pub(super) params: Vec<FnParam>,
+    pub(super) ret: Option<RustType>,
+}
+
+impl ExternFnDecl {
+    pub(super) fn render(&self) -> String {
+        let params = join_display(&self.params, ", ");
+        match &self.ret {
+            Some(ret) => format!("        fn {}({params}) -> {ret};", self.name),
+            None => format!("        fn {}({params});", self.name),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ProjectionElem {
+    pub(super) wrapper_ty: Option<&'static str>,
+    pub(super) callee: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum WrapperBody {
+    DirectCall {
+        callee: String,
+        args: Vec<String>,
+        trailing_semi: bool,
+    },
+    WrappedCall {
+        wrapper_ty: &'static str,
+        callee: String,
+        args: Vec<String>,
+    },
+    SlotInitCall {
+        slot_param: String,
+        init_callee: String,
+        args: Vec<String>,
+        drop_callee: String,
+    },
+    ProjectionTuple {
+        raw_param: String,
+        elems: Vec<ProjectionElem>,
+    },
+}
+
+impl WrapperBody {
+    fn render(&self) -> String {
+        match self {
+            Self::DirectCall { callee, args, trailing_semi } => {
+                let semi = if *trailing_semi { ";" } else { "" };
+                format!("unsafe {{ {callee}({}) }}{semi}", args.join(", "))
+            }
+            Self::WrappedCall { wrapper_ty, callee, args } => {
+                format!("unsafe {{ {wrapper_ty}::from_raw({callee}({})) }}", args.join(", "))
+            }
+            Self::SlotInitCall { slot_param, init_callee, args, drop_callee } => {
+                format!(
+                    "unsafe {{ let __slot_raw = {slot_param}.raw(); let __ptr_raw = {init_callee}({}); (CppSlotDropGuard::from_raw(__slot_raw, {drop_callee}), CppScopedRecord::from_raw(__ptr_raw)) }}",
+                    args.join(", ")
+                )
+            }
+            Self::ProjectionTuple { raw_param, elems } => {
+                let rendered: Vec<String> = elems
+                    .iter()
+                    .map(|e| match e.wrapper_ty {
+                        Some(w) => format!("{w}::from_raw({}(__raw))", e.callee),
+                        None => format!("{}(__raw)", e.callee),
+                    })
+                    .collect();
+                format!(
+                    "unsafe {{ let __raw = {raw_param}.raw(); ({},) }}",
+                    rendered.join(", ")
+                )
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct SafeWrapperFn {
+    pub(super) name: String,
+    pub(super) lifetimes: Vec<Lifetime>,
+    pub(super) params: Vec<FnParam>,
+    pub(super) ret: Option<RustType>,
+    pub(super) where_outlives: Option<(Lifetime, Lifetime)>,
+    pub(super) body: WrapperBody,
+}
+
+impl SafeWrapperFn {
+    pub(super) fn render(&self) -> String {
+        let lt_decl = if self.lifetimes.is_empty() {
+            String::new()
+        } else {
+            format!("<{}>", join_display(&self.lifetimes, ", "))
+        };
+        let params = join_display(&self.params, ", ");
+        let ret_part = match &self.ret {
+            Some(ret) => format!(" -> {ret}"),
+            None => String::new(),
+        };
+        let where_part = match &self.where_outlives {
+            Some((a, b)) => format!(" where {a}: {b}"),
+            None => String::new(),
+        };
+        format!(
+            "    pub fn {}{lt_decl}({params}){ret_part}{where_part} {{\n        {}\n    }}",
+            self.name,
+            self.body.render()
+        )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct FfiExportFn {
+    pub(super) symbol: String,
+    pub(super) module_name: String,
+    pub(super) params: Vec<FnParam>,
+    pub(super) ret: Option<RustType>,
+    pub(super) call_args: Vec<String>,
+    pub(super) unwrap_ret: bool,
+}
+
+impl FfiExportFn {
+    pub(super) fn render(&self) -> String {
+        let params = join_display(&self.params, ", ");
+        let ret_part = match &self.ret {
+            Some(ret) => format!(" -> {ret}"),
+            None => String::new(),
+        };
+        let call_expr = format!(
+            "super::{}::{}({})",
+            self.module_name,
+            self.symbol,
+            self.call_args.join(", ")
+        );
+        let body = if self.unwrap_ret { format!("{call_expr}.raw()") } else { call_expr };
+        format!(
+            "    #[unsafe(no_mangle)]\n    pub extern \"C\" fn {}({params}){ret_part} {{\n        {body}\n    }}",
+            self.symbol
+        )
+    }
+}
+
+pub(super) struct FfiModule {
+    pub(super) module_name: String,
+    pub(super) nominal_structs: Vec<(String, String)>,
+    pub(super) upcasts: Vec<(String, String)>,
+    pub(super) contract_lines: Vec<String>,
+    pub(super) extern_decls: Vec<ExternFnDecl>,
+    pub(super) safe_wrappers: Vec<SafeWrapperFn>,
+    pub(super) ffi_exports: Vec<FfiExportFn>,
+}
+
+impl FfiModule {
+    pub(super) fn render(&self) -> String {
+        let mut parts = vec![
+            "#[allow(non_snake_case, non_camel_case_types, dead_code, clashing_extern_declarations, unused_imports, unused_mut)]".to_string(),
+            format!("pub mod {}_ffi {{", self.module_name),
+            "    pub use super::oxid_runtime;".to_string(),
+            "    use self::oxid_runtime::*;".to_string(),
+        ];
+        for (nom, phantom) in &self.nominal_structs {
+            parts.push(format!(
+                "    pub struct {nom}(pub core::marker::PhantomData<{phantom}>);"
+            ));
+        }
+        for (derived, base) in &self.upcasts {
+            if derived != base {
+                parts.push(format!("    impl CppUpcast<{base}> for {derived} {{}}"));
+            }
+        }
+        parts.extend(self.contract_lines.iter().cloned());
+        if !self.extern_decls.is_empty() {
+            parts.push("    unsafe extern \"C\" {".to_string());
+            parts.extend(self.extern_decls.iter().map(ExternFnDecl::render));
+            parts.push("    }".to_string());
+            parts.extend(self.safe_wrappers.iter().map(SafeWrapperFn::render));
+        }
+        parts.extend(self.ffi_exports.iter().map(FfiExportFn::render));
+        parts.push("}".to_string());
+        format!("{}\n", parts.join("\n"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rebind_lifetime_is_structural_and_ignores_nominal_names() {
+        let ty = RustType::cpp_ref(Lifetime::Param(0), "CppType_a0_Widget");
+        let rebound = ty.rebind_lifetime(&Lifetime::Param(0), &Lifetime::RET);
+        assert_eq!(rebound.to_string(), "CppRef<'a_ret, CppType_a0_Widget>");
+        assert!(rebound.contains_lifetime(&Lifetime::RET));
+        assert!(!rebound.contains_lifetime(&Lifetime::Param(0)));
+        assert!(rebound.has_any_lifetime());
+    }
+
+    #[test]
+    fn rebind_lifetime_respects_token_boundaries_in_bound_captures() {
+        let ty = RustType::CppBound {
+            captures: "(CppRef<'a_ret, Foo>, CppRef<'a_ret2, Bar>)".to_string(),
+        };
+        assert!(ty.contains_lifetime(&Lifetime::RET));
+        assert!(!ty.contains_lifetime(&Lifetime::Param(1)));
+        let rebound = ty.rebind_lifetime(&Lifetime::RET, &Lifetime::OUT);
+        assert_eq!(
+            rebound.to_string(),
+            "CppBound<(CppRef<'a_out, Foo>, CppRef<'a_ret2, Bar>)>"
+        );
+    }
+
+    #[test]
+    fn render_extern_wrapper_and_ffi_module() {
+        let module = FfiModule {
+            module_name: "demo".to_string(),
+            nominal_structs: vec![("CppType_Foo".to_string(), "*mut ()".to_string())],
+            upcasts: vec![
+                ("CppType_Sub".to_string(), "CppType_Foo".to_string()),
+                ("CppType_Foo".to_string(), "CppType_Foo".to_string()),
+            ],
+            contract_lines: Vec::new(),
+            extern_decls: vec![ExternFnDecl {
+                name: "__oxid_thunk_demo_0_0".to_string(),
+                params: vec![FnParam::immutable("p0", RustType::usize_ty())],
+                ret: Some(RustType::usize_ty()),
+            }],
+            safe_wrappers: vec![SafeWrapperFn {
+                name: "call___oxid_thunk_demo_0_0".to_string(),
+                lifetimes: vec![Lifetime::RET],
+                params: vec![FnParam::immutable(
+                    "p0",
+                    RustType::cpp_ref(Lifetime::RET, "CppType_Foo"),
+                )],
+                ret: Some(RustType::cpp_ref(Lifetime::RET, "CppType_Foo")),
+                where_outlives: None,
+                body: WrapperBody::WrappedCall {
+                    wrapper_ty: "CppRef",
+                    callee: "__oxid_thunk_demo_0_0".to_string(),
+                    args: vec!["p0.raw()".to_string()],
+                },
+            }],
+            ffi_exports: vec![FfiExportFn {
+                symbol: "__oxidized_demo_f".to_string(),
+                module_name: "demo".to_string(),
+                params: vec![FnParam::immutable("x", RustType::i32_ty())],
+                ret: Some(RustType::i32_ty()),
+                call_args: vec!["x".to_string()],
+                unwrap_ret: false,
+            }],
+        };
+        let rendered = module.render();
+        assert!(rendered.contains("pub mod demo_ffi {"));
+        assert!(rendered.contains("    pub struct CppType_Foo(pub core::marker::PhantomData<*mut ()>);"));
+        assert!(rendered.contains("    impl CppUpcast<CppType_Foo> for CppType_Sub {}"));
+        assert!(!rendered.contains("impl CppUpcast<CppType_Foo> for CppType_Foo"));
+        assert!(rendered.contains("        fn __oxid_thunk_demo_0_0(p0: usize) -> usize;"));
+        assert!(rendered.contains("    pub fn call___oxid_thunk_demo_0_0<'a_ret>(p0: CppRef<'a_ret, CppType_Foo>) -> CppRef<'a_ret, CppType_Foo> {"));
+        assert!(rendered.contains("        unsafe { CppRef::from_raw(__oxid_thunk_demo_0_0(p0.raw())) }"));
+        assert!(rendered.contains("    #[unsafe(no_mangle)]\n    pub extern \"C\" fn __oxidized_demo_f(x: i32) -> i32 {\n        super::demo::__oxidized_demo_f(x)\n    }"));
+    }
+}

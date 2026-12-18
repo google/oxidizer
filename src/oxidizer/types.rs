@@ -81,30 +81,12 @@ impl TypeInfo {
         }
     }
 
-    pub fn rust_type_with_lt(&self, lt: &str) -> String {
-        match self.category {
-            TypeCategory::Void => "()".to_string(),
-            TypeCategory::Bool
-            | TypeCategory::Int
-            | TypeCategory::Uint
-            | TypeCategory::Float
-            | TypeCategory::Enum => self.rust_scalar_ty.clone(),
-            TypeCategory::Ptr if self.points_to_code => {
-                format!("CppPtr<'static, {}>", self.nominal_ty)
-            }
-            TypeCategory::Ptr => format!("CppPtr<{lt}, {}>", self.nominal_ty),
-            TypeCategory::ConstRef => format!("CppRef<{lt}, {}>", self.nominal_ty),
-            TypeCategory::MutRef => format!("CppMut<{lt}, {}>", self.nominal_ty),
-            TypeCategory::RvalueRef | TypeCategory::Record | TypeCategory::ScopedRecord
-                if self.bound_captures.is_some() =>
-            {
-                format!("CppBound<{}>", self.bound_captures.as_deref().unwrap_or_default())
-            }
-            TypeCategory::RvalueRef | TypeCategory::Record => {
-                format!("CppOwned<{}>", self.nominal_ty)
-            }
-            TypeCategory::ScopedRecord => format!("CppScopedRecord<{lt}, {}>", self.nominal_ty),
-        }
+    pub(super) fn rust_type(&self, lt: Lifetime) -> RustType {
+        RustType::from_type_info(self, lt)
+    }
+
+    pub(super) fn rust_type_elided(&self) -> String {
+        self.rust_type(Lifetime::Elided).to_string()
     }
 }
 

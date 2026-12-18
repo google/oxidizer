@@ -683,29 +683,21 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         child.local_static_info = self.local_static_info.clone();
         child.is_companion = true;
         child.mod_prefix = format!("{}_lam{lam_idx}", self.mod_prefix);
-        let (
-            child_rust,
-            child_externs,
-            child_wrappers,
-            _ffi_export,
-            child_noms,
-            child_markers,
-            child_upcasts,
-        ) = match child.translate() {
+        let child_out = match child.translate() {
             Ok(v) => v,
             Err(e) => {
                 self.translated_lambdas.remove(&lambda.key());
                 return Err(e);
             }
         };
-        self.companion_rust_fns.push(child_rust);
-        self.extern_decls.extend(child_externs);
-        self.safe_wrappers.extend(child_wrappers);
-        self.nominal_types.extend(child_noms);
-        for (nom, m) in child_markers {
+        self.companion_rust_fns.push(child_out.rust_fn_code);
+        self.extern_decls.extend(child_out.extern_decls);
+        self.safe_wrappers.extend(child_out.safe_wrappers);
+        self.nominal_types.extend(child_out.nominal_types);
+        for (nom, m) in child_out.nominal_markers {
             self.nominal_markers.entry(nom).or_default().join(m);
         }
-        self.upcasts.extend(child_upcasts);
+        self.upcasts.extend(child_out.upcasts);
         Ok(())
     }
 

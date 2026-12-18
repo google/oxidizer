@@ -20,8 +20,8 @@ use super::*;
 
 
 pub(super) struct ThunkParam {
-    pub(super) extern_rust_ty: String,
-    pub(super) wrapper_rust_ty: String,
+    pub(super) extern_rust_ty: RustType,
+    pub(super) wrapper_rust_ty: RustType,
     pub(super) wrapper_to_raw: String,
     pub(super) caller_rust_expr: String,
 }
@@ -60,11 +60,11 @@ struct ThisThunkHazards {
 }
 
 struct AssembledThunkParams {
-    extern_p: Vec<String>,
-    wrapper_p: Vec<String>,
+    extern_p: Vec<FnParam>,
+    wrapper_p: Vec<FnParam>,
     forward_p: Vec<String>,
     caller_p: Vec<String>,
-    lts: Vec<String>,
+    lts: Vec<Lifetime>,
     used_unified_lt: bool,
 }
 
@@ -91,11 +91,11 @@ fn enclosing_lambda_within<'tu>(
 /// `CppBound<(...)>`; a thunk that takes such a value must declare it. The
 /// lifetime stays free in a storing thunk: the `'static` requirement of a
 /// stored bind was imposed at the bind itself.
-pub(super) fn push_bound_capture_lt(lts: &mut Vec<String>, params: &[ThunkParam]) {
-    if params.iter().any(|p| p.wrapper_rust_ty.contains("'a_ret"))
-        && !lts.iter().any(|x| x == "'a_ret")
+pub(super) fn push_bound_capture_lt(lts: &mut Vec<Lifetime>, params: &[ThunkParam]) {
+    if params.iter().any(|p| p.wrapper_rust_ty.contains_lifetime(&Lifetime::RET))
+        && !lts.contains(&Lifetime::RET)
     {
-        lts.push("'a_ret".to_string());
+        lts.push(Lifetime::RET);
     }
 }
 
@@ -110,45 +110,54 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         idx: usize,
         r_arg: &str,
         is_mutated: bool,
-    ) -> (String, String, String) {
+    ) -> (RustType, String, String) {
         match ti.category {
             TypeCategory::Bool
             | TypeCategory::Int
             | TypeCategory::Uint
             | TypeCategory::Float
             | TypeCategory::Enum => {
+                let scalar = RustType::scalar(ti.rust_scalar_ty.clone());
                 if is_mutated {
-                    (format!("&'static mut {}", ti.rust_scalar_ty), format!("*p{idx}"), format!("&mut {r_arg}"))
+                    (
+                        RustType::reference(Lifetime::Static, true, scalar),
+                        format!("*p{idx}"),
+                        format!("&mut {r_arg}"),
+                    )
                 } else {
-                    (format!("&'static {}", ti.rust_scalar_ty), format!("*p{idx}"), format!("&{r_arg}"))
+                    (
+                        RustType::reference(Lifetime::Static, false, scalar),
+                        format!("*p{idx}"),
+                        format!("&{r_arg}"),
+                    )
                 }
             }
             TypeCategory::Ptr => (
-                format!("CppPtr<'static, {}>", ti.nominal_ty),
+                RustType::cpp_ptr(Lifetime::Static, ti.nominal_ty.clone()),
                 format!("p{idx}.raw()"),
                 r_arg.to_string(),
             ),
             TypeCategory::ConstRef => (
-                format!("CppRef<'static, {}>", ti.nominal_ty),
+                RustType::cpp_ref(Lifetime::Static, ti.nominal_ty.clone()),
                 format!("p{idx}.raw()"),
                 format!("{r_arg}.as_const()"),
             ),
             TypeCategory::MutRef => (
-                format!("CppMut<'static, {}>", ti.nominal_ty),
+                RustType::cpp_mut(Lifetime::Static, ti.nominal_ty.clone()),
                 format!("p{idx}.raw()"),
                 format!("{}.reborrow()", b.rust_name),
             ),
             TypeCategory::RvalueRef | TypeCategory::Record => (
-                format!("CppRef<'static, {}>", ti.nominal_ty),
+                RustType::cpp_ref(Lifetime::Static, ti.nominal_ty.clone()),
                 format!("p{idx}.raw()"),
                 format!("{r_arg}.as_ref()"),
             ),
             TypeCategory::ScopedRecord => (
-                format!("CppMut<'static, {}>", ti.nominal_ty),
+                RustType::cpp_mut(Lifetime::Static, ti.nominal_ty.clone()),
                 format!("p{idx}.raw()"),
                 format!("{r_arg}.as_mut()"),
             ),
-            TypeCategory::Void => ("()".to_string(), "()".to_string(), r_arg.to_string()),
+            TypeCategory::Void => (RustType::Unit, "()".to_string(), r_arg.to_string()),
         }
     }
 
@@ -158,8 +167,8 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
     /// borrow still derived from `__oxid_this` without asserting mutation.
     pub(super) fn reentrant_const_this_param(idx: usize, this_nominal: &str) -> ThunkParam {
         ThunkParam {
-            extern_rust_ty: "usize".to_string(),
-            wrapper_rust_ty: format!("CppRef<'a{idx}, {this_nominal}>"),
+            extern_rust_ty: RustType::usize_ty(),
+            wrapper_rust_ty: RustType::cpp_ref(Lifetime::Param(idx), this_nominal),
             wrapper_to_raw: format!("p{idx}.raw()"),
             caller_rust_expr: "__oxid_this.borrow_exclusive()".to_string(),
         }
@@ -1060,7 +1069,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
             // rejection without the generated module.
             analyzer::note_record(format!(
                 "{{\"subject\": \"bind\", \"shadow\": \"{}\", \"bound\": \"{}\"}}",
-                ti.rust_type_with_lt("'_").replace('"', "'"),
+                ti.rust_type_elided().replace('"', "'"),
                 r.describe()
             ));
             if r.bounds.static_
@@ -1643,22 +1652,22 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         let idx = thunk_params.len();
         if hazards.has_delete_this {
             thunk_params.push(ThunkParam {
-                extern_rust_ty: "usize".to_string(),
-                wrapper_rust_ty: format!("CppOwned<{}>", self.sig.this_nominal),
+                extern_rust_ty: RustType::usize_ty(),
+                wrapper_rust_ty: RustType::cpp_owned(self.sig.this_nominal.clone()),
                 wrapper_to_raw: format!("p{idx}.into_raw()"),
                 caller_rust_expr: "__oxid_this.reborrow()".to_string(),
             });
         } else if hazards.has_escape {
             thunk_params.push(ThunkParam {
-                extern_rust_ty: "usize".to_string(),
-                wrapper_rust_ty: format!("CppMut<'static, {}>", self.sig.this_nominal),
+                extern_rust_ty: RustType::usize_ty(),
+                wrapper_rust_ty: RustType::cpp_mut(Lifetime::Static, self.sig.this_nominal.clone()),
                 wrapper_to_raw: format!("p{idx}.raw()"),
                 caller_rust_expr: "__oxid_this.reborrow()".to_string(),
             });
         } else if hazards.has_call_on_reassigned_field {
             thunk_params.push(ThunkParam {
-                extern_rust_ty: "usize".to_string(),
-                wrapper_rust_ty: format!("CppRef<'a{idx}, {}>", self.sig.this_nominal),
+                extern_rust_ty: RustType::usize_ty(),
+                wrapper_rust_ty: RustType::cpp_ref(Lifetime::Param(idx), self.sig.this_nominal.clone()),
                 wrapper_to_raw: format!("p{idx}.raw()"),
                 caller_rust_expr: "__oxid_this.as_const()".to_string(),
             });
@@ -1670,8 +1679,11 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                     "__oxid_this.reborrow()".to_string(),
                 );
                 thunk_params.push(ThunkParam {
-                    extern_rust_ty: "usize".to_string(),
-                    wrapper_rust_ty: format!("CppMut<'a{idx2}, {}>", self.sig.this_nominal),
+                    extern_rust_ty: RustType::usize_ty(),
+                    wrapper_rust_ty: RustType::cpp_mut(
+                        Lifetime::Param(idx2),
+                        self.sig.this_nominal.clone(),
+                    ),
                     wrapper_to_raw: format!("p{idx2}.raw()"),
                     caller_rust_expr: reborrow_expr,
                 });
@@ -1696,8 +1708,8 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                 "__oxid_this.borrow_const()".to_string()
             };
             thunk_params.push(ThunkParam {
-                extern_rust_ty: "usize".to_string(),
-                wrapper_rust_ty: format!("CppRef<'a{idx}, {}>", self.sig.this_nominal),
+                extern_rust_ty: RustType::usize_ty(),
+                wrapper_rust_ty: RustType::cpp_ref(Lifetime::Param(idx), self.sig.this_nominal.clone()),
                 wrapper_to_raw: format!("p{idx}.raw()"),
                 caller_rust_expr: caller_expr,
             });
@@ -1732,8 +1744,8 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                 )
             };
             thunk_params.push(ThunkParam {
-                extern_rust_ty: "usize".to_string(),
-                wrapper_rust_ty: format!("CppMut<'a{idx}, {}>", self.sig.this_nominal),
+                extern_rust_ty: RustType::usize_ty(),
+                wrapper_rust_ty: RustType::cpp_mut(Lifetime::Param(idx), self.sig.this_nominal.clone()),
                 wrapper_to_raw: format!("p{idx}.raw()"),
                 caller_rust_expr: caller_expr,
             });
@@ -1744,8 +1756,8 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                 "__oxid_this.as_const()".to_string()
             };
             thunk_params.push(ThunkParam {
-                extern_rust_ty: "usize".to_string(),
-                wrapper_rust_ty: format!("CppRef<'a{idx}, {}>", self.sig.this_nominal),
+                extern_rust_ty: RustType::usize_ty(),
+                wrapper_rust_ty: RustType::cpp_ref(Lifetime::Param(idx), self.sig.this_nominal.clone()),
                 wrapper_to_raw: format!("p{idx}.raw()"),
                 caller_rust_expr: caller_expr,
             });
@@ -1754,8 +1766,11 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         if state.duplicate_call_sources.contains("__this__") {
             let idx_d = thunk_params.len();
             thunk_params.push(ThunkParam {
-                extern_rust_ty: "usize".to_string(),
-                wrapper_rust_ty: format!("CppMut<'a{idx_d}, {}>", self.sig.this_nominal),
+                extern_rust_ty: RustType::usize_ty(),
+                wrapper_rust_ty: RustType::cpp_mut(
+                    Lifetime::Param(idx_d),
+                    self.sig.this_nominal.clone(),
+                ),
                 wrapper_to_raw: format!("p{idx_d}.raw()"),
                 caller_rust_expr: "__oxid_this.reborrow()".to_string(),
             });
@@ -1764,8 +1779,11 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         if hazards.has_unverified_rawptr {
             let idx_u = thunk_params.len();
             thunk_params.push(ThunkParam {
-                extern_rust_ty: "usize".to_string(),
-                wrapper_rust_ty: format!("CppPtr<'a{idx_u}, {}>", self.sig.this_nominal),
+                extern_rust_ty: RustType::usize_ty(),
+                wrapper_rust_ty: RustType::cpp_ptr(
+                    Lifetime::Param(idx_u),
+                    self.sig.this_nominal.clone(),
+                ),
                 wrapper_to_raw: format!("p{idx_u}.raw()"),
                 caller_rust_expr: "__oxid_this.unverified_rawptr()".to_string(),
             });
@@ -1803,33 +1821,34 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
             | TypeCategory::Float
             | TypeCategory::Enum => {
                 let is_local_scalar = !b.usr.is_empty() && !b.usr.starts_with("__lifted_sub_");
+                let scalar = RustType::scalar(ti.rust_scalar_ty.clone());
                 if is_local_scalar && is_mutated_binding {
                     (
-                        format!("&'a{idx} mut {}", ti.rust_scalar_ty),
+                        RustType::reference(Lifetime::Param(idx), true, scalar),
                         format!("*p{idx}"),
                         format!("&mut {r_arg}"),
                     )
                 } else if is_local_scalar && is_borrowed_scalar {
                     (
-                        format!("&'a{idx} {}", ti.rust_scalar_ty),
+                        RustType::reference(Lifetime::Param(idx), false, scalar),
                         format!("*p{idx}"),
                         format!("&{r_arg}"),
                     )
                 } else {
-                    (ti.rust_scalar_ty.clone(), format!("p{idx}"), r_arg)
+                    (scalar, format!("p{idx}"), r_arg)
                 }
             }
             TypeCategory::Ptr => {
                 if is_mutated_binding {
                     let reborrow_expr = format!("{r_arg}.reborrow()");
                     (
-                        format!("CppMut<'a{idx}, {}>", ti.nominal_ty),
+                        RustType::cpp_mut(Lifetime::Param(idx), ti.nominal_ty.clone()),
                         format!("p{idx}.raw()"),
                         self.wrap_with_same_type_aliases(&b.rust_name, &ti.nominal_ty, reborrow_expr),
                     )
                 } else if is_invalidated_alias {
                     (
-                        format!("CppRef<'a{idx}, {}>", ti.nominal_ty),
+                        RustType::cpp_ref(Lifetime::Param(idx), ti.nominal_ty.clone()),
                         format!("p{idx}.raw()"),
                         format!("{r_arg}.borrow_exclusive()"),
                     )
@@ -1840,13 +1859,13 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                         format!("{r_arg}.borrow_const()")
                     };
                     (
-                        format!("CppRef<'a{idx}, {}>", ti.nominal_ty),
+                        RustType::cpp_ref(Lifetime::Param(idx), ti.nominal_ty.clone()),
                         format!("p{idx}.raw()"),
                         const_expr,
                     )
                 } else {
                     (
-                        format!("CppPtr<'a{idx}, {}>", ti.nominal_ty),
+                        RustType::cpp_ptr(Lifetime::Param(idx), ti.nominal_ty.clone()),
                         format!("p{idx}.raw()"),
                         r_arg,
                     )
@@ -1856,13 +1875,13 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                 if is_mutated_binding {
                     let reborrow_expr = format!("{r_arg}.reborrow()");
                     (
-                        format!("CppMut<'a{idx}, {}>", ti.nominal_ty),
+                        RustType::cpp_mut(Lifetime::Param(idx), ti.nominal_ty.clone()),
                         format!("p{idx}.raw()"),
                         self.wrap_with_same_type_aliases(&b.rust_name, &ti.nominal_ty, reborrow_expr),
                     )
                 } else if is_invalidated_alias {
                     (
-                        format!("CppRef<'a{idx}, {}>", ti.nominal_ty),
+                        RustType::cpp_ref(Lifetime::Param(idx), ti.nominal_ty.clone()),
                         format!("p{idx}.raw()"),
                         format!("{r_arg}.borrow_exclusive()"),
                     )
@@ -1873,7 +1892,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                         format!("{r_arg}.as_const()")
                     };
                     (
-                        format!("CppRef<'a{idx}, {}>", ti.nominal_ty),
+                        RustType::cpp_ref(Lifetime::Param(idx), ti.nominal_ty.clone()),
                         format!("p{idx}.raw()"),
                         const_expr,
                     )
@@ -1896,26 +1915,26 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                         format!("{r_arg}.as_const()")
                     };
                     (
-                        format!("CppRef<'a{idx}, {}>", ti.nominal_ty),
+                        RustType::cpp_ref(Lifetime::Param(idx), ti.nominal_ty.clone()),
                         format!("p{idx}.raw()"),
                         caller_expr,
                     )
                 } else if is_lifted_rval {
                     (
-                        format!("CppMut<'a{idx}, {}>", ti.nominal_ty),
+                        RustType::cpp_mut(Lifetime::Param(idx), ti.nominal_ty.clone()),
                         format!("p{idx}.raw()"),
                         r_arg,
                     )
                 } else if (self.eval_ctx.return_expr || is_deallocated) && is_mut_binding {
                     (
-                        format!("CppMut<'a{idx}, {}>", ti.nominal_ty),
+                        RustType::cpp_mut(Lifetime::Param(idx), ti.nominal_ty.clone()),
                         format!("p{idx}.raw()"),
                         format!("{r_arg}.into_mut()"),
                     )
                 } else {
                     let reborrow_expr = format!("{r_arg}.reborrow()");
                     (
-                        format!("CppMut<'a{idx}, {}>", ti.nominal_ty),
+                        RustType::cpp_mut(Lifetime::Param(idx), ti.nominal_ty.clone()),
                         format!("p{idx}.raw()"),
                         self.wrap_with_same_type_aliases(&b.rust_name, &ti.nominal_ty, reborrow_expr),
                     )
@@ -1924,12 +1943,18 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
             TypeCategory::RvalueRef | TypeCategory::Record | TypeCategory::ScopedRecord
                 if ti.bound_captures.is_some() && b.usr.starts_with("__lifted_sub_") =>
             {
-                (ti.rust_type_with_lt(""), format!("p{idx}.into_raw()"), r_arg)
+                (
+                    RustType::CppBound {
+                        captures: ti.bound_captures.clone().unwrap_or_default(),
+                    },
+                    format!("p{idx}.into_raw()"),
+                    r_arg,
+                )
             }
             TypeCategory::RvalueRef | TypeCategory::Record => {
                 if expr_moves_usr(expr, &b.usr) {
                     (
-                        format!("CppOwned<{}>", ti.nominal_ty),
+                        RustType::cpp_owned(ti.nominal_ty.clone()),
                         format!("p{idx}.into_raw()"),
                         r_arg,
                     )
@@ -1939,13 +1964,13 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                         && is_pure_read_projection)
                 {
                     (
-                        format!("CppMut<'a{idx}, {}>", ti.nominal_ty),
+                        RustType::cpp_mut(Lifetime::Param(idx), ti.nominal_ty.clone()),
                         format!("p{idx}.raw()"),
                         format!("{r_arg}.as_mut()"),
                     )
                 } else {
                     (
-                        format!("CppRef<'a{idx}, {}>", ti.nominal_ty),
+                        RustType::cpp_ref(Lifetime::Param(idx), ti.nominal_ty.clone()),
                         format!("p{idx}.raw()"),
                         format!("{r_arg}.as_ref()"),
                     )
@@ -1954,7 +1979,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
             TypeCategory::ScopedRecord => {
                 if expr_moves_usr(expr, &b.usr) && !ti.is_borrowed_view {
                     (
-                        format!("CppOwned<{}>", ti.nominal_ty),
+                        RustType::cpp_owned(ti.nominal_ty.clone()),
                         format!("p{idx}.into_raw()"),
                         format!("{r_arg}.into_owned()"),
                     )
@@ -1964,7 +1989,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                         || self.eval_ctx.return_expr)
                 {
                     (
-                        format!("CppRef<'a{idx}, {}>", ti.nominal_ty),
+                        RustType::cpp_ref(Lifetime::Param(idx), ti.nominal_ty.clone()),
                         format!("p{idx}.raw()"),
                         format!("{r_arg}.view_ref()"),
                     )
@@ -1974,23 +1999,23 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                         && is_pure_read_projection)
                 {
                     (
-                        format!("CppMut<'a{idx}, {}>", ti.nominal_ty),
+                        RustType::cpp_mut(Lifetime::Param(idx), ti.nominal_ty.clone()),
                         format!("p{idx}.raw()"),
                         format!("{r_arg}.as_mut()"),
                     )
                 } else {
                     (
-                        format!("CppRef<'a{idx}, {}>", ti.nominal_ty),
+                        RustType::cpp_ref(Lifetime::Param(idx), ti.nominal_ty.clone()),
                         format!("p{idx}.raw()"),
                         format!("{r_arg}.as_ref()"),
                     )
                 }
             }
-            TypeCategory::Void => ("()".to_string(), "()".to_string(), r_arg),
+            TypeCategory::Void => (RustType::Unit, "()".to_string(), r_arg),
         };
 
         thunk_params.push(ThunkParam {
-            extern_rust_ty: ti.rust_scalar_ty.clone(),
+            extern_rust_ty: RustType::scalar(ti.rust_scalar_ty.clone()),
             wrapper_rust_ty,
             wrapper_to_raw,
             caller_rust_expr,
@@ -2004,23 +2029,27 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                 | TypeCategory::Uint
                 | TypeCategory::Float
                 | TypeCategory::Enum => (
-                    format!("&'a{idx_d} mut {}", ti.rust_scalar_ty),
+                    RustType::reference(
+                        Lifetime::Param(idx_d),
+                        true,
+                        RustType::scalar(ti.rust_scalar_ty.clone()),
+                    ),
                     format!("*p{idx_d}"),
                     format!("&mut {}", b.rust_name),
                 ),
                 TypeCategory::ScopedRecord | TypeCategory::Record | TypeCategory::RvalueRef => (
-                    format!("CppMut<'a{idx_d}, {}>", ti.nominal_ty),
+                    RustType::cpp_mut(Lifetime::Param(idx_d), ti.nominal_ty.clone()),
                     format!("p{idx_d}.raw()"),
                     format!("{}.as_mut()", b.rust_name),
                 ),
                 _ => (
-                    format!("CppMut<'a{idx_d}, {}>", ti.nominal_ty),
+                    RustType::cpp_mut(Lifetime::Param(idx_d), ti.nominal_ty.clone()),
                     format!("p{idx_d}.raw()"),
                     format!("{}.reborrow()", b.rust_name),
                 ),
             };
             thunk_params.push(ThunkParam {
-                extern_rust_ty: ti.rust_scalar_ty.clone(),
+                extern_rust_ty: RustType::scalar(ti.rust_scalar_ty.clone()),
                 wrapper_rust_ty: dup_wrap_ty,
                 wrapper_to_raw: dup_to_raw,
                 caller_rust_expr: dup_caller_expr,
@@ -2037,8 +2066,8 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         for guard in lock_guards {
             let idx = params.len();
             params.push(ThunkParam {
-                extern_rust_ty: "usize".to_string(),
-                wrapper_rust_ty: format!("CppRef<'a{idx}, CppLockHeld>"),
+                extern_rust_ty: RustType::usize_ty(),
+                wrapper_rust_ty: RustType::cpp_ref(Lifetime::Param(idx), "CppLockHeld"),
                 wrapper_to_raw: format!("p{idx}.raw()"),
                 caller_rust_expr: format!("{guard}.lock_held()"),
             });
@@ -2049,8 +2078,8 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
             // first use of the result outside it.
             let idx = params.len();
             params.push(ThunkParam {
-                extern_rust_ty: "usize".to_string(),
-                wrapper_rust_ty: format!("CppMut<'a{idx}, CppGuardTemporary>"),
+                extern_rust_ty: RustType::usize_ty(),
+                wrapper_rust_ty: RustType::cpp_mut(Lifetime::Param(idx), "CppGuardTemporary"),
                 wrapper_to_raw: format!("p{idx}.raw()"),
                 caller_rust_expr:
                     "{ let mut __oxid_guard_tmp = CppGuardTemporary; __oxid_guard_tmp.borrow_mut() }"
@@ -2063,7 +2092,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         &mut self,
         params: &[ThunkParam],
         thunk_idx: usize,
-        unified_lt: &'static str,
+        unified_lt: Lifetime,
         unify_param: impl Fn(usize) -> bool,
     ) -> AssembledThunkParams {
         let mut extern_p = Vec::new();
@@ -2074,25 +2103,28 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         let mut used_unified_lt = false;
 
         for (i, p) in params.iter().enumerate() {
-            extern_p.push(format!("p{i}: {}", p.extern_rust_ty));
+            let param_name = format!("p{i}");
+            extern_p.push(FnParam::immutable(param_name.clone(), p.extern_rust_ty.clone()));
+            let param_lt = Lifetime::Param(i);
             let w_ty = if unify_param(i) {
-                p.wrapper_rust_ty.replace(&format!("'a{i}"), unified_lt)
+                p.wrapper_rust_ty.rebind_lifetime(&param_lt, &unified_lt)
             } else {
                 p.wrapper_rust_ty.clone()
             };
-            if w_ty.contains(unified_lt) {
+            if w_ty.contains_lifetime(&unified_lt) {
                 used_unified_lt = true;
-                if !lts.iter().any(|x| x == unified_lt) {
-                    lts.push(unified_lt.to_string());
+                if !lts.contains(&unified_lt) {
+                    lts.push(unified_lt.clone());
                 }
-            } else if w_ty.contains(&format!("'a{i}")) {
-                lts.push(format!("'a{i}"));
+            } else if w_ty.contains_lifetime(&param_lt) {
+                lts.push(param_lt);
             }
-            wrapper_p.push(format!("p{i}: {w_ty}"));
+            let has_lt = w_ty.has_any_lifetime();
+            wrapper_p.push(FnParam::immutable(param_name, w_ty));
             forward_p.push(p.wrapper_to_raw.clone());
             if i > 0
                 && crate::kernel::is_c_mode()
-                && !w_ty.contains('\'')
+                && !has_lt
                 && p.caller_rust_expr.contains("__oxidized_")
             {
                 let sub_var = format!("__oxid_sub_{thunk_idx}_{i}");
@@ -2192,87 +2224,127 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
             caller_p,
             mut lts,
             used_unified_lt: params_carry_ret_lt,
-        } = self.assemble_thunk_params(&params, thunk_idx, "'a_ret", |_| tie_params_to_ret);
+        } = self.assemble_thunk_params(&params, thunk_idx, Lifetime::RET, |_| tie_params_to_ret);
 
-        if is_lt_ret && !lts.iter().any(|x| x == "'a_ret") {
-            lts.push("'a_ret".to_string());
+        if is_lt_ret && !lts.contains(&Lifetime::RET) {
+            lts.push(Lifetime::RET);
         }
-        let ret_lt = "'a_ret";
-        let lt_decl = if lts.is_empty() { String::new() } else { format!("<{}>", lts.join(", ")) };
 
-        let raw_call = format!("unsafe {{ {thunk_name}({}) }}", forward_p.join(", "));
-        let (extern_ret_part, wrapper_ret_part, wrapper_ret_expr) = match ret_ti.category {
+        let (extern_ret, wrapper_ret, wrapper_body) = match ret_ti.category {
             _ if ret_ti.bound_captures.is_some() => (
-                " -> usize".to_string(),
-                format!(" -> {}", ret_ti.rust_type_with_lt("")),
-                format!("unsafe {{ CppBound::from_raw({thunk_name}({})) }}", forward_p.join(", ")),
+                Some(RustType::usize_ty()),
+                Some(RustType::CppBound {
+                    captures: ret_ti.bound_captures.clone().unwrap_or_default(),
+                }),
+                WrapperBody::WrappedCall {
+                    wrapper_ty: "CppBound",
+                    callee: thunk_name.clone(),
+                    args: forward_p,
+                },
             ),
             TypeCategory::Void if analyzer::expr_diverges(expr) => (
-                " -> !".to_string(),
-                " -> !".to_string(),
-                raw_call,
+                Some(RustType::Never),
+                Some(RustType::Never),
+                WrapperBody::DirectCall {
+                    callee: thunk_name.clone(),
+                    args: forward_p,
+                    trailing_semi: false,
+                },
             ),
             TypeCategory::Void => (
-                String::new(),
-                String::new(),
-                format!("{raw_call};"),
+                None,
+                None,
+                WrapperBody::DirectCall {
+                    callee: thunk_name.clone(),
+                    args: forward_p,
+                    trailing_semi: true,
+                },
             ),
             TypeCategory::Bool
             | TypeCategory::Int
             | TypeCategory::Uint
-            | TypeCategory::Float => (
-                format!(" -> {}", ret_ti.rust_scalar_ty),
-                format!(" -> {}", ret_ti.rust_scalar_ty),
-                raw_call,
-            ),
+            | TypeCategory::Float => {
+                let scalar = RustType::scalar(ret_ti.rust_scalar_ty.clone());
+                (
+                    Some(scalar.clone()),
+                    Some(scalar),
+                    WrapperBody::DirectCall {
+                        callee: thunk_name.clone(),
+                        args: forward_p,
+                        trailing_semi: false,
+                    },
+                )
+            }
             TypeCategory::Enum => (
-                " -> i32".to_string(),
-                " -> i32".to_string(),
-                raw_call,
+                Some(RustType::i32_ty()),
+                Some(RustType::i32_ty()),
+                WrapperBody::DirectCall {
+                    callee: thunk_name.clone(),
+                    args: forward_p,
+                    trailing_semi: false,
+                },
             ),
             TypeCategory::Ptr => (
-                " -> usize".to_string(),
-                format!(" -> CppPtr<{ret_lt}, {}>", ret_ti.nominal_ty),
-                format!("unsafe {{ CppPtr::from_raw({thunk_name}({})) }}", forward_p.join(", ")),
+                Some(RustType::usize_ty()),
+                Some(RustType::cpp_ptr(Lifetime::RET, ret_ti.nominal_ty.clone())),
+                WrapperBody::WrappedCall {
+                    wrapper_ty: "CppPtr",
+                    callee: thunk_name.clone(),
+                    args: forward_p,
+                },
             ),
             TypeCategory::ConstRef => (
-                " -> usize".to_string(),
-                format!(" -> CppRef<{ret_lt}, {}>", ret_ti.nominal_ty),
-                format!("unsafe {{ CppRef::from_raw({thunk_name}({})) }}", forward_p.join(", ")),
+                Some(RustType::usize_ty()),
+                Some(RustType::cpp_ref(Lifetime::RET, ret_ti.nominal_ty.clone())),
+                WrapperBody::WrappedCall {
+                    wrapper_ty: "CppRef",
+                    callee: thunk_name.clone(),
+                    args: forward_p,
+                },
             ),
             TypeCategory::MutRef => (
-                " -> usize".to_string(),
-                format!(" -> CppMut<{ret_lt}, {}>", ret_ti.nominal_ty),
-                format!("unsafe {{ CppMut::from_raw({thunk_name}({})) }}", forward_p.join(", ")),
+                Some(RustType::usize_ty()),
+                Some(RustType::cpp_mut(Lifetime::RET, ret_ti.nominal_ty.clone())),
+                WrapperBody::WrappedCall {
+                    wrapper_ty: "CppMut",
+                    callee: thunk_name.clone(),
+                    args: forward_p,
+                },
             ),
             TypeCategory::Record if self_contained_rec => (
-                " -> usize".to_string(),
-                format!(" -> CppOwned<{}>", ret_ti.nominal_ty),
-                format!("unsafe {{ CppOwned::from_raw({thunk_name}({})) }}", forward_p.join(", ")),
+                Some(RustType::usize_ty()),
+                Some(RustType::cpp_owned(ret_ti.nominal_ty.clone())),
+                WrapperBody::WrappedCall {
+                    wrapper_ty: "CppOwned",
+                    callee: thunk_name.clone(),
+                    args: forward_p,
+                },
             ),
             TypeCategory::ScopedRecord | TypeCategory::Record => (
-                " -> usize".to_string(),
-                format!(" -> CppScopedRecord<{ret_lt}, {}>", ret_ti.nominal_ty),
-                format!(
-                    "unsafe {{ CppScopedRecord::from_raw({thunk_name}({})) }}",
-                    forward_p.join(", ")
-                ),
+                Some(RustType::usize_ty()),
+                Some(RustType::cpp_scoped_record(Lifetime::RET, ret_ti.nominal_ty.clone())),
+                WrapperBody::WrappedCall {
+                    wrapper_ty: "CppScopedRecord",
+                    callee: thunk_name.clone(),
+                    args: forward_p,
+                },
             ),
             other => return Err(format!("Unexpected return category {other:?}")),
         };
 
-        self.extern_decls
-            .push(format!("        fn {thunk_name}({}){extern_ret_part};", extern_p.join(", ")));
-
-        let wrapper_lines = vec![
-            format!(
-                "    pub fn call_{thunk_name}{lt_decl}({}){wrapper_ret_part} {{",
-                wrapper_p.join(", ")
-            ),
-            format!("        {wrapper_ret_expr}"),
-            "    }".to_string(),
-        ];
-        self.safe_wrappers.push(wrapper_lines.join("\n"));
+        self.extern_decls.push(ExternFnDecl {
+            name: thunk_name.clone(),
+            params: extern_p,
+            ret: extern_ret,
+        });
+        self.safe_wrappers.push(SafeWrapperFn {
+            name: format!("call_{thunk_name}"),
+            lifetimes: lts.clone(),
+            params: wrapper_p,
+            ret: wrapper_ret,
+            where_outlives: None,
+            body: wrapper_body,
+        });
 
         // A lifetime no parameter pins would be inferred freely (and could
         // satisfy `'static`); pin it to the function's scope.
@@ -2289,7 +2361,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
             let ret_pin = if is_process_scoped { "'static" } else { "'s" };
             let args: Vec<&str> = lts
                 .iter()
-                .map(|lt| if lt == "'a_ret" { ret_pin } else { "_" })
+                .map(|lt| if *lt == Lifetime::RET { ret_pin } else { "_" })
                 .collect();
             format!("::<{}>", args.join(", "))
         } else {
@@ -2330,13 +2402,13 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         let out_idx = params.len();
         let ret_nom = self.sig.ret_info.nominal_ty.clone();
         let out_lt = if is_borrowed_ret {
-            "'a_out".to_string()
+            Lifetime::OUT
         } else {
-            format!("'a{out_idx}")
+            Lifetime::Param(out_idx)
         };
         params.push(ThunkParam {
-            extern_rust_ty: "usize".to_string(),
-            wrapper_rust_ty: format!("CppUninitSlot<{out_lt}, {ret_nom}>"),
+            extern_rust_ty: RustType::usize_ty(),
+            wrapper_rust_ty: RustType::cpp_uninit_slot(out_lt, ret_nom),
             wrapper_to_raw: format!("p{out_idx}.into_raw()"),
             caller_rust_expr: out_rust_var.to_string(),
         });
@@ -2348,20 +2420,28 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
             caller_p,
             mut lts,
             ..
-        } = self.assemble_thunk_params(&params, thunk_idx, "'a_out", |i| {
+        } = self.assemble_thunk_params(&params, thunk_idx, Lifetime::OUT, |i| {
             is_borrowed_ret && i < out_idx
         });
         push_bound_capture_lt(&mut lts, &params);
-        let lt_decl = if lts.is_empty() { String::new() } else { format!("<{}>", lts.join(", ")) };
 
-        self.extern_decls
-            .push(format!("        fn {thunk_name}({});", extern_p.join(", ")));
-        let wrapper_lines = vec![
-            format!("    pub fn call_{thunk_name}{lt_decl}({}) {{", wrapper_p.join(", ")),
-            format!("        unsafe {{ {thunk_name}({}) }}", forward_p.join(", ")),
-            "    }".to_string(),
-        ];
-        self.safe_wrappers.push(wrapper_lines.join("\n"));
+        self.extern_decls.push(ExternFnDecl {
+            name: thunk_name.clone(),
+            params: extern_p,
+            ret: None,
+        });
+        self.safe_wrappers.push(SafeWrapperFn {
+            name: format!("call_{thunk_name}"),
+            lifetimes: lts,
+            params: wrapper_p,
+            ret: None,
+            where_outlives: None,
+            body: WrapperBody::DirectCall {
+                callee: thunk_name.clone(),
+                args: forward_p,
+                trailing_semi: false,
+            },
+        });
 
         Ok(self.with_result_checks(format!(
             "super::{}_ffi::call_{thunk_name}({})",
@@ -2404,8 +2484,8 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
             let idx = params.len();
             release_param_idx = Some(idx);
             params.push(ThunkParam {
-                extern_rust_ty: "usize".to_string(),
-                wrapper_rust_ty: format!("CppMut<'a{idx}, CppLockHeld>"),
+                extern_rust_ty: RustType::usize_ty(),
+                wrapper_rust_ty: RustType::cpp_mut(Lifetime::Param(idx), "CppLockHeld"),
                 wrapper_to_raw: format!("p{idx}.raw()"),
                 caller_rust_expr: format!("{guard}.lock_released()"),
             });
@@ -2416,8 +2496,8 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         let slot_idx = params.len();
         let rec_nom = v_ti.nominal_ty.clone();
         params.push(ThunkParam {
-            extern_rust_ty: "usize".to_string(),
-            wrapper_rust_ty: format!("CppSlotBorrow<'a{slot_idx}, {rec_nom}>"),
+            extern_rust_ty: RustType::usize_ty(),
+            wrapper_rust_ty: RustType::cpp_slot_borrow(Lifetime::Param(slot_idx), rec_nom.clone()),
             wrapper_to_raw: format!("p{slot_idx}.raw()"),
             caller_rust_expr: format!("{slot_name}.borrow_slot()"),
         });
@@ -2429,33 +2509,45 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
             caller_p,
             mut lts,
             used_unified_lt: has_borrow_lt,
-        } = self.assemble_thunk_params(&params, thunk_idx, "'a_borrow", |i| {
+        } = self.assemble_thunk_params(&params, thunk_idx, Lifetime::BORROW, |i| {
             (is_non_owning_record && i < slot_idx) || release_param_idx == Some(i)
         });
         push_bound_capture_lt(&mut lts, &params);
-        let lt_decl = if lts.is_empty() { String::new() } else { format!("<{}>", lts.join(", ")) };
         let scoped_rec_lt = if has_borrow_lt {
-            "'a_borrow".to_string()
+            Lifetime::BORROW
         } else {
-            format!("'a{slot_idx}")
+            Lifetime::Param(slot_idx)
         };
 
-        self.extern_decls
-            .push(format!("        fn {thunk_name}({}) -> usize;", extern_p.join(", ")));
-        self.extern_decls
-            .push(format!("        fn {drop_thunk_name}(__oxid_slot: usize);"));
-        let wrapper_lines = vec![
-            format!(
-                "    pub fn call_{thunk_name}{lt_decl}({}) -> (CppSlotDropGuard<'a{slot_idx}, {rec_nom}>, CppScopedRecord<{scoped_rec_lt}, {rec_nom}>) {{",
-                wrapper_p.join(", ")
-            ),
-            format!(
-                "        unsafe {{ let __slot_raw = p{slot_idx}.raw(); let __ptr_raw = {thunk_name}({}); (CppSlotDropGuard::from_raw(__slot_raw, {drop_thunk_name}), CppScopedRecord::from_raw(__ptr_raw)) }}",
-                forward_p.join(", ")
-            ),
-            "    }".to_string(),
-        ];
-        self.safe_wrappers.push(wrapper_lines.join("\n"));
+        self.extern_decls.push(ExternFnDecl {
+            name: thunk_name.clone(),
+            params: extern_p,
+            ret: Some(RustType::usize_ty()),
+        });
+        self.extern_decls.push(ExternFnDecl {
+            name: drop_thunk_name.clone(),
+            params: vec![FnParam::immutable("__oxid_slot", RustType::usize_ty())],
+            ret: None,
+        });
+        self.safe_wrappers.push(SafeWrapperFn {
+            name: format!("call_{thunk_name}"),
+            lifetimes: lts,
+            params: wrapper_p,
+            ret: Some(RustType::Tuple {
+                elems: vec![
+                    RustType::cpp_slot_drop_guard(Lifetime::Param(slot_idx), rec_nom.clone()),
+                    RustType::cpp_scoped_record(scoped_rec_lt, rec_nom),
+                ],
+                trailing_comma: false,
+            }),
+            where_outlives: None,
+            body: WrapperBody::SlotInitCall {
+                slot_param: format!("p{slot_idx}"),
+                init_callee: thunk_name.clone(),
+                args: forward_p,
+                drop_callee: drop_thunk_name,
+            },
+        });
 
         Ok(self.with_result_checks(format!(
             "super::{}_ffi::call_{thunk_name}({})",

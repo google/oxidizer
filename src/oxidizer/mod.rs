@@ -15,11 +15,13 @@
 
 mod closures;
 mod exprs;
+mod ir;
 mod runtime;
 mod stmts;
 mod thunks;
 mod types;
 
+use ir::*;
 use runtime::*;
 use thunks::*;
 use types::*;
@@ -419,8 +421,8 @@ struct FunctionTranslator<'a, 'tu> {
     parents: Parents<'tu>,
     env: HashMap<String, LocalBinding>,
     thunk_counter: usize,
-    extern_decls: Vec<String>,
-    safe_wrappers: Vec<String>,
+    extern_decls: Vec<ExternFnDecl>,
+    safe_wrappers: Vec<SafeWrapperFn>,
     nominal_types: BTreeSet<String>,
     nominal_markers: BTreeMap<String, NominalMarker>,
     /// (derived, base) pairs the body converts between, at Clang's
@@ -1258,6 +1260,16 @@ fn init_function_signatures<'tu>(
 }
 
 
+struct TranslatedFunction {
+    rust_fn_code: String,
+    extern_decls: Vec<ExternFnDecl>,
+    safe_wrappers: Vec<SafeWrapperFn>,
+    ffi_export: Option<FfiExportFn>,
+    nominal_types: BTreeSet<String>,
+    nominal_markers: BTreeMap<String, NominalMarker>,
+    upcasts: BTreeSet<(String, String)>,
+}
+
 fn render_functions_with_sigs<'tu>(
     tu: &TranslationUnit<'tu>,
     abs_path: &str,
@@ -1267,9 +1279,9 @@ fn render_functions_with_sigs<'tu>(
     tu_static_access: &HashMap<String, analyzer::StaticAccess>,
     module_name: &str,
 ) -> Result<(String, String), FnError> {
-    let mut all_extern_decls = Vec::new();
-    let mut all_safe_wrappers = Vec::new();
-    let mut all_ffi_exports = Vec::new();
+    let mut all_extern_decls: Vec<ExternFnDecl> = Vec::new();
+    let mut all_safe_wrappers: Vec<SafeWrapperFn> = Vec::new();
+    let mut all_ffi_exports: Vec<FfiExportFn> = Vec::new();
     let mut all_rust_fns = Vec::new();
     let mut all_nominal_types = BTreeSet::new();
     let mut all_nominal_markers: BTreeMap<String, NominalMarker> = BTreeMap::new();
@@ -1299,15 +1311,7 @@ fn render_functions_with_sigs<'tu>(
             tu_static_access,
             &mut bounded_bind_calls,
         );
-        let (
-            rust_fn_code,
-            extern_decls,
-            safe_wrappers,
-            ffi_export,
-            nominal_types,
-            nominal_markers,
-            upcasts,
-        ) = translator.translate().map_err(|e| FnError {
+        let translated = translator.translate().map_err(|e| FnError {
             message: if e.starts_with("thread_safety:")
                 || e.starts_with("reentrancy:")
                 || e.starts_with("contract_error:")
@@ -1319,17 +1323,19 @@ fn render_functions_with_sigs<'tu>(
             },
             usr: sig.cursor.usr(),
         })?;
-        all_extern_decls.extend(extern_decls);
-        all_safe_wrappers.extend(safe_wrappers);
-        all_rust_fns.push(rust_fn_code);
-        all_nominal_types.extend(nominal_types);
-        for (nom, m) in nominal_markers {
+        all_extern_decls.extend(translated.extern_decls);
+        all_safe_wrappers.extend(translated.safe_wrappers);
+        all_rust_fns.push(translated.rust_fn_code);
+        all_nominal_types.extend(translated.nominal_types);
+        for (nom, m) in translated.nominal_markers {
             all_nominal_markers.entry(nom).or_default().join(m);
         }
-        all_upcasts.extend(upcasts);
+        all_upcasts.extend(translated.upcasts);
 
         if is_in_main_cc && !sig.qname.contains("#inst") {
-            all_ffi_exports.push(ffi_export);
+            if let Some(export) = translated.ffi_export {
+                all_ffi_exports.push(export);
+            }
         }
     }
 
@@ -1342,40 +1348,32 @@ fn render_functions_with_sigs<'tu>(
     rust_parts.extend(all_rust_fns);
     let rust_code = format!("{}\n", rust_parts.join("\n\n"));
 
-    let mut ffi_parts = vec![
-        "#[allow(non_snake_case, non_camel_case_types, dead_code, clashing_extern_declarations, unused_imports, unused_mut)]".to_string(),
-        format!("pub mod {module_name}_ffi {{"),
-        "    pub use super::oxid_runtime;".to_string(),
-        "    use self::oxid_runtime::*;".to_string(),
-    ];
     for (derived, base) in &all_upcasts {
         all_nominal_types.insert(derived.clone());
         all_nominal_types.insert(base.clone());
     }
-    for nom in &all_nominal_types {
-        let marker = all_nominal_markers.get(nom).cloned().unwrap_or_default();
-        ffi_parts.push(format!(
-            "    pub struct {nom}(pub core::marker::PhantomData<{}>);",
-            marker.phantom()
-        ));
-    }
-    for (derived, base) in &all_upcasts {
-        if derived != base {
-            ffi_parts.push(format!("    impl CppUpcast<{base}> for {derived} {{}}"));
-        }
-    }
-    if !contracts.is_empty() {
-        ffi_parts.extend(render_contract_graph(&contracts));
-    }
-    if !all_extern_decls.is_empty() {
-        ffi_parts.push("    unsafe extern \"C\" {".to_string());
-        ffi_parts.extend(all_extern_decls);
-        ffi_parts.push("    }".to_string());
-        ffi_parts.extend(all_safe_wrappers);
-    }
-    ffi_parts.extend(all_ffi_exports);
-    ffi_parts.push("}".to_string());
-    let ffi_code = format!("{}\n", ffi_parts.join("\n"));
+    let nominal_structs = all_nominal_types
+        .iter()
+        .map(|nom| {
+            let marker = all_nominal_markers.get(nom).cloned().unwrap_or_default();
+            (nom.clone(), marker.phantom())
+        })
+        .collect();
+    let contract_lines = if contracts.is_empty() {
+        Vec::new()
+    } else {
+        render_contract_graph(&contracts)
+    };
+    let ffi_module = FfiModule {
+        module_name: module_name.to_string(),
+        nominal_structs,
+        upcasts: all_upcasts.into_iter().collect(),
+        contract_lines,
+        extern_decls: all_extern_decls,
+        safe_wrappers: all_safe_wrappers,
+        ffi_exports: all_ffi_exports,
+    };
+    let ffi_code = ffi_module.render();
 
     Ok((rust_code, ffi_code))
 }
