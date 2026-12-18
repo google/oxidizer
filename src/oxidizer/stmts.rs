@@ -1290,13 +1290,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         if stmt.kind() == K::COMPOUND_STMT {
             return self.translate_compound(stmt, indent);
         }
-        let outer: HashSet<String> = self.env.keys().cloned().collect();
-        let lock_guards_at_entry = self.lock_guards.len();
-        let res = self.translate_stmt(stmt, indent);
-        self.lock_guards.truncate(lock_guards_at_entry);
-        self.env.retain(|u, _| outer.contains(u));
-        self.aliased_ref_binding_usrs.retain(|u| outer.contains(u));
-        res
+        self.with_lexical_scope(|this| this.translate_stmt(stmt, indent))
     }
 
     pub(super) fn find_header_init_semi(&self, stmt: Cursor<'tu>) -> Option<u32> {
@@ -1404,42 +1398,43 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                 return Ok(vec![format!("{pad}{call_rust};"), format!("{pad}return;")]);
             }
             let e_clean = analyzer::strip_implicit(expr);
-            let prev_ret = self.in_return_expr;
-            if matches!(
+            let next_ctx = if matches!(
                 self.sig.ret_info.category,
                 TypeCategory::Ptr | TypeCategory::ConstRef | TypeCategory::MutRef
             ) && !crate::kernel::is_independent_ptr_load(expr)
             {
-                self.in_return_expr = true;
-            }
-            let r_res: Result<String, String> = (|| {
+                self.eval_ctx.with_return_expr(true)
+            } else {
+                self.eval_ctx
+            };
+            let r_expr = self.with_eval_ctx(next_ctx, |this| {
                 if matches!(
-                    self.sig.ret_info.category,
+                    this.sig.ret_info.category,
                     TypeCategory::ConstRef | TypeCategory::MutRef
                 ) {
-                    if self.sig.ret_info.pointee_ty.is_empty() {
+                    if this.sig.ret_info.pointee_ty.is_empty() {
                         if matches!(
                             e_clean.kind(),
                             K::CXX_NULL_PTR_LITERAL_EXPR | K::GNU_NULL_EXPR
                         ) {
-                            Ok(format!("CppMut::<{}>::null()", self.sig.ret_info.nominal_ty))
+                            Ok(format!("CppMut::<{}>::null()", this.sig.ret_info.nominal_ty))
                         } else if e_clean.kind() == K::DECL_REF_EXPR
                             && e_clean
                                 .referenced()
-                                .and_then(|rc| self.env.get(&rc.usr()))
+                                .and_then(|rc| this.env.get(&rc.usr()))
                                 .is_some_and(|b| b.type_info.category == TypeCategory::MutRef)
                         {
-                            let r = self.translate_expr(expr)?;
+                            let r = this.translate_expr(expr)?;
                             if r.ends_with(".into_mut()") || r.ends_with(".reborrow()") {
                                 Ok(r)
                             } else {
                                 Ok(format!("{r}.into_mut()"))
                             }
-                        } else if self.is_direct_oxidized_call(e_clean) {
-                            let r = self.translate_expr(e_clean)?;
+                        } else if this.is_direct_oxidized_call(e_clean) {
+                            let r = this.translate_expr(e_clean)?;
                             let tsig_opt = e_clean
                                 .referenced()
-                                .and_then(|rc| self.sig_by_usr.get(&rc.usr()))
+                                .and_then(|rc| this.sig_by_usr.get(&rc.usr()))
                                 .cloned();
                             let target_is_mut = tsig_opt
                                 .as_ref()
@@ -1450,19 +1445,19 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                                 format!("{r}.reborrow()")
                             };
                             if let Some(tsig) = tsig_opt {
-                                let ret_nom = &self.sig.ret_info.nominal_ty;
+                                let ret_nom = &this.sig.ret_info.nominal_ty;
                                 if !ret_nom.is_empty()
                                     && tsig.ret_info.nominal_ty != *ret_nom
                                     && !out.ends_with(&format!(".upcast::<{ret_nom}>()"))
                                     && (tsig.ret_info.base_nominals.contains(ret_nom)
-                                        || (self.sig.ret_info.pointee_ty.is_empty()
+                                        || (this.sig.ret_info.pointee_ty.is_empty()
                                             && (ret_nom == "CppType_void"
                                                 || (crate::kernel::is_c_mode()
                                                     && tsig.ret_info.nominal_ty == "CppType_void"))
                                             && (!tsig.ret_info.points_to_code
                                                 || crate::kernel::is_c_mode())))
                                 {
-                                    self.upcasts.insert((
+                                    this.upcasts.insert((
                                         tsig.ret_info.nominal_ty.clone(),
                                         ret_nom.clone(),
                                     ));
@@ -1471,52 +1466,52 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                             }
                             Ok(out)
                         } else {
-                            self.emit_value_thunk(expr, &self.sig.ret_info)
+                            this.emit_value_thunk(expr, &this.sig.ret_info)
                         }
                     } else {
-                        self.emit_value_thunk(expr, &self.sig.ret_info)
+                        this.emit_value_thunk(expr, &this.sig.ret_info)
                     }
                 } else {
                     // A const method's `T*` result (`const_view_result`) is
                     // produced by a thunk typed as the view, which borrows
                     // `this` shared; the expression's own `T*` type would ask
                     // for an exclusive `this` the method does not have.
-                    let view_thunk = self.sig.const_view_result
-                        && !self.is_direct_oxidized_call(e_clean)
+                    let view_thunk = this.sig.const_view_result
+                        && !this.is_direct_oxidized_call(e_clean)
                         && !matches!(e_clean.kind(), K::DECL_REF_EXPR | K::CXX_NULL_PTR_LITERAL_EXPR)
                         && classify_type(expr.ty()).is_ok_and(|t| t.category == TypeCategory::MutRef);
                     let mut r = if view_thunk {
-                        self.emit_value_thunk(expr, &self.sig.ret_info)?
-                    } else if self.sig.ret_info.category == TypeCategory::Ptr
+                        this.emit_value_thunk(expr, &this.sig.ret_info)?
+                    } else if this.sig.ret_info.category == TypeCategory::Ptr
                         && e_clean.kind() == K::CXX_NULL_PTR_LITERAL_EXPR
                     {
-                        format!("CppPtr::<{}>::null()", self.sig.ret_info.nominal_ty)
+                        format!("CppPtr::<{}>::null()", this.sig.ret_info.nominal_ty)
                     } else {
-                        self.translate_expr(expr)?
+                        this.translate_expr(expr)?
                     };
-                    if self.sig.ret_info.category == TypeCategory::Ptr {
+                    if this.sig.ret_info.category == TypeCategory::Ptr {
                         if !r.contains(".into_ptr()") && !r.contains(".as_ptr()") {
-                            if self.is_direct_oxidized_call(e_clean) {
+                            if this.is_direct_oxidized_call(e_clean) {
                                 if let Some(tsig) = e_clean
                                     .referenced()
-                                    .and_then(|rc| self.sig_by_usr.get(&rc.usr()))
+                                    .and_then(|rc| this.sig_by_usr.get(&rc.usr()))
                                     .cloned()
                                 {
                                     if tsig.ret_info.category == TypeCategory::MutRef {
                                         r = format!("{r}.into_ptr()");
                                     }
-                                    let ret_nom = &self.sig.ret_info.nominal_ty;
+                                    let ret_nom = &this.sig.ret_info.nominal_ty;
                                     if !ret_nom.is_empty()
                                         && tsig.ret_info.nominal_ty != *ret_nom
                                         && !r.ends_with(&format!(".upcast::<{ret_nom}>()"))
                                         && (tsig.ret_info.base_nominals.contains(ret_nom)
-                                            || (self.sig.ret_info.pointee_ty.is_empty()
+                                            || (this.sig.ret_info.pointee_ty.is_empty()
                                                 && (ret_nom == "CppType_void"
                                                     || crate::kernel::is_c_mode())
                                                 && (!tsig.ret_info.points_to_code
                                                     || crate::kernel::is_c_mode())))
                                     {
-                                        self.upcasts.insert((
+                                        this.upcasts.insert((
                                             tsig.ret_info.nominal_ty.clone(),
                                             ret_nom.clone(),
                                         ));
@@ -1526,7 +1521,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                             } else if e_clean.kind() == K::DECL_REF_EXPR {
                                 if e_clean
                                     .referenced()
-                                    .and_then(|rc| self.env.get(&rc.usr()))
+                                    .and_then(|rc| this.env.get(&rc.usr()))
                                     .is_some_and(|b| b.type_info.category == TypeCategory::MutRef)
                                 {
                                     r = format!("{r}.into_ptr()");
@@ -1536,7 +1531,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                     }
                     if crate::kernel::is_c_mode() {
                         if let Ok(e_ti) = classify_type(expr.ty()) {
-                            let ret_ti = &self.sig.ret_info;
+                            let ret_ti = &this.sig.ret_info;
                             if matches!(ret_ti.category, TypeCategory::Ptr | TypeCategory::MutRef)
                                 && ret_ti.pointee_ty.is_empty()
                                 && matches!(e_ti.category, TypeCategory::Ptr | TypeCategory::MutRef)
@@ -1545,7 +1540,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                                 && e_ti.nominal_ty != ret_ti.nominal_ty
                                 && !r.ends_with(&format!(".upcast::<{}>()", ret_ti.nominal_ty))
                             {
-                                self.upcasts.insert((e_ti.nominal_ty, ret_ti.nominal_ty.clone()));
+                                this.upcasts.insert((e_ti.nominal_ty, ret_ti.nominal_ty.clone()));
                                 r = format!("{r}.upcast::<{}>()", ret_ti.nominal_ty);
                             } else if matches!(
                                 ret_ti.category,
@@ -1568,9 +1563,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                     }
                     Ok(r)
                 }
-            })();
-            self.in_return_expr = prev_ret;
-            let r_expr = r_res?;
+            })?;
             return Ok(vec![format!("{pad}return {r_expr};")]);
         }
 
@@ -1586,12 +1579,10 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                     || ch.get(1).is_some_and(|c| c.kind() == K::VAR_DECL)
                     || init_semi.is_some_and(|so| ch[0].extent().start_offset < so));
             if has_init || ch[0].kind() == K::VAR_DECL {
-                let outer: HashSet<String> = self.env.keys().cloned().collect();
-                let lock_guards_at_entry = self.lock_guards.len();
-                let res: Result<Vec<String>, String> = (|| {
+                return self.with_lexical_scope(|this| {
                     let mut out = vec![format!("{pad}{{")];
                     let rest = if has_init {
-                        out.extend(self.translate_stmt(ch[0], indent + 1)?);
+                        out.extend(this.translate_stmt(ch[0], indent + 1)?);
                         &ch[1..]
                     } else {
                         &ch[..]
@@ -1606,22 +1597,22 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                         if rest.len() < 3 {
                             return Err("Malformed IF_STMT condition decl".to_string());
                         }
-                        out.extend(self.translate_var_decl(rest[0], indent + 1)?);
-                        let b = self
+                        out.extend(this.translate_var_decl(rest[0], indent + 1)?);
+                        let b = this
                             .env
                             .get(&rest[0].usr())
                             .cloned()
                             .ok_or_else(|| "Missing condition var in env".to_string())?;
-                        let cond = self
+                        let cond = this
                             .cond_var_bool_expr(rest[0], &b)
-                            .or_else(|_| self.translate_bool_expr(rest[1]))?;
+                            .or_else(|_| this.translate_bool_expr(rest[1]))?;
                         (cond, &rest[2..])
                     } else {
-                        (self.translate_bool_expr(rest[0])?, &rest[1..])
+                        (this.translate_bool_expr(rest[0])?, &rest[1..])
                     };
-                    let then_lines = self.translate_scoped_branch(branches[0], indent + 2)?;
+                    let then_lines = this.translate_scoped_branch(branches[0], indent + 2)?;
                     let else_lines = if branches.len() >= 2 {
-                        Some(self.translate_scoped_branch(branches[1], indent + 2)?)
+                        Some(this.translate_scoped_branch(branches[1], indent + 2)?)
                     } else {
                         None
                     };
@@ -1634,11 +1625,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                     out.push(format!("{pad}    }}"));
                     out.push(format!("{pad}}}"));
                     Ok(out)
-                })();
-                self.lock_guards.truncate(lock_guards_at_entry);
-                self.env.retain(|u, _| outer.contains(u));
-                self.aliased_ref_binding_usrs.retain(|u| outer.contains(u));
-                return res;
+                });
             }
             let cond_rust = self.translate_bool_expr(ch[0])?;
             let then_lines = self.translate_scoped_branch(ch[1], indent + 1)?;
@@ -1667,45 +1654,40 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                 if ch.len() < 3 {
                     return Err("Malformed WHILE_STMT condition decl".to_string());
                 }
-                let outer: HashSet<String> = self.env.keys().cloned().collect();
-                let lock_guards_at_entry = self.lock_guards.len();
-                self.loop_stack.push(LoopTarget {
+                let target = LoopTarget {
                     break_lbl: lp_lbl.clone(),
                     continue_lbl: lp_lbl,
                     continue_uses_break: false,
+                };
+                return self.with_lexical_scope(|this| {
+                    this.with_loop_target(target, |this| {
+                        let mut out = vec![format!("{pad}{lp_pfx}loop {{")];
+                        out.extend(this.translate_var_decl(ch[0], indent + 1)?);
+                        let b = this
+                            .env
+                            .get(&ch[0].usr())
+                            .cloned()
+                            .ok_or_else(|| "Missing condition var in env".to_string())?;
+                        let cond_rust = this
+                            .cond_var_bool_expr(ch[0], &b)
+                            .or_else(|_| this.translate_bool_expr(ch[1]))?;
+                        out.push(format!("{pad}    if !({cond_rust}) {{ break; }}"));
+                        let body_lines = this.translate_scoped_branch(ch[2], indent + 1)?;
+                        out.extend(body_lines);
+                        out.push(format!("{pad}}}"));
+                        Ok(out)
+                    })
                 });
-                let res: Result<Vec<String>, String> = (|| {
-                    let mut out = vec![format!("{pad}{lp_pfx}loop {{")];
-                    out.extend(self.translate_var_decl(ch[0], indent + 1)?);
-                    let b = self
-                        .env
-                        .get(&ch[0].usr())
-                        .cloned()
-                        .ok_or_else(|| "Missing condition var in env".to_string())?;
-                    let cond_rust = self
-                        .cond_var_bool_expr(ch[0], &b)
-                        .or_else(|_| self.translate_bool_expr(ch[1]))?;
-                    out.push(format!("{pad}    if !({cond_rust}) {{ break; }}"));
-                    let body_lines = self.translate_scoped_branch(ch[2], indent + 1)?;
-                    out.extend(body_lines);
-                    out.push(format!("{pad}}}"));
-                    Ok(out)
-                })();
-                self.loop_stack.pop();
-                self.lock_guards.truncate(lock_guards_at_entry);
-                self.env.retain(|u, _| outer.contains(u));
-                self.aliased_ref_binding_usrs.retain(|u| outer.contains(u));
-                return res;
             }
             let cond_rust = self.translate_bool_expr(ch[0])?;
-            self.loop_stack.push(LoopTarget {
-                break_lbl: lp_lbl.clone(),
-                continue_lbl: lp_lbl,
-                continue_uses_break: false,
-            });
-            let body_res = self.translate_scoped_branch(ch[1], indent + 1);
-            self.loop_stack.pop();
-            let body_lines = body_res?;
+            let body_lines = self.with_loop_target(
+                LoopTarget {
+                    break_lbl: lp_lbl.clone(),
+                    continue_lbl: lp_lbl,
+                    continue_uses_break: false,
+                },
+                |this| this.translate_scoped_branch(ch[1], indent + 1),
+            )?;
             let mut out = vec![format!("{pad}{lp_pfx}while {cond_rust} {{")];
             out.extend(body_lines);
             out.push(format!("{pad}}}"));
@@ -1725,14 +1707,14 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
             let wrap_body = Self::has_unscoped_continue(ch[0]);
             let body_lbl = wrap_body.then(|| self.alloc_loop_label());
             let body_indent = if wrap_body { indent + 2 } else { indent + 1 };
-            self.loop_stack.push(LoopTarget {
-                break_lbl: lp_lbl.clone(),
-                continue_lbl: if wrap_body { body_lbl.clone() } else { lp_lbl },
-                continue_uses_break: wrap_body,
-            });
-            let body_res = self.translate_scoped_branch(ch[0], body_indent);
-            self.loop_stack.pop();
-            let body_lines = body_res?;
+            let body_lines = self.with_loop_target(
+                LoopTarget {
+                    break_lbl: lp_lbl.clone(),
+                    continue_lbl: if wrap_body { body_lbl.clone() } else { lp_lbl },
+                    continue_uses_break: wrap_body,
+                },
+                |this| this.translate_scoped_branch(ch[0], body_indent),
+            )?;
             let cond_rust = self.translate_bool_expr(ch[1])?;
             let mut out = vec![format!("{pad}{lp_pfx}loop {{")];
             if let Some(ref bl) = body_lbl {
@@ -1828,123 +1810,81 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                 }
             }
             // The init declaration's scope ends with the loop.
-            let outer: HashSet<String> = self.env.keys().cloned().collect();
-            let lock_guards_at_entry = self.lock_guards.len();
-            let mut out = vec![format!("{pad}{{")];
-            if let Some(init) = init {
-                match self.translate_stmt(init, indent + 1) {
-                    Ok(ls) => out.extend(ls),
-                    Err(e) => {
-                        self.lock_guards.truncate(lock_guards_at_entry);
-                        self.env.retain(|u, _| outer.contains(u));
-                        self.aliased_ref_binding_usrs.retain(|u| outer.contains(u));
-                        return Err(e);
-                    }
+            return self.with_lexical_scope(|this| {
+                let mut out = vec![format!("{pad}{{")];
+                if let Some(init) = init {
+                    out.extend(this.translate_stmt(init, indent + 1)?);
                 }
-            }
-            let single_pass_inc = inc.is_some_and(|i| self.is_single_pass_for_inc_goto(i, body));
-            let lp_lbl = (single_pass_inc || self.needs_loop_label(stmt))
-                .then(|| self.alloc_loop_label());
-            let lp_pfx = lp_lbl
-                .as_ref()
-                .map(|l| format!("'{l}: "))
-                .unwrap_or_default();
-            let mut cond_decl_lines = Vec::new();
-            if let Some(cd) = cond_decl {
-                let cd_res = (|| -> Result<(), String> {
-                    cond_decl_lines.extend(self.translate_var_decl(cd, indent + 2)?);
-                    let b = self
+                let single_pass_inc = inc.is_some_and(|i| this.is_single_pass_for_inc_goto(i, body));
+                let lp_lbl = (single_pass_inc || this.needs_loop_label(stmt))
+                    .then(|| this.alloc_loop_label());
+                let lp_pfx = lp_lbl
+                    .as_ref()
+                    .map(|l| format!("'{l}: "))
+                    .unwrap_or_default();
+                let mut cond_decl_lines = Vec::new();
+                if let Some(cd) = cond_decl {
+                    cond_decl_lines.extend(this.translate_var_decl(cd, indent + 2)?);
+                    let b = this
                         .env
                         .get(&cd.usr())
                         .cloned()
                         .ok_or_else(|| "Missing for-condition var in env".to_string())?;
-                    let cond_rust = self
+                    let cond_rust = this
                         .cond_var_bool_expr(cd, &b)
-                        .or_else(|_| cond.map_or(Err("no cond".to_string()), |c| self.translate_bool_expr(c)))?;
+                        .or_else(|_| cond.map_or(Err("no cond".to_string()), |c| this.translate_bool_expr(c)))?;
                     cond_decl_lines.push(format!("{pad}        if !({cond_rust}) {{ break; }}"));
-                    Ok(())
-                })();
-                if let Err(e) = cd_res {
-                    self.lock_guards.truncate(lock_guards_at_entry);
-                    self.env.retain(|u, _| outer.contains(u));
-                    self.aliased_ref_binding_usrs.retain(|u| outer.contains(u));
-                    return Err(e);
                 }
-            }
-            // `loop` rather than `while true`: rustc knows the former
-            // never completes, so a body that only returns typechecks.
-            let head = if cond_decl.is_some() {
-                format!("{lp_pfx}loop")
-            } else {
-                match cond {
-                    Some(c) => match self.translate_bool_expr(c) {
-                        Ok(ce) => format!("{lp_pfx}while {ce}"),
-                        Err(e) => {
-                            self.lock_guards.truncate(lock_guards_at_entry);
-                            self.env.retain(|u, _| outer.contains(u));
-                            self.aliased_ref_binding_usrs.retain(|u| outer.contains(u));
-                            return Err(e);
+                // `loop` rather than `while true`: rustc knows the former
+                // never completes, so a body that only returns typechecks.
+                let head = if cond_decl.is_some() {
+                    format!("{lp_pfx}loop")
+                } else {
+                    match cond {
+                        Some(c) => format!("{lp_pfx}while {}", this.translate_bool_expr(c)?),
+                        None => format!("{lp_pfx}loop"),
+                    }
+                };
+                let wrap_body = !single_pass_inc && inc.is_some() && Self::has_unscoped_continue(body);
+                let body_lbl = wrap_body.then(|| this.alloc_loop_label());
+                let body_indent = if wrap_body { indent + 3 } else { indent + 2 };
+                let body_lines = this.with_loop_target(
+                    LoopTarget {
+                        break_lbl: lp_lbl.clone(),
+                        continue_lbl: if wrap_body { body_lbl.clone() } else { lp_lbl.clone() },
+                        continue_uses_break: wrap_body,
+                    },
+                    |this| {
+                        if body.kind() == K::COMPOUND_STMT {
+                            this.translate_compound(body, body_indent)
+                        } else {
+                            this.translate_stmt(body, body_indent)
                         }
                     },
-                    None => format!("{lp_pfx}loop"),
+                )?;
+                let inc_lines = if single_pass_inc {
+                    let lbl = lp_lbl.as_deref().unwrap_or("");
+                    vec![format!("{pad}        break '{lbl};")]
+                } else {
+                    match inc {
+                        Some(i) => this.translate_stmt(i, indent + 2)?,
+                        None => Vec::new(),
+                    }
+                };
+                out.push(format!("{pad}    {head} {{"));
+                out.extend(cond_decl_lines);
+                if let Some(ref bl) = body_lbl {
+                    out.push(format!("{pad}        '{bl}: {{"));
+                    out.extend(body_lines);
+                    out.push(format!("{pad}        }}"));
+                } else {
+                    out.extend(body_lines);
                 }
-            };
-            let wrap_body = !single_pass_inc && inc.is_some() && Self::has_unscoped_continue(body);
-            let body_lbl = wrap_body.then(|| self.alloc_loop_label());
-            let body_indent = if wrap_body { indent + 3 } else { indent + 2 };
-            self.loop_stack.push(LoopTarget {
-                break_lbl: lp_lbl.clone(),
-                continue_lbl: if wrap_body { body_lbl.clone() } else { lp_lbl.clone() },
-                continue_uses_break: wrap_body,
+                out.extend(inc_lines);
+                out.push(format!("{pad}    }}"));
+                out.push(format!("{pad}}}"));
+                Ok(out)
             });
-            let body_res = if body.kind() == K::COMPOUND_STMT {
-                self.translate_compound(body, body_indent)
-            } else {
-                self.translate_stmt(body, body_indent)
-            };
-            self.loop_stack.pop();
-            let body_lines = match body_res {
-                Ok(lines) => lines,
-                Err(e) => {
-                    self.lock_guards.truncate(lock_guards_at_entry);
-                    self.env.retain(|u, _| outer.contains(u));
-                    self.aliased_ref_binding_usrs.retain(|u| outer.contains(u));
-                    return Err(e);
-                }
-            };
-            let inc_lines = if single_pass_inc {
-                let lbl = lp_lbl.as_deref().unwrap_or("");
-                vec![format!("{pad}        break '{lbl};")]
-            } else {
-                match inc {
-                    Some(i) => match self.translate_stmt(i, indent + 2) {
-                        Ok(ls) => ls,
-                        Err(e) => {
-                            self.lock_guards.truncate(lock_guards_at_entry);
-                            self.env.retain(|u, _| outer.contains(u));
-                            self.aliased_ref_binding_usrs.retain(|u| outer.contains(u));
-                            return Err(e);
-                        }
-                    },
-                    None => Vec::new(),
-                }
-            };
-            out.push(format!("{pad}    {head} {{"));
-            out.extend(cond_decl_lines);
-            if let Some(ref bl) = body_lbl {
-                out.push(format!("{pad}        '{bl}: {{"));
-                out.extend(body_lines);
-                out.push(format!("{pad}        }}"));
-            } else {
-                out.extend(body_lines);
-            }
-            out.extend(inc_lines);
-            out.push(format!("{pad}    }}"));
-            out.push(format!("{pad}}}"));
-            self.lock_guards.truncate(lock_guards_at_entry);
-            self.env.retain(|u, _| outer.contains(u));
-            self.aliased_ref_binding_usrs.retain(|u| outer.contains(u));
-            return Ok(out);
         }
 
         if k == K::CXX_FOR_RANGE_STMT {
@@ -2035,18 +1975,15 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                 }
             }
             let has_init_scope = has_init || !recovered_inits.is_empty();
-            let outer: HashSet<String> = self.env.keys().cloned().collect();
-            let lock_guards_at_entry = self.lock_guards.len();
-            let loop_stack_at_entry = self.loop_stack.len();
-            let res: Result<Vec<String>, String> = (|| {
+            return self.with_lexical_scope(|this| {
                 let mut out = Vec::new();
                 let sw_pad = if has_init_scope {
                     out.push(format!("{pad}{{"));
                     if has_init {
-                        out.extend(self.translate_stmt(ch[0], indent + 1)?);
+                        out.extend(this.translate_stmt(ch[0], indent + 1)?);
                     } else {
                         for init_v in &recovered_inits {
-                            out.extend(self.translate_var_decl(*init_v, indent + 1)?);
+                            out.extend(this.translate_var_decl(*init_v, indent + 1)?);
                         }
                     }
                     format!("{pad}    ")
@@ -2062,15 +1999,15 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                     if rest.len() < 3 {
                         return Err("Malformed SWITCH_STMT condition decl".to_string());
                     }
-                    out.extend(self.translate_var_decl(rest[0], sw_indent)?);
-                    let b = self
+                    out.extend(this.translate_var_decl(rest[0], sw_indent)?);
+                    let b = this
                         .env
                         .get(&rest[0].usr())
                         .cloned()
                         .ok_or_else(|| "Missing switch condition var in env".to_string())?;
                     (b.rust_name, rest[2])
                 } else {
-                    (self.translate_expr(rest[0])?, rest[1])
+                    (this.translate_expr(rest[0])?, rest[1])
                 };
                 let mut pre_arm_decls: Vec<Cursor<'tu>> = Vec::new();
                 let mut arms: Vec<Vec<Cursor<'tu>>> = Vec::new();
@@ -2096,48 +2033,48 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                 // Lower `switch` to a labeled block (never a `loop`) so an
                 // enclosing loop's `continue;` cannot accidentally target the
                 // switch and borrowck sees single-pass execution.
-                let sw_lbl = self.alloc_loop_label();
-                let (prev_cont, prev_uses_break) = self
+                let sw_lbl = this.alloc_loop_label();
+                let (prev_cont, prev_uses_break) = this
                     .loop_stack
                     .last()
                     .map(|t| (t.continue_lbl.clone(), t.continue_uses_break))
                     .unwrap_or((None, false));
-                self.loop_stack.push(LoopTarget {
-                    break_lbl: Some(sw_lbl.clone()),
-                    continue_lbl: prev_cont,
-                    continue_uses_break: prev_uses_break,
-                });
-                out.push(format!("{sw_pad}'{sw_lbl}: {{"));
-                for d_stmt in pre_arm_decls {
-                    out.extend(self.translate_stmt(d_stmt, sw_indent + 1)?);
-                }
-                out.push(format!("{sw_pad}    let mut __oxid_sw = ({cond_rust}) as i64;"));
-                for (arm_idx, arm_stmts) in arms.iter().enumerate() {
-                    out.push(format!("{sw_pad}    if __oxid_sw == {arm_idx}i64 {{"));
-                    for &s in arm_stmts {
-                        if s.kind() == K::COMPOUND_STMT {
-                            out.push(format!("{sw_pad}        {{"));
-                            out.extend(self.translate_compound(s, sw_indent + 3)?);
-                            out.push(format!("{sw_pad}        }}"));
-                        } else {
-                            out.extend(self.translate_stmt(s, sw_indent + 2)?);
+                this.with_loop_target(
+                    LoopTarget {
+                        break_lbl: Some(sw_lbl.clone()),
+                        continue_lbl: prev_cont,
+                        continue_uses_break: prev_uses_break,
+                    },
+                    |this| -> Result<(), String> {
+                        out.push(format!("{sw_pad}'{sw_lbl}: {{"));
+                        for d_stmt in pre_arm_decls {
+                            out.extend(this.translate_stmt(d_stmt, sw_indent + 1)?);
                         }
-                    }
-                    let next_arm = arm_idx + 1;
-                    out.push(format!("{sw_pad}        __oxid_sw = {next_arm}i64;"));
-                    out.push(format!("{sw_pad}    }}"));
-                }
-                out.push(format!("{sw_pad}}}"));
+                        out.push(format!("{sw_pad}    let mut __oxid_sw = ({cond_rust}) as i64;"));
+                        for (arm_idx, arm_stmts) in arms.iter().enumerate() {
+                            out.push(format!("{sw_pad}    if __oxid_sw == {arm_idx}i64 {{"));
+                            for &s in arm_stmts {
+                                if s.kind() == K::COMPOUND_STMT {
+                                    out.push(format!("{sw_pad}        {{"));
+                                    out.extend(this.translate_compound(s, sw_indent + 3)?);
+                                    out.push(format!("{sw_pad}        }}"));
+                                } else {
+                                    out.extend(this.translate_stmt(s, sw_indent + 2)?);
+                                }
+                            }
+                            let next_arm = arm_idx + 1;
+                            out.push(format!("{sw_pad}        __oxid_sw = {next_arm}i64;"));
+                            out.push(format!("{sw_pad}    }}"));
+                        }
+                        out.push(format!("{sw_pad}}}"));
+                        Ok(())
+                    },
+                )?;
                 if has_init_scope {
                     out.push(format!("{pad}}}"));
                 }
                 Ok(out)
-            })();
-            self.loop_stack.truncate(loop_stack_at_entry);
-            self.lock_guards.truncate(lock_guards_at_entry);
-            self.env.retain(|u, _| outer.contains(u));
-            self.aliased_ref_binding_usrs.retain(|u| outer.contains(u));
-            return res;
+            });
         }
 
         if matches!(
@@ -2237,13 +2174,13 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                                                 b.rust_name, b.rust_name
                                             )]);
                                         }
-                                        let prev_ref_init = self.in_local_ref_init;
-                                        if is_ptr_var && self.expr_borrows_this_or_local(rhs) {
-                                            self.in_local_ref_init = true;
-                                        }
-                                        let r_rhs_res = self.translate_expr(rhs);
-                                        self.in_local_ref_init = prev_ref_init;
-                                        let mut r_rhs = r_rhs_res?;
+                                        let next_ctx = if is_ptr_var && self.expr_borrows_this_or_local(rhs) {
+                                            self.eval_ctx.with_local_ref_init(true)
+                                        } else {
+                                            self.eval_ctx
+                                        };
+                                        let mut r_rhs =
+                                            self.with_eval_ctx(next_ctx, |this| this.translate_expr(rhs))?;
                                         if b.type_info.category == TypeCategory::MutRef {
                                             let rhs_clean = analyzer::strip_implicit(rhs);
                                             if rhs_clean.kind() == K::DECL_REF_EXPR
@@ -2513,13 +2450,12 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                 slot_name.clone(),
                 v_ti.nominal_ty.clone(),
             ));
-            let prev_ref_init = self.in_local_ref_init;
-            let prev_interior_init = self.in_interior_ref_init;
-            let prev_guard_init = self.in_guard_local_init;
+            let mut next_ctx = self.eval_ctx;
             if is_non_owning_record {
-                self.in_local_ref_init = true;
-                self.in_interior_ref_init = true;
-                self.in_guard_local_init = analyzer::is_guard_type(decl.ty());
+                next_ctx = next_ctx
+                    .with_local_ref_init(true)
+                    .with_interior_ref_init(true)
+                    .with_guard_local_init(analyzer::is_guard_type(decl.ty()));
             }
             if is_lock_release {
                 // The section being suspended is the innermost guard of the
@@ -2532,18 +2468,10 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                     })
                     .map(|(_, g)| g.clone());
             }
-            let prev_lock_guard_init = self.in_lock_guard_init;
-            self.in_lock_guard_init = is_lock_guard || is_lock_release;
-            let init_res = self.emit_local_record_init_thunk(
-                decl,
-                &v_ti,
-                &slot_name,
-                is_non_owning_record,
-            );
-            self.in_lock_guard_init = prev_lock_guard_init;
-            self.in_local_ref_init = prev_ref_init;
-            self.in_interior_ref_init = prev_interior_init;
-            self.in_guard_local_init = prev_guard_init;
+            next_ctx = next_ctx.with_lock_guard_init(is_lock_guard || is_lock_release);
+            let init_res = self.with_eval_ctx(next_ctx, |this| {
+                this.emit_local_record_init_thunk(decl, &v_ti, &slot_name, is_non_owning_record)
+            });
             self.releasing_lock_guard = None;
             let init_call = init_res?;
             if is_lock_guard {
@@ -2654,15 +2582,13 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                             TypeCategory::Ptr | TypeCategory::MutRef
                         )
                         && init_borrows);
-                let prev_ref_init = self.in_local_ref_init;
-                let prev_interior_init = self.in_interior_ref_init;
+                let mut next_ctx = self.eval_ctx;
                 if is_borrowed_local {
-                    self.in_local_ref_init = true;
+                    next_ctx = next_ctx.with_local_ref_init(true);
                 }
                 if is_ref_local {
-                    self.in_interior_ref_init = true;
+                    next_ctx = next_ctx.with_interior_ref_init(true);
                 }
-                let prev_ret_expr = self.in_return_expr;
                 if is_mut_ptr_local
                     && matches!(
                         self.sig.ret_info.category,
@@ -2674,148 +2600,146 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                     && self.return_flowing_usrs.contains(&u)
                     && !crate::kernel::is_independent_ptr_load(inits[0])
                 {
-                    self.in_return_expr = true;
+                    next_ctx = next_ctx.with_return_expr(true);
                 }
-                let res = if is_ref_local {
-                    self.emit_value_thunk(inits[0], &v_ti)
-                } else if is_mut_ptr_local {
-                    if matches!(
-                        init_clean.kind(),
-                        K::CXX_NULL_PTR_LITERAL_EXPR | K::GNU_NULL_EXPR
-                    ) {
-                        Ok(format!("CppMut::<{}>::null()", v_ti.nominal_ty))
-                    } else if init_clean.kind() == K::DECL_REF_EXPR
-                        && init_clean
-                            .referenced()
-                            .and_then(|rc| self.env.get(&rc.usr()))
-                            .is_some_and(|b| b.type_info.category == TypeCategory::MutRef)
-                    {
-                        self.translate_expr(inits[0]).map(|r| {
-                            if r.ends_with(".into_mut()") || r.ends_with(".reborrow()") {
+                self.with_eval_ctx(next_ctx, |this| {
+                    if is_ref_local {
+                        this.emit_value_thunk(inits[0], &v_ti)
+                    } else if is_mut_ptr_local {
+                        if matches!(
+                            init_clean.kind(),
+                            K::CXX_NULL_PTR_LITERAL_EXPR | K::GNU_NULL_EXPR
+                        ) {
+                            Ok(format!("CppMut::<{}>::null()", v_ti.nominal_ty))
+                        } else if init_clean.kind() == K::DECL_REF_EXPR
+                            && init_clean
+                                .referenced()
+                                .and_then(|rc| this.env.get(&rc.usr()))
+                                .is_some_and(|b| b.type_info.category == TypeCategory::MutRef)
+                        {
+                            this.translate_expr(inits[0]).map(|r| {
+                                if r.ends_with(".into_mut()") || r.ends_with(".reborrow()") {
+                                    r
+                                } else if this.eval_ctx.return_expr {
+                                    format!("{r}.into_mut()")
+                                } else {
+                                    format!("{r}.reborrow()")
+                                }
+                            })
+                        } else if this.is_direct_oxidized_call(init_clean) {
+                            let tsig_opt = init_clean
+                                .referenced()
+                                .and_then(|rc| this.sig_by_usr.get(&rc.usr()))
+                                .cloned();
+                            let target_is_mut = tsig_opt
+                                .as_ref()
+                                .is_some_and(|tsig| tsig.ret_info.category == TypeCategory::MutRef);
+                            let r = this.translate_expr(init_clean)?;
+                            let mut out = if target_is_mut {
                                 r
-                            } else if self.in_return_expr {
-                                format!("{r}.into_mut()")
                             } else {
                                 format!("{r}.reborrow()")
-                            }
-                        })
-                    } else if self.is_direct_oxidized_call(init_clean) {
-                        let tsig_opt = init_clean
-                            .referenced()
-                            .and_then(|rc| self.sig_by_usr.get(&rc.usr()))
-                            .cloned();
-                        let target_is_mut = tsig_opt
-                            .as_ref()
-                            .is_some_and(|tsig| tsig.ret_info.category == TypeCategory::MutRef);
-                        let r = self.translate_expr(init_clean)?;
-                        let mut out = if target_is_mut {
-                            r
-                        } else {
-                            format!("{r}.reborrow()")
-                        };
-                        if let Some(tsig) = tsig_opt {
-                            if !v_ti.nominal_ty.is_empty()
-                                && tsig.ret_info.nominal_ty != v_ti.nominal_ty
-                                && !out.ends_with(&format!(".upcast::<{}>()", v_ti.nominal_ty))
-                                && (tsig.ret_info.base_nominals.contains(&v_ti.nominal_ty)
-                                    || (v_ti.pointee_ty.is_empty()
-                                        && (v_ti.nominal_ty == "CppType_void"
-                                            || (crate::kernel::is_c_mode()
-                                                && tsig.ret_info.nominal_ty == "CppType_void"))
-                                        && (!tsig.ret_info.points_to_code
-                                            || crate::kernel::is_c_mode())))
-                            {
-                                self.upcasts.insert((
-                                    tsig.ret_info.nominal_ty.clone(),
-                                    v_ti.nominal_ty.clone(),
-                                ));
-                                out = format!("{out}.upcast::<{}>()", v_ti.nominal_ty);
-                            }
-                        }
-                        Ok(out)
-                    } else {
-                        self.emit_value_thunk(inits[0], &v_ti)
-                    }
-                } else {
-                    let mut r = self.translate_expr(inits[0])?;
-                    if v_ti.category == TypeCategory::Ptr
-                        && !r.contains(".into_ptr()")
-                        && !r.contains(".as_ptr()")
-                    {
-                        if self.is_direct_oxidized_call(init_clean) {
-                            if let Some(tsig) = init_clean
-                                .referenced()
-                                .and_then(|rc| self.sig_by_usr.get(&rc.usr()))
-                                .cloned()
-                            {
-                                if tsig.ret_info.category == TypeCategory::MutRef {
-                                    r = format!("{r}.into_ptr()");
-                                }
+                            };
+                            if let Some(tsig) = tsig_opt {
                                 if !v_ti.nominal_ty.is_empty()
                                     && tsig.ret_info.nominal_ty != v_ti.nominal_ty
-                                    && !r.ends_with(&format!(".upcast::<{}>()", v_ti.nominal_ty))
+                                    && !out.ends_with(&format!(".upcast::<{}>()", v_ti.nominal_ty))
                                     && (tsig.ret_info.base_nominals.contains(&v_ti.nominal_ty)
                                         || (v_ti.pointee_ty.is_empty()
-                                            && v_ti.nominal_ty == "CppType_void"
+                                            && (v_ti.nominal_ty == "CppType_void"
+                                                || (crate::kernel::is_c_mode()
+                                                    && tsig.ret_info.nominal_ty == "CppType_void"))
                                             && (!tsig.ret_info.points_to_code
                                                 || crate::kernel::is_c_mode())))
                                 {
-                                    self.upcasts.insert((
+                                    this.upcasts.insert((
                                         tsig.ret_info.nominal_ty.clone(),
                                         v_ti.nominal_ty.clone(),
                                     ));
-                                    r = format!("{r}.upcast::<{}>()", v_ti.nominal_ty);
+                                    out = format!("{out}.upcast::<{}>()", v_ti.nominal_ty);
                                 }
                             }
-                        } else if init_clean.kind() == K::DECL_REF_EXPR {
-                            if init_clean
-                                .referenced()
-                                .and_then(|rc| self.env.get(&rc.usr()))
-                                .is_some_and(|b| {
-                                    b.type_info.category == TypeCategory::MutRef
-                                })
-                            {
-                                r = format!("{r}.as_ptr()");
+                            Ok(out)
+                        } else {
+                            this.emit_value_thunk(inits[0], &v_ti)
+                        }
+                    } else {
+                        let mut r = this.translate_expr(inits[0])?;
+                        if v_ti.category == TypeCategory::Ptr
+                            && !r.contains(".into_ptr()")
+                            && !r.contains(".as_ptr()")
+                        {
+                            if this.is_direct_oxidized_call(init_clean) {
+                                if let Some(tsig) = init_clean
+                                    .referenced()
+                                    .and_then(|rc| this.sig_by_usr.get(&rc.usr()))
+                                    .cloned()
+                                {
+                                    if tsig.ret_info.category == TypeCategory::MutRef {
+                                        r = format!("{r}.into_ptr()");
+                                    }
+                                    if !v_ti.nominal_ty.is_empty()
+                                        && tsig.ret_info.nominal_ty != v_ti.nominal_ty
+                                        && !r.ends_with(&format!(".upcast::<{}>()", v_ti.nominal_ty))
+                                        && (tsig.ret_info.base_nominals.contains(&v_ti.nominal_ty)
+                                            || (v_ti.pointee_ty.is_empty()
+                                                && v_ti.nominal_ty == "CppType_void"
+                                                && (!tsig.ret_info.points_to_code
+                                                    || crate::kernel::is_c_mode())))
+                                    {
+                                        this.upcasts.insert((
+                                            tsig.ret_info.nominal_ty.clone(),
+                                            v_ti.nominal_ty.clone(),
+                                        ));
+                                        r = format!("{r}.upcast::<{}>()", v_ti.nominal_ty);
+                                    }
+                                }
+                            } else if init_clean.kind() == K::DECL_REF_EXPR {
+                                if init_clean
+                                    .referenced()
+                                    .and_then(|rc| this.env.get(&rc.usr()))
+                                    .is_some_and(|b| {
+                                        b.type_info.category == TypeCategory::MutRef
+                                    })
+                                {
+                                    r = format!("{r}.as_ptr()");
+                                }
                             }
                         }
-                    }
-                    if crate::kernel::is_c_mode() {
-                        if let Ok(init_ti) = classify_type(inits[0].ty()) {
-                            if matches!(v_ti.category, TypeCategory::Ptr | TypeCategory::MutRef)
-                                && v_ti.pointee_ty.is_empty()
-                                && matches!(init_ti.category, TypeCategory::Ptr | TypeCategory::MutRef)
-                                && !v_ti.nominal_ty.is_empty()
-                                && !init_ti.nominal_ty.is_empty()
-                                && init_ti.nominal_ty != v_ti.nominal_ty
-                                && !r.ends_with(&format!(".upcast::<{}>()", v_ti.nominal_ty))
-                            {
-                                self.upcasts.insert((init_ti.nominal_ty, v_ti.nominal_ty.clone()));
-                                r = format!("{r}.upcast::<{}>()", v_ti.nominal_ty);
-                            } else if matches!(
-                                v_ti.category,
-                                TypeCategory::Int
-                                    | TypeCategory::Uint
-                                    | TypeCategory::Float
-                                    | TypeCategory::Enum
-                            ) && matches!(
-                                init_ti.category,
-                                TypeCategory::Bool
-                                    | TypeCategory::Int
-                                    | TypeCategory::Uint
-                                    | TypeCategory::Float
-                                    | TypeCategory::Enum
-                            ) && init_ti.rust_scalar_ty != v_ti.rust_scalar_ty
-                            {
-                                r = format!("({r} as {})", v_ti.rust_scalar_ty);
+                        if crate::kernel::is_c_mode() {
+                            if let Ok(init_ti) = classify_type(inits[0].ty()) {
+                                if matches!(v_ti.category, TypeCategory::Ptr | TypeCategory::MutRef)
+                                    && v_ti.pointee_ty.is_empty()
+                                    && matches!(init_ti.category, TypeCategory::Ptr | TypeCategory::MutRef)
+                                    && !v_ti.nominal_ty.is_empty()
+                                    && !init_ti.nominal_ty.is_empty()
+                                    && init_ti.nominal_ty != v_ti.nominal_ty
+                                    && !r.ends_with(&format!(".upcast::<{}>()", v_ti.nominal_ty))
+                                {
+                                    this.upcasts.insert((init_ti.nominal_ty, v_ti.nominal_ty.clone()));
+                                    r = format!("{r}.upcast::<{}>()", v_ti.nominal_ty);
+                                } else if matches!(
+                                    v_ti.category,
+                                    TypeCategory::Int
+                                        | TypeCategory::Uint
+                                        | TypeCategory::Float
+                                        | TypeCategory::Enum
+                                ) && matches!(
+                                    init_ti.category,
+                                    TypeCategory::Bool
+                                        | TypeCategory::Int
+                                        | TypeCategory::Uint
+                                        | TypeCategory::Float
+                                        | TypeCategory::Enum
+                                ) && init_ti.rust_scalar_ty != v_ti.rust_scalar_ty
+                                {
+                                    r = format!("({r} as {})", v_ti.rust_scalar_ty);
+                                }
                             }
                         }
+                        Ok(r)
                     }
-                    Ok(r)
-                };
-                self.in_return_expr = prev_ret_expr;
-                self.in_local_ref_init = prev_ref_init;
-                self.in_interior_ref_init = prev_interior_init;
-                res?
+                })?
             } else {
                 self.emit_value_thunk(decl, &v_ti)?
             };
@@ -2880,24 +2804,22 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                 let slot_name = format!("__oxid_local_slot_{slot_idx}");
                 self.local_record_slots
                     .push((slot_name.clone(), decomp_ti.nominal_ty.clone()));
-                let prev_ref_init = self.in_local_ref_init;
-                let prev_interior_init = self.in_interior_ref_init;
-                let prev_guard_init = self.in_guard_local_init;
-                if is_non_owning {
-                    self.in_local_ref_init = true;
-                    self.in_interior_ref_init = true;
-                    self.in_guard_local_init = analyzer::is_guard_type(raw_ty);
-                }
-                let init_res = self.emit_record_slot_init_from_expr(
-                    init_node,
-                    &decomp_ti,
-                    &slot_name,
-                    is_non_owning,
-                );
-                self.in_local_ref_init = prev_ref_init;
-                self.in_interior_ref_init = prev_interior_init;
-                self.in_guard_local_init = prev_guard_init;
-                let init_call = init_res?;
+                let next_ctx = if is_non_owning {
+                    self.eval_ctx
+                        .with_local_ref_init(true)
+                        .with_interior_ref_init(true)
+                        .with_guard_local_init(analyzer::is_guard_type(raw_ty))
+                } else {
+                    self.eval_ctx
+                };
+                let init_call = self.with_eval_ctx(next_ctx, |this| {
+                    this.emit_record_slot_init_from_expr(
+                        init_node,
+                        &decomp_ti,
+                        &slot_name,
+                        is_non_owning,
+                    )
+                })?;
                 out.push(format!(
                     "{pad}let (_drop_guard_decomp_{slot_idx}, mut {decomp_name}): (CppSlotDropGuard<'_, {}>, {}) = {init_call};",
                     decomp_ti.nominal_ty,
@@ -2912,14 +2834,13 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
             }
             TypeCategory::ConstRef | TypeCategory::MutRef if !decomp_ti.pointee_ty.is_empty() => {
                 let is_const = decomp_ti.category == TypeCategory::ConstRef;
-                let prev_ref_init = self.in_local_ref_init;
-                let prev_interior_init = self.in_interior_ref_init;
-                self.in_local_ref_init = true;
-                self.in_interior_ref_init = true;
-                let init_res = self.emit_value_thunk(init_node, &decomp_ti);
-                self.in_local_ref_init = prev_ref_init;
-                self.in_interior_ref_init = prev_interior_init;
-                let r_init = init_res?;
+                let next_ctx = self
+                    .eval_ctx
+                    .with_local_ref_init(true)
+                    .with_interior_ref_init(true);
+                let r_init = self.with_eval_ctx(next_ctx, |this| {
+                    this.emit_value_thunk(init_node, &decomp_ti)
+                })?;
                 out.push(format!(
                     "{pad}let mut {decomp_name}: {} = {r_init};",
                     decomp_ti.rust_type_with_lt("'_")
@@ -3201,16 +3122,16 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                     is_borrowed_view: false,
                 };
                 self.register_type(&ref_ti);
-                let prev_ref_init = self.in_local_ref_init;
-                let prev_interior_init = self.in_interior_ref_init;
-                if !is_snapshot_iter {
-                    self.in_local_ref_init = true;
-                    self.in_interior_ref_init = true;
-                }
-                let r_res = self.emit_value_thunk(range_expr, &ref_ti);
-                self.in_local_ref_init = prev_ref_init;
-                self.in_interior_ref_init = prev_interior_init;
-                let r_range = r_res?;
+                let next_ctx = if !is_snapshot_iter {
+                    self.eval_ctx
+                        .with_local_ref_init(true)
+                        .with_interior_ref_init(true)
+                } else {
+                    self.eval_ctx
+                };
+                let r_range = self.with_eval_ctx(next_ctx, |this| {
+                    this.emit_value_thunk(range_expr, &ref_ti)
+                })?;
                 pre_loop_lines.push(format!(
                     "{pad}    let __oxid_range_borrow: CppRef<'_, {range_nom}> = {r_range};"
                 ));
@@ -3223,13 +3144,14 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                         && range_ti.pointee_ty.is_empty())
                 {
                     let ptr_nom = range_ti.nominal_ty.clone();
-                    let prev_ref_init = self.in_local_ref_init;
-                    if !is_snapshot_iter {
-                        self.in_local_ref_init = true;
-                    }
-                    let r_res = self.emit_value_thunk(range_expr, &range_ti);
-                    self.in_local_ref_init = prev_ref_init;
-                    let r_range = r_res?;
+                    let next_ctx = if !is_snapshot_iter {
+                        self.eval_ctx.with_local_ref_init(true)
+                    } else {
+                        self.eval_ctx
+                    };
+                    let r_range = self.with_eval_ctx(next_ctx, |this| {
+                        this.emit_value_thunk(range_expr, &range_ti)
+                    })?;
                     let as_const_op = if range_ti.category == TypeCategory::MutRef {
                         ".into_const()"
                     } else {
@@ -3247,24 +3169,22 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                     let r_slot_name = format!("__oxid_local_slot_{r_slot_idx}");
                     self.local_record_slots
                         .push((r_slot_name.clone(), range_ti.nominal_ty.clone()));
-                    let prev_ref_init = self.in_local_ref_init;
-                    let prev_interior_init = self.in_interior_ref_init;
-                    let prev_guard_init = self.in_guard_local_init;
-                    if is_non_owning_range && !is_snapshot_iter {
-                        self.in_local_ref_init = true;
-                        self.in_interior_ref_init = true;
-                        self.in_guard_local_init = analyzer::is_guard_type(raw_range_ty);
-                    }
-                    let init_res = self.emit_record_slot_init_from_expr(
-                        range_expr,
-                        &range_ti,
-                        &r_slot_name,
-                        is_non_owning_range && !is_snapshot_iter,
-                    );
-                    self.in_local_ref_init = prev_ref_init;
-                    self.in_interior_ref_init = prev_interior_init;
-                    self.in_guard_local_init = prev_guard_init;
-                    let init_call = init_res?;
+                    let next_ctx = if is_non_owning_range && !is_snapshot_iter {
+                        self.eval_ctx
+                            .with_local_ref_init(true)
+                            .with_interior_ref_init(true)
+                            .with_guard_local_init(analyzer::is_guard_type(raw_range_ty))
+                    } else {
+                        self.eval_ctx
+                    };
+                    let init_call = self.with_eval_ctx(next_ctx, |this| {
+                        this.emit_record_slot_init_from_expr(
+                            range_expr,
+                            &range_ti,
+                            &r_slot_name,
+                            is_non_owning_range && !is_snapshot_iter,
+                        )
+                    })?;
                     pre_loop_lines.push(format!(
                         "{pad}    let (_drop_guard_range_{r_slot_idx}, __oxid_range_rec): (CppSlotDropGuard<'_, {range_nom}>, CppScopedRecord<'_, {range_nom}>) = {init_call};"
                     ));
@@ -3293,77 +3213,75 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         // The element binding's scope is the loop: a later statement must
         // not see it as a live local of its type (the same-type alias
         // arguments of a thunk would name it).
-        let outer: HashSet<String> = self.env.keys().cloned().collect();
-        let lock_guards_at_entry = self.lock_guards.len();
-        let var_usr = loop_var.usr();
-        if !var_usr.is_empty() {
-            self.env.insert(
-                var_usr.clone(),
-                LocalBinding {
-                    rust_name: var_name.clone(),
-                    type_info: var_ti.clone(),
-                    is_this: false,
-                    usr: var_usr,
-                },
-            );
-        }
+        let (decomp_proj_line, lp_pfx, body_lines) = self.with_lexical_scope(|this| {
+            let var_usr = loop_var.usr();
+            if !var_usr.is_empty() {
+                this.env.insert(
+                    var_usr.clone(),
+                    LocalBinding {
+                        rust_name: var_name.clone(),
+                        type_info: var_ti.clone(),
+                        is_this: false,
+                        usr: var_usr,
+                    },
+                );
+            }
 
-        let mut decomp_proj_line = None;
-        if loop_var.kind() == K::UNEXPOSED_DECL {
-            let mut bindings = Vec::new();
-            for b_decl in loop_var.children() {
-                if b_decl.kind() == K::UNEXPOSED_DECL && !b_decl.spelling().is_empty() {
-                    bindings.push(b_decl);
+            let mut decomp_proj_line = None;
+            if loop_var.kind() == K::UNEXPOSED_DECL {
+                let mut bindings = Vec::new();
+                for b_decl in loop_var.children() {
+                    if b_decl.kind() == K::UNEXPOSED_DECL && !b_decl.spelling().is_empty() {
+                        bindings.push(b_decl);
+                    }
+                }
+                if !bindings.is_empty() {
+                    let raw_lv_ty = analyzer::strip_ref(loop_var.ty());
+                    let lv_is_const = var_ti.category == TypeCategory::ConstRef
+                        || analyzer::is_const_type(raw_lv_ty);
+                    let lv_by_ref = matches!(
+                        var_ti.category,
+                        TypeCategory::ConstRef | TypeCategory::MutRef
+                    ) && !var_ti.pointee_ty.is_empty();
+                    let proj_arg = match var_ti.category {
+                        TypeCategory::ScopedRecord => {
+                            if lv_is_const {
+                                format!("{var_name}.as_ref()")
+                            } else {
+                                format!("{var_name}.as_mut()")
+                            }
+                        }
+                        TypeCategory::ConstRef => var_name.clone(),
+                        TypeCategory::MutRef => format!("{var_name}.reborrow()"),
+                        _ => var_name.clone(),
+                    };
+                    decomp_proj_line = Some(this.emit_decomposition_projection(
+                        &proj_arg,
+                        &var_ti.nominal_ty,
+                        lv_is_const,
+                        lv_by_ref,
+                        &bindings,
+                        indent + 2,
+                    )?);
                 }
             }
-            if !bindings.is_empty() {
-                let raw_lv_ty = analyzer::strip_ref(loop_var.ty());
-                let lv_is_const = var_ti.category == TypeCategory::ConstRef
-                    || analyzer::is_const_type(raw_lv_ty);
-                let lv_by_ref = matches!(
-                    var_ti.category,
-                    TypeCategory::ConstRef | TypeCategory::MutRef
-                ) && !var_ti.pointee_ty.is_empty();
-                let proj_arg = match var_ti.category {
-                    TypeCategory::ScopedRecord => {
-                        if lv_is_const {
-                            format!("{var_name}.as_ref()")
-                        } else {
-                            format!("{var_name}.as_mut()")
-                        }
-                    }
-                    TypeCategory::ConstRef => var_name.clone(),
-                    TypeCategory::MutRef => format!("{var_name}.reborrow()"),
-                    _ => var_name.clone(),
-                };
-                decomp_proj_line = Some(self.emit_decomposition_projection(
-                    &proj_arg,
-                    &var_ti.nominal_ty,
-                    lv_is_const,
-                    lv_by_ref,
-                    &bindings,
-                    indent + 2,
-                )?);
-            }
-        }
 
-        let lp_lbl = self.needs_loop_label(stmt).then(|| self.alloc_loop_label());
-        let lp_pfx = lp_lbl
-            .as_ref()
-            .map(|l| format!("'{l}: "))
-            .unwrap_or_default();
-        self.loop_stack.push(LoopTarget {
-            break_lbl: lp_lbl.clone(),
-            continue_lbl: lp_lbl,
-            continue_uses_break: false,
-        });
-        let body_lines = self.translate_scoped_branch(body_stmt, indent + 2);
-        self.loop_stack.pop();
-        self.borrowed_source_rust_names = saved_borrowed;
-        self.lock_guards.truncate(lock_guards_at_entry);
-        self.env.retain(|u, _| outer.contains(u));
-        self.aliased_ref_binding_usrs.retain(|u| outer.contains(u));
-        let body_lines = body_lines?;
+            let lp_lbl = this.needs_loop_label(stmt).then(|| this.alloc_loop_label());
+            let lp_pfx = lp_lbl
+                .as_ref()
+                .map(|l| format!("'{l}: "))
+                .unwrap_or_default();
+            let body_lines = this.with_loop_target(
+                LoopTarget {
+                    break_lbl: lp_lbl.clone(),
+                    continue_lbl: lp_lbl,
+                    continue_uses_break: false,
+                },
+                |this| this.translate_scoped_branch(body_stmt, indent + 2),
+            );
+            this.borrowed_source_rust_names = saved_borrowed;
+            Ok::<_, String>((decomp_proj_line, lp_pfx, body_lines?))
+        })?;
 
         let mut out = vec![format!("{pad}{{")];
         out.extend(pre_loop_lines);

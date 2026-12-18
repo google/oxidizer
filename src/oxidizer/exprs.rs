@@ -414,7 +414,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         nominal_ty: &str,
         mut primary_expr: String,
     ) -> String {
-        if self.in_return_expr || nominal_ty.is_empty() || nominal_ty == "CppType_void" {
+        if self.eval_ctx.return_expr || nominal_ty.is_empty() || nominal_ty == "CppType_void" {
             return primary_expr;
         }
         let mut mutated_noms = BTreeSet::new();
@@ -472,11 +472,11 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         let this_matches = self.sig.has_this
             && (self.sig.this_nominal == target_sig.this_nominal
                 || self.sig.this_base_nominals.contains(&target_sig.this_nominal));
-        let this_recv_op = if self.in_return_expr && self.sig.this_is_mut {
+        let this_recv_op = if self.eval_ctx.return_expr && self.sig.this_is_mut {
             if target_sig.this_is_mut { "into_mut()" } else { "into_const()" }
         } else if target_sig.this_is_mut {
             "reborrow()"
-        } else if self.in_local_ref_init && !self.in_return_expr {
+        } else if self.eval_ctx.local_ref_init && !self.eval_ctx.return_expr {
             "borrow_const()"
         } else {
             "as_const()"
@@ -513,7 +513,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                                 | TypeCategory::ConstRef
                                 | TypeCategory::MutRef => {
                                     let is_mut_binding = b.type_info.category == TypeCategory::MutRef;
-                                    let b_recv_op = if self.in_return_expr && is_mut_binding {
+                                    let b_recv_op = if self.eval_ctx.return_expr && is_mut_binding {
                                         if target_sig.this_is_mut {
                                             "into_mut()"
                                         } else {
@@ -521,7 +521,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                                         }
                                     } else if target_sig.this_is_mut {
                                         "reborrow()"
-                                    } else if self.in_local_ref_init && !self.in_return_expr {
+                                    } else if self.eval_ctx.local_ref_init && !self.eval_ctx.return_expr {
                                         "borrow_const()"
                                     } else {
                                         "as_const()"
@@ -801,7 +801,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                             .referenced()
                             .and_then(|rc| self.env.get(&rc.usr()))
                             .is_some_and(|b| b.type_info.category == TypeCategory::MutRef)
-                        && !self.in_return_expr
+                        && !self.eval_ctx.return_expr
                     {
                         format!("{r_inner}.as_ptr()")
                     } else {
@@ -1032,7 +1032,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
             if !self.env.contains_key("__this__") {
                 return Err("CXX_THIS_EXPR in static function".to_string());
             }
-            if self.in_return_expr {
+            if self.eval_ctx.return_expr {
                 if e_ti.category == TypeCategory::MutRef {
                     return Ok(if self.sig.this_is_mut {
                         "__oxid_this.into_mut()".to_string()
@@ -1284,11 +1284,9 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
             if ch.len() != 3 {
                 return Err("Malformed CONDITIONAL_OPERATOR".to_string());
             }
-            let prev_ret = self.in_return_expr;
-            self.in_return_expr = false;
-            let r_cond_res = self.translate_bool_expr(ch[0]);
-            self.in_return_expr = prev_ret;
-            let r_cond = r_cond_res?;
+            let r_cond = self.with_eval_ctx(self.eval_ctx.with_return_expr(false), |this| {
+                this.translate_bool_expr(ch[0])
+            })?;
             let mut r_then = self.translate_expr(ch[1])?;
             let mut r_else = self.translate_expr(ch[2])?;
             if matches!(
@@ -1366,7 +1364,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                     let (recv_raw, recv_nom) = self
                         .direct_oxidized_receiver_expr(node, &target_sig)
                         .ok_or_else(|| "Invalid direct oxidized receiver".to_string())?;
-                    if self.in_local_ref_init {
+                    if self.eval_ctx.local_ref_init {
                         let recv_base =
                             recv_raw.split('.').next().unwrap_or(&recv_raw).to_string();
                         if recv_base == "__oxid_this" {
@@ -1472,7 +1470,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                                 || (base_arg.contains("::call___oxid_thunk_")
                                     && classify_type(arg_node.ty())
                                         .is_ok_and(|t| t.category == TypeCategory::MutRef));
-                            let is_mut_decl_in_ret = (self.in_return_expr
+                            let is_mut_decl_in_ret = (self.eval_ctx.return_expr
                                 || crate::kernel::dealloc_arg_index(&r.spelling())
                                     .is_some_and(|(idx, _)| idx == i))
                                 && arg_clean.kind() == K::DECL_REF_EXPR
@@ -1571,7 +1569,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                                     .and_then(|rc| self.env.get(&rc.usr()))
                                     .is_some_and(|b| b.type_info.category == TypeCategory::MutRef)
                             {
-                                if self.in_return_expr {
+                                if self.eval_ctx.return_expr {
                                     r_args.push(format!("{r_arg}.into_ptr()"));
                                 } else {
                                     r_args.push(format!("{r_arg}.as_ptr()"));

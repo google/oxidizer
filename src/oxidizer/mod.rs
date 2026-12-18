@@ -48,7 +48,56 @@ struct LoopTarget {
     continue_uses_break: bool,
 }
 
-/// What a closure member was initialized from, once its introducer entry
+/// Scoped evaluation context active while lowering an expression or thunk.
+/// Mutated exclusively via `FunctionTranslator::with_eval_ctx` so nested
+/// scopes restore the outer state on every exit path.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct EvalContext {
+    local_ref_init: bool,
+    interior_ref_init: bool,
+    guard_local_init: bool,
+    lock_guard_init: bool,
+    lifted_sub: bool,
+    mut_ret_thunk: bool,
+    return_expr: bool,
+}
+
+impl EvalContext {
+    fn with_local_ref_init(mut self, v: bool) -> Self {
+        self.local_ref_init = v;
+        self
+    }
+
+    fn with_interior_ref_init(mut self, v: bool) -> Self {
+        self.interior_ref_init = v;
+        self
+    }
+
+    fn with_guard_local_init(mut self, v: bool) -> Self {
+        self.guard_local_init = v;
+        self
+    }
+
+    fn with_lock_guard_init(mut self, v: bool) -> Self {
+        self.lock_guard_init = v;
+        self
+    }
+
+    fn with_lifted_sub(mut self, v: bool) -> Self {
+        self.lifted_sub = v;
+        self
+    }
+
+    fn with_mut_ret_thunk(mut self, v: bool) -> Self {
+        self.mut_ret_thunk = v;
+        self
+    }
+
+    fn with_return_expr(mut self, v: bool) -> Self {
+        self.return_expr = v;
+        self
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct FunctionReport {
@@ -385,25 +434,15 @@ struct FunctionTranslator<'a, 'tu> {
     /// `need::<Fn_callee, ..>()` a bind handed to a TU-local callee emits.
     contracts: &'a HashMap<String, ContractFn>,
     local_record_slots: Vec<(String, String)>,
-    in_local_ref_init: bool,
-    in_interior_ref_init: bool,
-    /// The local being initialized is a `rust::guard` record: the thunk's
-    /// `this` is exclusive when the initializer mutates a field
-    /// (`BorrowMut()`), and the guard's borrow of `this` does not make
-    /// later external calls take `this` exclusively, since the cell it
-    /// guards cannot be reset under it (`analyzer::is_once_box_type`).
-    in_guard_local_init: bool,
-    /// Translating the initializer of a local whose type is a
-    /// `rust::lock_guard`.
-    in_lock_guard_init: bool,
+    /// Scoped evaluation flags (local ref/guard/lock-guard init, lifted sub,
+    /// mutable-return thunk, return-expr position); always mutated through
+    /// `with_eval_ctx`.
+    eval_ctx: EvalContext,
     /// The expression being lifted reads through a `rust::guard` temporary
     /// (`box_.BorrowMut().get()`, `box_->Read()`): a pointer, reference or
     /// view it yields borrows that temporary, which dies with the full
     /// expression.
     saw_guard_temporary: bool,
-    /// The thunk being emitted is a lifted sub-expression of a larger
-    /// one: its result lives no longer than that expression.
-    in_lifted_sub: bool,
     /// `rust::lock_guard` locals in scope, innermost last: the own field
     /// they lock and the Rust name of the local. A `GUARDED_BY(lock)` field
     /// may be touched only while one for `lock` is in scope.
@@ -423,8 +462,6 @@ struct FunctionTranslator<'a, 'tu> {
     /// relies on: a pointer, reference or view it yields borrows them, so
     /// it cannot outlive the critical section.
     lock_guards_for_result: Vec<String>,
-    in_mut_ret_thunk: bool,
-    in_return_expr: bool,
     return_flowing_usrs: HashSet<String>,
     has_aliased_local_ref: bool,
     aliased_ref_binding_usrs: BTreeSet<String>,
@@ -590,18 +627,12 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
             composing: HashSet::new(),
             contracts,
             local_record_slots: Vec::new(),
-            in_local_ref_init: false,
-            in_guard_local_init: false,
-            in_lock_guard_init: false,
+            eval_ctx: EvalContext::default(),
             saw_guard_temporary: false,
-            in_lifted_sub: false,
             lock_guards: Vec::new(),
             lock_untracked: HashSet::new(),
             releasing_lock_guard: None,
             lock_guards_for_result: Vec::new(),
-            in_interior_ref_init: false,
-            in_mut_ret_thunk: false,
-            in_return_expr: false,
             return_flowing_usrs,
             has_aliased_local_ref: false,
             aliased_ref_binding_usrs: BTreeSet::new(),
@@ -636,6 +667,52 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         if !ti.nominal_ty.is_empty() {
             self.nominal_types.insert(ti.nominal_ty.clone());
         }
+    }
+
+    fn with_eval_ctx<R>(&mut self, next: EvalContext, f: impl FnOnce(&mut Self) -> R) -> R {
+        let prev = std::mem::replace(&mut self.eval_ctx, next);
+        let res = f(self);
+        self.eval_ctx = prev;
+        res
+    }
+
+    fn with_thunk_capture<R>(
+        &mut self,
+        reset_guard_temp: bool,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> (R, bool, Vec<String>) {
+        let prev_guard_temp = self.saw_guard_temporary;
+        if reset_guard_temp {
+            self.saw_guard_temporary = false;
+        }
+        let prev_lock_guards = std::mem::take(&mut self.lock_guards_for_result);
+        let res = f(self);
+        let saw_guard_temporary = self.saw_guard_temporary;
+        self.saw_guard_temporary = prev_guard_temp;
+        let lock_guards_for_result =
+            std::mem::replace(&mut self.lock_guards_for_result, prev_lock_guards);
+        (res, saw_guard_temporary, lock_guards_for_result)
+    }
+
+    fn with_lexical_scope<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let outer: HashSet<String> = self.env.keys().cloned().collect();
+        let lock_guards_at_entry = self.lock_guards.len();
+        let res = f(self);
+        self.lock_guards.truncate(lock_guards_at_entry);
+        self.env.retain(|u, _| outer.contains(u));
+        self.aliased_ref_binding_usrs.retain(|u| outer.contains(u));
+        res
+    }
+
+    fn with_loop_target<R>(
+        &mut self,
+        target: LoopTarget,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        self.loop_stack.push(target);
+        let res = f(self);
+        self.loop_stack.pop();
+        res
     }
 
 }

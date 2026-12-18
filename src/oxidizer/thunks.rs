@@ -948,17 +948,14 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                     ti.category = TypeCategory::ConstRef;
                 }
                 self.register_type(&ti);
-                let prev_ref_init = self.in_local_ref_init;
-                let prev_lifted = self.in_lifted_sub;
-                let prev_guard_init = self.in_guard_local_init;
-                self.in_local_ref_init = true;
-                self.in_lifted_sub = true;
-                self.in_guard_local_init = prev_guard_init || through_guard;
-                let rust_expr_res = self.emit_value_thunk(sub_node, &ti);
-                self.in_guard_local_init = prev_guard_init;
-                self.in_lifted_sub = prev_lifted;
-                self.in_local_ref_init = prev_ref_init;
-                (ti, rust_expr_res?)
+                let next_ctx = self
+                    .eval_ctx
+                    .with_local_ref_init(true)
+                    .with_lifted_sub(true)
+                    .with_guard_local_init(self.eval_ctx.guard_local_init || through_guard);
+                let rust_expr =
+                    self.with_eval_ctx(next_ctx, |this| this.emit_value_thunk(sub_node, &ti))?;
+                (ti, rust_expr)
             } else {
                 let mut ti = classify_type(sub_node.ty())?;
                 if ti.category == TypeCategory::Record
@@ -1253,7 +1250,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                         }
                         let is_borrowed_scalar_here =
                             analyzer::scalar_decl_ref_is_borrowed(n, &self.parents)
-                                || ((self.in_local_ref_init || self.in_return_expr)
+                                || ((self.eval_ctx.local_ref_init || self.eval_ctx.return_expr)
                                     && analyzer::strip_implicit(expr).key() == n.key());
                         let enclosing_lam = {
                             let mut anc = analyzer::parent_of(&self.parents, n);
@@ -1287,7 +1284,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                         );
                         let mut decl_mutated = captured_mut_by_ref
                             || analyzer::member_or_deref_mutates(n, &self.parents)
-                            || (self.in_mut_ret_thunk
+                            || (self.eval_ctx.mut_ret_thunk
                                 && !b.type_info.is_cpp_const_ref
                                 && (!is_scalar_cat || is_borrowed_scalar_here));
                         if let Some(up) = analyzer::strip_up(&self.parents, n) {
@@ -1339,7 +1336,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                         let returns_mut_from_static = self.sig.ret_info.category
                             == TypeCategory::MutRef
                             && Self::expr_projects_from_decl(self.fn_cursor, expr, &u)
-                            && (self.in_return_expr
+                            && (self.eval_ctx.return_expr
                                 || Self::fn_returns_projection_from_decl(self.fn_cursor, &u));
                         let r_in_main_cc = r
                             .location()
@@ -1410,8 +1407,8 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         let had_aliased_local_ref = self.has_aliased_local_ref;
         let prev_aliased_usrs = self.aliased_ref_binding_usrs.clone();
 
-        if self.in_local_ref_init {
-            if needs_this && !self.in_guard_local_init {
+        if self.eval_ctx.local_ref_init {
+            if needs_this && !self.eval_ctx.guard_local_init {
                 self.borrowed_source_rust_names.insert("__oxid_this".to_string());
             }
             for (b, _) in &used_bindings {
@@ -1434,10 +1431,10 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                         && !self.sig.reassigned_fields.contains(f)
                 });
             if !is_pure_readonly_own_field_ref {
-                if needs_this && !self.in_guard_local_init {
+                if needs_this && !self.eval_ctx.guard_local_init {
                     self.has_aliased_local_ref = true;
                 }
-                if self.in_interior_ref_init {
+                if self.eval_ctx.interior_ref_init {
                     for (b, _) in &used_bindings {
                         if !b.is_this
                             && !b.usr.is_empty()
@@ -1524,12 +1521,12 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         }
 
         let any_field_mutated = accessed_fields.values().any(|&(m, r, _)| m || r);
-        let is_pure_read_projection = self.in_local_ref_init
+        let is_pure_read_projection = self.eval_ctx.local_ref_init
             && Self::expr_is_pure_read_projection(expr, &lifted_keys);
-        let mut_ret_mutates_this = self.in_mut_ret_thunk
+        let mut_ret_mutates_this = self.eval_ctx.mut_ret_thunk
             && (any_field_mutated
                 || has_scott_meyers_mut
-                || !self.in_local_ref_init
+                || !self.eval_ctx.local_ref_init
                 || accessed_ptr_fields.is_empty());
 
         let mut thunk_params = Vec::new();
@@ -1581,12 +1578,12 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                     && !mut_ret_mutates_this
                 {
                     thunk_params.push(Self::reentrant_const_this_param(idx, &self.sig.this_nominal));
-                } else if self.in_local_ref_init
+                } else if self.eval_ctx.local_ref_init
                     && !mut_ret_mutates_this
-                    && !(self.in_guard_local_init && any_field_mutated)
+                    && !(self.eval_ctx.guard_local_init && any_field_mutated)
                     && ((!any_field_mutated && !ext_call_mutates_this) || is_pure_read_projection)
                 {
-                    let caller_expr = if self.in_return_expr {
+                    let caller_expr = if self.eval_ctx.return_expr {
                         "__oxid_this.as_const()".to_string()
                     } else {
                         "__oxid_this.borrow_const()".to_string()
@@ -1597,7 +1594,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                         wrapper_to_raw: format!("p{idx}.raw()"),
                         caller_rust_expr: caller_expr,
                     });
-                } else if self.in_lock_guard_init
+                } else if self.eval_ctx.lock_guard_init
                     && !self.sig.this_is_mut
                     && any_field_mutated
                     && !ext_call_mutates_this
@@ -1615,7 +1612,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                     analyzer::note_assumption("contract:rust::lock:mutable_in_const_method");
                     thunk_params.push(Self::reentrant_const_this_param(idx, &self.sig.this_nominal));
                 } else if any_field_mutated || ext_call_mutates_this || mut_ret_mutates_this {
-                    let caller_expr = if self.in_return_expr && self.sig.this_is_mut {
+                    let caller_expr = if self.eval_ctx.return_expr && self.sig.this_is_mut {
                         "__oxid_this.into_mut()".to_string()
                     } else {
                         self.wrap_with_same_type_aliases(
@@ -1631,7 +1628,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                         caller_rust_expr: caller_expr,
                     });
                 } else {
-                    let caller_expr = if self.in_return_expr && self.sig.this_is_mut {
+                    let caller_expr = if self.eval_ctx.return_expr && self.sig.this_is_mut {
                         "__oxid_this.into_const()".to_string()
                     } else {
                         "__oxid_this.as_const()".to_string()
@@ -1721,8 +1718,8 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                                 format!("p{idx}.raw()"),
                                 format!("{r_arg}.borrow_exclusive()"),
                             )
-                        } else if self.in_local_ref_init {
-                            let const_expr = if self.in_return_expr {
+                        } else if self.eval_ctx.local_ref_init {
+                            let const_expr = if self.eval_ctx.return_expr {
                                 format!("{r_arg}.as_const()")
                             } else {
                                 format!("{r_arg}.borrow_const()")
@@ -1759,7 +1756,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                                 format!("{r_arg}.borrow_exclusive()"),
                             )
                         } else {
-                            let const_expr = if self.in_local_ref_init && !self.in_return_expr {
+                            let const_expr = if self.eval_ctx.local_ref_init && !self.eval_ctx.return_expr {
                                 format!("{r_arg}.borrow_const()")
                             } else {
                                 format!("{r_arg}.as_const()")
@@ -1777,12 +1774,12 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                         let is_deallocated = !b.usr.is_empty()
                             && crate::kernel::expr_deallocates_usr(self.fn_cursor, expr, &b.usr);
                         if (!is_mutated_binding
-                            || (self.in_local_ref_init && is_pure_read_projection))
-                            && !self.in_mut_ret_thunk
+                            || (self.eval_ctx.local_ref_init && is_pure_read_projection))
+                            && !self.eval_ctx.mut_ret_thunk
                             && !is_lifted_rval
                             && !is_deallocated
                         {
-                            let caller_expr = if self.in_return_expr && is_mut_binding {
+                            let caller_expr = if self.eval_ctx.return_expr && is_mut_binding {
                                 format!("{r_arg}.into_const()")
                             } else {
                                 format!("{r_arg}.as_const()")
@@ -1798,7 +1795,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                                 format!("p{idx}.raw()"),
                                 r_arg,
                             )
-                        } else if (self.in_return_expr || is_deallocated) && is_mut_binding {
+                        } else if (self.eval_ctx.return_expr || is_deallocated) && is_mut_binding {
                             (
                                 format!("CppMut<'a{idx}, {}>", ti.nominal_ty),
                                 format!("p{idx}.raw()"),
@@ -1830,8 +1827,8 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                                 r_arg,
                             )
                         } else if is_mutated_binding
-                            && !(self.in_local_ref_init
-                                && !self.in_mut_ret_thunk
+                            && !(self.eval_ctx.local_ref_init
+                                && !self.eval_ctx.mut_ret_thunk
                                 && is_pure_read_projection)
                         {
                             (
@@ -1856,8 +1853,8 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                             )
                         } else if ti.is_borrowed_view
                             && (!is_mutated_binding
-                                || (self.in_local_ref_init && is_pure_read_projection)
-                                || self.in_return_expr)
+                                || (self.eval_ctx.local_ref_init && is_pure_read_projection)
+                                || self.eval_ctx.return_expr)
                         {
                             (
                                 format!("CppRef<'a{idx}, {}>", ti.nominal_ty),
@@ -1865,8 +1862,8 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                                 format!("{r_arg}.view_ref()"),
                             )
                         } else if is_mutated_binding
-                            && !(self.in_local_ref_init
-                                && !self.in_mut_ret_thunk
+                            && !(self.eval_ctx.local_ref_init
+                                && !self.eval_ctx.mut_ret_thunk
                                 && is_pure_read_projection)
                         {
                             (
@@ -1954,17 +1951,13 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
             }
         }
         self.register_type(ret_ti);
-        let prev_mut_ret = self.in_mut_ret_thunk;
-        self.in_mut_ret_thunk = ret_ti.category == TypeCategory::MutRef;
-        let prev_guard_temp = self.saw_guard_temporary;
-        self.saw_guard_temporary = false;
-        let prev_lock_guards = std::mem::take(&mut self.lock_guards_for_result);
-        let params = self.build_thunk_components(expr);
-        let saw_guard_temporary = self.saw_guard_temporary;
-        self.saw_guard_temporary = prev_guard_temp;
-        let lock_guards_for_result =
-            std::mem::replace(&mut self.lock_guards_for_result, prev_lock_guards);
-        self.in_mut_ret_thunk = prev_mut_ret;
+        let next_ctx = self
+            .eval_ctx
+            .with_mut_ret_thunk(ret_ti.category == TypeCategory::MutRef);
+        let (params, saw_guard_temporary, lock_guards_for_result) =
+            self.with_eval_ctx(next_ctx, |this| {
+                this.with_thunk_capture(true, |this| this.build_thunk_components(expr))
+            });
         let mut params = params?;
         let expr_is_lifetimebound = {
             let clean = analyzer::strip_implicit(expr);
@@ -1994,7 +1987,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                 });
             }
         }
-        if saw_guard_temporary && !self.in_lifted_sub && lt_result {
+        if saw_guard_temporary && !self.eval_ctx.lifted_sub && lt_result {
             // The result borrows a guard that dies with this expression:
             // a block-scoped stand-in makes `rustc` say so (E0597) at the
             // first use of the result outside it.
@@ -2175,19 +2168,15 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         out_rust_var: &str,
     ) -> Result<String, String> {
         let is_borrowed_ret = self.sig.ret_info.is_borrowed_view;
-        let prev_ret = self.in_return_expr;
-        let prev_guard_temp = self.saw_guard_temporary;
-        if is_borrowed_ret {
-            self.in_return_expr = true;
-            self.saw_guard_temporary = false;
-        }
-        let prev_lock_guards = std::mem::take(&mut self.lock_guards_for_result);
-        let params_res = self.build_thunk_components(expr);
-        let saw_guard_temporary = self.saw_guard_temporary;
-        self.saw_guard_temporary = prev_guard_temp;
-        self.in_return_expr = prev_ret;
-        let lock_guards_for_result =
-            std::mem::replace(&mut self.lock_guards_for_result, prev_lock_guards);
+        let next_ctx = if is_borrowed_ret {
+            self.eval_ctx.with_return_expr(true)
+        } else {
+            self.eval_ctx
+        };
+        let (params_res, saw_guard_temporary, lock_guards_for_result) =
+            self.with_eval_ctx(next_ctx, |this| {
+                this.with_thunk_capture(is_borrowed_ret, |this| this.build_thunk_components(expr))
+            });
         let mut params = params_res?;
         if is_borrowed_ret {
             for guard in lock_guards_for_result {
@@ -2199,7 +2188,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                     caller_rust_expr: format!("{guard}.lock_held()"),
                 });
             }
-            if saw_guard_temporary && !self.in_lifted_sub {
+            if saw_guard_temporary && !self.eval_ctx.lifted_sub {
                 let idx = params.len();
                 params.push(ThunkParam {
                     extern_rust_ty: "usize".to_string(),
@@ -2300,13 +2289,13 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         slot_name: &str,
         is_non_owning_record: bool,
     ) -> Result<String, String> {
-        let prev_ref_init = self.in_local_ref_init;
-        if is_non_owning_record {
-            self.in_local_ref_init = true;
-        }
-        let params_res = self.build_thunk_components(init_node);
-        self.in_local_ref_init = prev_ref_init;
-        let mut params = params_res?;
+        let next_ctx = if is_non_owning_record {
+            self.eval_ctx.with_local_ref_init(true)
+        } else {
+            self.eval_ctx
+        };
+        let mut params =
+            self.with_eval_ctx(next_ctx, |this| this.build_thunk_components(init_node))?;
         // A `rust::lock_release` local suspends its guard's section for its
         // own scope: it holds the guard's `CppLockHeld` exclusively, and
         // nothing else of the frame.
