@@ -682,185 +682,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         }
 
         if k == K::UNEXPOSED_EXPR {
-            let ch = expr_children(node);
-            if ch.is_empty() {
-                return match e_ti.category {
-                    TypeCategory::Bool => Ok("false".to_string()),
-                    TypeCategory::Int | TypeCategory::Uint => {
-                        Ok(format!("(0 as {})", e_ti.rust_scalar_ty))
-                    }
-                    TypeCategory::Float => Ok(format!("(0.0 as {})", e_ti.rust_scalar_ty)),
-                    TypeCategory::Ptr if e_ti.pointee_ty.is_empty() => {
-                        Ok(format!("CppPtr::<{}>::null()", e_ti.nominal_ty))
-                    }
-                    TypeCategory::MutRef if e_ti.pointee_ty.is_empty() => {
-                        Ok(format!("CppMut::<{}>::null()", e_ti.nominal_ty))
-                    }
-                    _ => self.emit_value_thunk(node, &e_ti),
-                };
-            }
-            if ch.len() == 1 {
-                let inner = ch[0];
-                let inner_ti = classify_type(inner.ty())?;
-                self.register_type(&inner_ti);
-                if e_ti.category == TypeCategory::Bool
-                    && matches!(inner_ti.category, TypeCategory::Ptr | TypeCategory::MutRef)
-                    && inner_ti.pointee_ty.is_empty()
-                {
-                    if matches!(inner.kind(), K::CXX_NULL_PTR_LITERAL_EXPR | K::GNU_NULL_EXPR) {
-                        return Ok("false".to_string());
-                    }
-                    let r_inner = self.translate_expr(inner)?;
-                    return Ok(format!("(!{r_inner}.is_null())"));
-                }
-                // An integer or enumerator in a boolean context (`if (flags &
-                // kBit)`, `!count`, `bool b = n;`): C++'s implicit
-                // conversion is a comparison with zero.
-                if e_ti.category == TypeCategory::Bool
-                    && matches!(inner_ti.category, TypeCategory::Int | TypeCategory::Uint | TypeCategory::Enum)
-                {
-                    let r_inner = self.translate_expr(inner)?;
-                    return Ok(format!("({r_inner} != 0)"));
-                }
-                if e_ti.category == TypeCategory::Bool && inner_ti.category == TypeCategory::Float {
-                    let r_inner = self.translate_expr(inner)?;
-                    return Ok(format!("({r_inner} != 0.0)"));
-                }
-                // A derived-to-base conversion of a pointer or reference: the
-                // same object under a base's name, with the borrow it had.
-                if matches!(e_ti.category, TypeCategory::Ptr | TypeCategory::ConstRef | TypeCategory::MutRef)
-                    && e_ti.category == inner_ti.category
-                    && e_ti.pointee_ty.is_empty() == inner_ti.pointee_ty.is_empty()
-                    && !e_ti.nominal_ty.is_empty()
-                    && e_ti.nominal_ty != inner_ti.nominal_ty
-                    && (inner_ti.base_nominals.contains(&e_ti.nominal_ty)
-                        || (e_ti.pointee_ty.is_empty()
-                            && ((matches!(e_ti.category, TypeCategory::Ptr | TypeCategory::MutRef)
-                                && e_ti.nominal_ty == "CppType_void"
-                                && (!inner_ti.points_to_code || crate::kernel::is_c_mode()))
-                                || (crate::kernel::is_c_mode()
-                                    && matches!(
-                                        e_ti.category,
-                                        TypeCategory::Ptr | TypeCategory::MutRef
-                                    )
-                                    && !inner_ti.nominal_ty.is_empty()))))
-                {
-                    let r_inner = self.translate_expr(inner)?;
-                    if !r_inner.ends_with(&format!(".upcast::<{}>()", e_ti.nominal_ty)) {
-                        self.upcasts.insert((inner_ti.nominal_ty.clone(), e_ti.nominal_ty.clone()));
-                        return Ok(format!("{r_inner}.upcast::<{}>()", e_ti.nominal_ty));
-                    }
-                    return Ok(r_inner);
-                }
-                if e_ti.category == TypeCategory::Ptr
-                    && matches!(inner.kind(), K::CXX_NULL_PTR_LITERAL_EXPR | K::GNU_NULL_EXPR)
-                {
-                    return Ok(format!("CppPtr::<{}>::null()", e_ti.nominal_ty));
-                }
-                // A string literal decayed to a pointer: static storage, so
-                // the pointer the thunk returns is `'static` (below).
-                if e_ti.category == TypeCategory::Ptr && inner.kind() == K::STRING_LITERAL {
-                    return self.emit_value_thunk(node, &e_ti);
-                }
-                if e_ti.category == TypeCategory::MutRef
-                    && e_ti.pointee_ty.is_empty()
-                    && matches!(inner.kind(), K::CXX_NULL_PTR_LITERAL_EXPR | K::GNU_NULL_EXPR)
-                {
-                    return Ok(format!("CppMut::<{}>::null()", e_ti.nominal_ty));
-                }
-                if !matches!(e_ti.category, TypeCategory::Record | TypeCategory::ScopedRecord)
-                    && matches!(inner_ti.category, TypeCategory::Record | TypeCategory::ScopedRecord)
-                {
-                    return self.emit_value_thunk(node, &e_ti);
-                }
-                if e_ti.category == TypeCategory::Ptr
-                    && inner_ti.category == TypeCategory::MutRef
-                    && inner_ti.pointee_ty.is_empty()
-                {
-                    if inner.kind() == K::UNEXPOSED_EXPR {
-                        let ich = expr_children(inner);
-                        if ich.len() == 1
-                            && classify_type(ich[0].ty()).is_ok_and(|iti| {
-                                matches!(
-                                    iti.category,
-                                    TypeCategory::Record | TypeCategory::ScopedRecord
-                                )
-                            })
-                        {
-                            return self.emit_value_thunk(node, &e_ti);
-                        }
-                    }
-                    let r_inner = self.translate_expr(inner)?;
-                    let inner_clean = analyzer::strip_implicit(inner);
-                    let as_const = if let Some(base) = r_inner.strip_suffix(".reborrow()") {
-                        format!("{base}.as_ptr()")
-                    } else if let Some(base) = r_inner.strip_suffix(".into_mut()") {
-                        format!("{base}.into_ptr()")
-                    } else if inner_clean.kind() == K::DECL_REF_EXPR
-                        && inner_clean
-                            .referenced()
-                            .and_then(|rc| self.env.get(&rc.usr()))
-                            .is_some_and(|b| b.type_info.category == TypeCategory::MutRef)
-                        && !self.eval_ctx.return_expr
-                    {
-                        format!("{r_inner}.as_ptr()")
-                    } else {
-                        format!("{r_inner}.into_ptr()")
-                    };
-                    // `const Base* p = derived;`: one Clang cast adds the
-                    // qualifier and names the base.
-                    if !e_ti.nominal_ty.is_empty()
-                        && e_ti.nominal_ty != inner_ti.nominal_ty
-                        && !as_const.ends_with(&format!(".upcast::<{}>()", e_ti.nominal_ty))
-                        && (inner_ti.base_nominals.contains(&e_ti.nominal_ty)
-                            || (e_ti.pointee_ty.is_empty()
-                                && (e_ti.nominal_ty == "CppType_void"
-                                    || crate::kernel::is_c_mode())
-                                && (!inner_ti.points_to_code
-                                    || crate::kernel::is_c_mode())))
-                    {
-                        self.upcasts.insert((inner_ti.nominal_ty.clone(), e_ti.nominal_ty.clone()));
-                        return Ok(format!("{as_const}.upcast::<{}>()", e_ti.nominal_ty));
-                    }
-                    return Ok(as_const);
-                }
-                let e_is_scalar = matches!(
-                    e_ti.category,
-                    TypeCategory::Bool
-                        | TypeCategory::Int
-                        | TypeCategory::Uint
-                        | TypeCategory::Float
-                        | TypeCategory::Enum
-                );
-                let inner_is_scalar = matches!(
-                    inner_ti.category,
-                    TypeCategory::Bool
-                        | TypeCategory::Int
-                        | TypeCategory::Uint
-                        | TypeCategory::Float
-                        | TypeCategory::Enum
-                );
-                if matches!(
-                    e_ti.category,
-                    TypeCategory::Int
-                        | TypeCategory::Uint
-                        | TypeCategory::Float
-                        | TypeCategory::Enum
-                ) && inner_is_scalar
-                    && e_ti.rust_scalar_ty != inner_ti.rust_scalar_ty
-                {
-                    let r_inner = self.translate_expr(inner)?;
-                    if inner_ti.category == TypeCategory::Bool && e_ti.category == TypeCategory::Float {
-                        return Ok(format!("({r_inner} as u8 as {})", e_ti.rust_scalar_ty));
-                    }
-                    return Ok(format!("({r_inner} as {})", e_ti.rust_scalar_ty));
-                }
-                if e_is_scalar != inner_is_scalar {
-                    return self.emit_value_thunk(node, &e_ti);
-                }
-                return self.translate_expr(inner);
-            }
-            return self.emit_value_thunk(node, &e_ti);
+            return self.translate_unexposed_expr(node, &e_ti);
         }
 
         if matches!(
@@ -870,56 +692,11 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                 | K::CSTYLE_CAST_EXPR
                 | K::CXX_FUNCTIONAL_CAST_EXPR
         ) {
-            let ch = expr_children(node);
-            if ch.len() == 1 {
-                let sub = ch[0];
-                let sub_ti = classify_type(sub.ty())?;
-                self.register_type(&sub_ti);
-                if matches!(
-                    e_ti.category,
-                    TypeCategory::Int
-                        | TypeCategory::Uint
-                        | TypeCategory::Float
-                        | TypeCategory::Enum
-                ) && matches!(
-                    sub_ti.category,
-                    TypeCategory::Bool
-                        | TypeCategory::Int
-                        | TypeCategory::Uint
-                        | TypeCategory::Float
-                        | TypeCategory::Enum
-                ) {
-                    let r_sub = self.translate_expr(sub)?;
-                    if e_ti.rust_scalar_ty != sub_ti.rust_scalar_ty {
-                        if sub_ti.category == TypeCategory::Bool && e_ti.category == TypeCategory::Float {
-                            return Ok(format!("({r_sub} as u8 as {})", e_ti.rust_scalar_ty));
-                        }
-                        return Ok(format!("({r_sub} as {})", e_ti.rust_scalar_ty));
-                    }
-                    return Ok(r_sub);
-                }
-            }
-            return self.emit_value_thunk(node, &e_ti);
+            return self.translate_cast_expr(node, &e_ti);
         }
 
         if k == K::CXX_BOOL_LITERAL_EXPR {
-            let toks = self.tu.tokens(node.extent());
-            if let Some(first) = toks.first() {
-                if first.spelling == "true" {
-                    return Ok("true".to_string());
-                }
-                if first.spelling == "false" {
-                    return Ok("false".to_string());
-                }
-            }
-            if let Some(val) = node.evaluate() {
-                return Ok(match val {
-                    EvalVal::Int(v) => (v != 0).to_string(),
-                    EvalVal::Uint(v) => (v != 0).to_string(),
-                    EvalVal::Float(v) => (v != 0.0).to_string(),
-                });
-            }
-            return self.emit_value_thunk(node, &e_ti);
+            return self.translate_bool_literal(node, &e_ti);
         }
 
         if matches!(k, K::CXX_NULL_PTR_LITERAL_EXPR | K::GNU_NULL_EXPR) {
@@ -933,821 +710,39 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         }
 
         if k == K::INIT_LIST_EXPR {
-            let ch = expr_children(node);
-            if ch.is_empty() {
-                match e_ti.category {
-                    TypeCategory::Bool => return Ok("false".to_string()),
-                    TypeCategory::Int | TypeCategory::Uint => {
-                        return Ok(format!("(0 as {})", e_ti.rust_scalar_ty));
-                    }
-                    TypeCategory::Float => {
-                        return Ok(format!("(0.0 as {})", e_ti.rust_scalar_ty));
-                    }
-                    TypeCategory::Ptr if e_ti.pointee_ty.is_empty() => {
-                        return Ok(format!("CppPtr::<{}>::null()", e_ti.nominal_ty));
-                    }
-                    TypeCategory::MutRef if e_ti.pointee_ty.is_empty() => {
-                        return Ok(format!("CppMut::<{}>::null()", e_ti.nominal_ty));
-                    }
-                    _ => {}
-                }
-            } else if ch.len() == 1
-                && matches!(
-                    e_ti.category,
-                    TypeCategory::Bool
-                        | TypeCategory::Int
-                        | TypeCategory::Uint
-                        | TypeCategory::Float
-                )
-            {
-                let sub = ch[0];
-                let sub_ti = classify_type(sub.ty())?;
-                self.register_type(&sub_ti);
-                let r_sub = self.translate_expr(sub)?;
-                if e_ti.category == TypeCategory::Bool {
-                    return Ok(r_sub);
-                }
-                if e_ti.rust_scalar_ty != sub_ti.rust_scalar_ty {
-                    return Ok(format!("({r_sub} as {})", e_ti.rust_scalar_ty));
-                }
-                return Ok(r_sub);
-            }
-            return self.emit_value_thunk(node, &e_ti);
+            return self.translate_init_list_expr(node, &e_ti);
         }
 
         if k == K::INTEGER_LITERAL {
-            if !crate::kernel::is_c_mode() {
-                let toks = self.tu.tokens(node.extent());
-                if let Some(first) = toks.first() {
-                    // C++14 digit separators become Rust's `_`.
-                    let raw = first.spelling.trim_end_matches(['u', 'U', 'l', 'L']).replace('\'', "_");
-                    if raw.starts_with(|c: char| c.is_ascii_digit()) {
-                        return Ok(format!("{raw}{}", e_ti.rust_scalar_ty));
-                    }
-                }
-            }
-            if let Some(val) = node.evaluate() {
-                return match val {
-                    EvalVal::Int(v) => Ok(format!("({v} as {})", e_ti.rust_scalar_ty)),
-                    EvalVal::Uint(v) => Ok(format!("({v}u64 as {})", e_ti.rust_scalar_ty)),
-                    EvalVal::Float(_) => self.emit_value_thunk(node, &e_ti),
-                };
-            }
-            return self.emit_value_thunk(node, &e_ti);
+            return self.translate_integer_literal(node, &e_ti);
         }
 
         if k == K::FLOATING_LITERAL {
-            let toks = self.tu.tokens(node.extent());
-            if let Some(first) = toks.first() {
-                let mut raw =
-                    first.spelling.trim_end_matches(['f', 'F', 'l', 'L']).replace('\'', "_");
-                if raw.starts_with(|c: char| c.is_ascii_digit() || c == '.')
-                    && !raw.contains(['x', 'X', 'p', 'P'])
-                {
-                    // Rust spells the digits on both sides of the point: `1.f` is
-                    // `1.0f32` (not a field access), `.5` is `0.5`, `1.e3` is `1.0e3`.
-                    if raw.starts_with('.') {
-                        raw.insert(0, '0');
-                    }
-                    if let Some(i) = raw.find('.') {
-                        if !raw[i + 1..].starts_with(|c: char| c.is_ascii_digit()) {
-                            raw.insert(i + 1, '0');
-                        }
-                    }
-                    if !raw.contains('.') && !raw.contains('e') && !raw.contains('E') {
-                        raw.push_str(".0");
-                    }
-                    return Ok(format!("{raw}{}", e_ti.rust_scalar_ty));
-                }
-            }
-            if let Some(EvalVal::Float(v)) = node.evaluate() {
-                if v.is_finite() {
-                    return Ok(format!("({v:?} as {})", e_ti.rust_scalar_ty));
-                }
-            }
-            return self.emit_value_thunk(node, &e_ti);
+            return self.translate_floating_literal(node, &e_ti);
         }
 
         if k == K::CXX_THIS_EXPR {
-            if !self.env.contains_key("__this__") {
-                return Err("CXX_THIS_EXPR in static function".to_string());
-            }
-            if self.eval_ctx.return_expr {
-                if e_ti.category == TypeCategory::MutRef {
-                    return Ok(if self.sig.this_is_mut {
-                        "__oxid_this.into_mut()".to_string()
-                    } else {
-                        "__oxid_this.reborrow()".to_string()
-                    });
-                }
-                if e_ti.category == TypeCategory::Ptr {
-                    return Ok(if self.sig.this_is_mut {
-                        "__oxid_this.into_ptr()".to_string()
-                    } else {
-                        "__oxid_this.as_ptr()".to_string()
-                    });
-                }
-            }
-            if e_ti.category == TypeCategory::MutRef {
-                return Ok("__oxid_this.reborrow()".to_string());
-            }
-            return Ok("__oxid_this.as_ptr()".to_string());
+            return self.translate_cxx_this_expr(&e_ti);
         }
 
         if k == K::DECL_REF_EXPR {
-            let r = node
-                .referenced()
-                .ok_or_else(|| format!("Unresolved DECL_REF_EXPR: {}", node.spelling()))?;
-            if r.kind() == K::ENUM_CONSTANT_DECL {
-                return Ok(format!("({}i64 as {})", r.enum_value(), e_ti.rust_scalar_ty));
-            }
-            let u = r.usr();
-            if let Some(b) = self.env.get(&u).cloned() {
-                if !b.type_info.pointee_ty.is_empty()
-                    && matches!(
-                        b.type_info.category,
-                        TypeCategory::ConstRef | TypeCategory::MutRef | TypeCategory::RvalueRef
-                    )
-                    && matches!(
-                        e_ti.category,
-                        TypeCategory::Bool
-                            | TypeCategory::Int
-                            | TypeCategory::Uint
-                            | TypeCategory::Float
-                            | TypeCategory::Enum
-                            | TypeCategory::Ptr
-                            | TypeCategory::MutRef
-                    )
-                {
-                    return self.emit_value_thunk(node, &e_ti);
-                }
-                return Ok(b.rust_name);
-            }
-            if analyzer::is_nonlocal_var_decl(r)
-                || matches!(
-                    r.kind(),
-                    K::FUNCTION_DECL
-                        | K::CXX_METHOD
-                        | K::CONVERSION_FUNCTION
-                        | K::FUNCTION_TEMPLATE
-                        | K::TEMPLATE_NON_TYPE_PARAMETER
-                )
-            {
-                return self.emit_value_thunk(node, &e_ti);
-            }
-            return Err(format!(
-                "Reference to non-local symbol {} ({:?})",
-                node.spelling(),
-                r.kind()
-            ));
+            return self.translate_decl_ref_expr(node, &e_ti);
         }
 
         if k == K::UNARY_OPERATOR {
-            let ch = node.children();
-            if ch.len() != 1 {
-                return Err("Malformed UNARY_OPERATOR".to_string());
-            }
-            let sub = ch[0];
-            let op = node.unary_operator_spelling();
-            match op.as_str() {
-                "!" => {
-                    let cond = self.translate_bool_expr(sub)?;
-                    if e_ti.category == TypeCategory::Bool {
-                        return Ok(format!("(!{cond})"));
-                    }
-                    return Ok(format!("((!{cond}) as {})", e_ti.rust_scalar_ty));
-                }
-                "-" => {
-                    let r_sub = self.translate_expr(sub)?;
-                    if e_ti.category == TypeCategory::Uint {
-                        return Ok(format!("({r_sub}).wrapping_neg()"));
-                    }
-                    return Ok(format!("(-{r_sub})"));
-                }
-                "+" => return self.translate_expr(sub),
-                "~" => {
-                    let r_sub = self.translate_expr(sub)?;
-                    if let Ok(sub_ti) = classify_type(sub.ty()) {
-                        if sub_ti.rust_scalar_ty != e_ti.rust_scalar_ty {
-                            return Ok(format!("(!({r_sub} as {}))", e_ti.rust_scalar_ty));
-                        }
-                    }
-                    return Ok(format!("(!{r_sub})"));
-                }
-                _ => return self.emit_value_thunk(node, &e_ti),
-            }
+            return self.translate_unary_op(node, &e_ti);
         }
 
         if k == K::BINARY_OPERATOR {
-            let ch = node.children();
-            if ch.len() != 2 {
-                return Err("Malformed BINARY_OPERATOR".to_string());
-            }
-            let (lhs, rhs) = (ch[0], ch[1]);
-            let op = node.binary_operator_spelling();
-            if op.is_empty() {
-                return self.emit_value_thunk(node, &e_ti);
-            }
-            if matches!(op.as_str(), "&&" | "||") {
-                let r_lhs = self.translate_bool_expr(lhs)?;
-                let r_rhs = self.translate_bool_expr(rhs)?;
-                if e_ti.category == TypeCategory::Bool {
-                    return Ok(format!("({r_lhs} {op} {r_rhs})"));
-                }
-                return Ok(format!("(({r_lhs} {op} {r_rhs}) as {})", e_ti.rust_scalar_ty));
-            }
-            if matches!(
-                op.as_str(),
-                "+" | "-"
-                    | "*"
-                    | "/"
-                    | "%"
-                    | "=="
-                    | "!="
-                    | "<"
-                    | "<="
-                    | ">"
-                    | ">="
-                    | "&"
-                    | "|"
-                    | "^"
-                    | "<<"
-                    | ">>"
-            ) {
-                let lhs_ti = classify_type(lhs.ty())?;
-                let rhs_ti = classify_type(rhs.ty())?;
-                let ptr_eq = matches!(op.as_str(), "==" | "!=");
-                let lhs_ok = matches!(
-                    lhs_ti.category,
-                    TypeCategory::Bool
-                        | TypeCategory::Int
-                        | TypeCategory::Uint
-                        | TypeCategory::Float
-                        | TypeCategory::Enum
-                ) || (ptr_eq
-                    && (lhs_ti.category == TypeCategory::Ptr
-                        || (lhs_ti.category == TypeCategory::MutRef
-                            && lhs_ti.pointee_ty.is_empty())));
-                let rhs_ok = matches!(
-                    rhs_ti.category,
-                    TypeCategory::Bool
-                        | TypeCategory::Int
-                        | TypeCategory::Uint
-                        | TypeCategory::Float
-                        | TypeCategory::Enum
-                ) || (ptr_eq
-                    && (rhs_ti.category == TypeCategory::Ptr
-                        || (rhs_ti.category == TypeCategory::MutRef
-                            && rhs_ti.pointee_ty.is_empty())));
-                if lhs_ok && rhs_ok {
-                    let lhs_is_ptr = lhs_ti.category == TypeCategory::Ptr
-                        || (lhs_ti.category == TypeCategory::MutRef
-                            && lhs_ti.pointee_ty.is_empty());
-                    let rhs_is_ptr = rhs_ti.category == TypeCategory::Ptr
-                        || (rhs_ti.category == TypeCategory::MutRef
-                            && rhs_ti.pointee_ty.is_empty());
-                    if ptr_eq && lhs_is_ptr != rhs_is_ptr {
-                        let ptr_expr = if lhs_is_ptr {
-                            self.translate_expr(lhs)?
-                        } else {
-                            self.translate_expr(rhs)?
-                        };
-                        let cmp_expr = if op == "==" {
-                            format!("({ptr_expr}.is_null())")
-                        } else {
-                            format!("(!{ptr_expr}.is_null())")
-                        };
-                        if e_ti.category != TypeCategory::Bool {
-                            return Ok(format!("({cmp_expr} as {})", e_ti.rust_scalar_ty));
-                        }
-                        return Ok(cmp_expr);
-                    }
-                    let mut r_lhs = self.translate_expr(lhs)?;
-                    let mut r_rhs = self.translate_expr(rhs)?;
-                    if !lhs_is_ptr
-                        && !rhs_is_ptr
-                        && (lhs_ti.rust_scalar_ty != rhs_ti.rust_scalar_ty
-                            || (!matches!(
-                                op.as_str(),
-                                "==" | "!=" | "<" | "<=" | ">" | ">=" | "<<" | ">>"
-                            ) && lhs_ti.rust_scalar_ty != e_ti.rust_scalar_ty))
-                    {
-                        if matches!(op.as_str(), "<<" | ">>") {
-                            if lhs_ti.rust_scalar_ty != e_ti.rust_scalar_ty {
-                                r_lhs = format!("({r_lhs} as {})", e_ti.rust_scalar_ty);
-                            }
-                            r_rhs = format!("({r_rhs} as u32)");
-                        } else if matches!(op.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=") {
-                            if rhs_ti.category == TypeCategory::Bool && lhs_ti.category == TypeCategory::Float {
-                                r_rhs = format!("({r_rhs} as u8 as {})", lhs_ti.rust_scalar_ty);
-                            } else if lhs_ti.category == TypeCategory::Bool && rhs_ti.category == TypeCategory::Float {
-                                r_lhs = format!("({r_lhs} as u8 as {})", rhs_ti.rust_scalar_ty);
-                            } else {
-                                r_rhs = format!("({r_rhs} as {})", lhs_ti.rust_scalar_ty);
-                            }
-                        } else {
-                            if lhs_ti.rust_scalar_ty != e_ti.rust_scalar_ty {
-                                r_lhs = if lhs_ti.category == TypeCategory::Bool && e_ti.category == TypeCategory::Float {
-                                    format!("({r_lhs} as u8 as {})", e_ti.rust_scalar_ty)
-                                } else {
-                                    format!("({r_lhs} as {})", e_ti.rust_scalar_ty)
-                                };
-                            }
-                            if rhs_ti.rust_scalar_ty != e_ti.rust_scalar_ty {
-                                r_rhs = if rhs_ti.category == TypeCategory::Bool && e_ti.category == TypeCategory::Float {
-                                    format!("({r_rhs} as u8 as {})", e_ti.rust_scalar_ty)
-                                } else {
-                                    format!("({r_rhs} as {})", e_ti.rust_scalar_ty)
-                                };
-                            }
-                        }
-                    }
-                    if matches!(op.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=")
-                        && e_ti.category != TypeCategory::Bool
-                    {
-                        return Ok(format!(
-                            "(({r_lhs} {op} {r_rhs}) as {})",
-                            e_ti.rust_scalar_ty
-                        ));
-                    }
-                    return Ok(format!("({r_lhs} {op} {r_rhs})"));
-                }
-            }
-            return self.emit_value_thunk(node, &e_ti);
+            return self.translate_binary_op(node, &e_ti);
         }
 
         if k == K::CONDITIONAL_OPERATOR {
-            if matches!(e_ti.category, TypeCategory::Record | TypeCategory::ScopedRecord) {
-                return self.emit_value_thunk(node, &e_ti);
-            }
-            let ch = node.children();
-            if ch.len() != 3 {
-                return Err("Malformed CONDITIONAL_OPERATOR".to_string());
-            }
-            let r_cond = self.with_eval_ctx(self.eval_ctx.with_return_expr(false), |this| {
-                this.translate_bool_expr(ch[0])
-            })?;
-            let mut r_then = self.translate_expr(ch[1])?;
-            let mut r_else = self.translate_expr(ch[2])?;
-            if matches!(
-                e_ti.category,
-                TypeCategory::Int
-                    | TypeCategory::Uint
-                    | TypeCategory::Float
-                    | TypeCategory::Enum
-            ) {
-                if let Ok(t1) = classify_type(ch[1].ty()) {
-                    if matches!(
-                        t1.category,
-                        TypeCategory::Bool
-                            | TypeCategory::Int
-                            | TypeCategory::Uint
-                            | TypeCategory::Float
-                            | TypeCategory::Enum
-                    ) && t1.rust_scalar_ty != e_ti.rust_scalar_ty
-                    {
-                        r_then = if t1.category == TypeCategory::Bool && e_ti.category == TypeCategory::Float {
-                            format!("({r_then} as u8 as {})", e_ti.rust_scalar_ty)
-                        } else {
-                            format!("({r_then} as {})", e_ti.rust_scalar_ty)
-                        };
-                    }
-                }
-                if let Ok(t2) = classify_type(ch[2].ty()) {
-                    if matches!(
-                        t2.category,
-                        TypeCategory::Bool
-                            | TypeCategory::Int
-                            | TypeCategory::Uint
-                            | TypeCategory::Float
-                            | TypeCategory::Enum
-                    ) && t2.rust_scalar_ty != e_ti.rust_scalar_ty
-                    {
-                        r_else = if t2.category == TypeCategory::Bool && e_ti.category == TypeCategory::Float {
-                            format!("({r_else} as u8 as {})", e_ti.rust_scalar_ty)
-                        } else {
-                            format!("({r_else} as {})", e_ti.rust_scalar_ty)
-                        };
-                    }
-                }
-            }
-            return Ok(format!("(if {r_cond} {{ {r_then} }} else {{ {r_else} }})"));
+            return self.translate_conditional_op(node, &e_ti);
         }
 
         if k == K::CALL_EXPR {
-            if self.is_math_builtin_call(node) {
-                let arg = self.call_arguments(node)[0];
-                let mut r_arg = self.translate_expr(arg)?;
-                let arg_ti = classify_type(arg.ty())?;
-                let r = node.referenced().unwrap();
-                let m = math_builtin_method(&r.spelling()).unwrap();
-                if e_ti.category == TypeCategory::Int && m == "abs" {
-                    return Ok(format!("(({r_arg}) as {}).wrapping_abs()", e_ti.rust_scalar_ty));
-                }
-                if e_ti.category == TypeCategory::Uint && m == "abs" {
-                    return Ok(format!("(({r_arg}) as {})", e_ti.rust_scalar_ty));
-                }
-                if e_ti.category == TypeCategory::Float {
-                    if arg_ti.category == TypeCategory::Bool {
-                        r_arg = format!("({r_arg} as u8)");
-                    }
-                    return Ok(format!("(({r_arg}) as {}).{m}()", e_ti.rust_scalar_ty));
-                }
-                return self.emit_value_thunk(node, &e_ti);
-            }
-
-            if self.is_direct_oxidized_call(node) {
-                let r = node.referenced().unwrap();
-                let target_sig = self.sig_by_usr[&r.usr()].clone();
-                let mut r_args = Vec::new();
-                if target_sig.has_this {
-                    let (recv_raw, recv_nom) = self
-                        .direct_oxidized_receiver_expr(node, &target_sig)
-                        .ok_or_else(|| "Invalid direct oxidized receiver".to_string())?;
-                    if self.eval_ctx.local_ref_init {
-                        let recv_base =
-                            recv_raw.split('.').next().unwrap_or(&recv_raw).to_string();
-                        if recv_base == "__oxid_this" {
-                            self.has_aliased_local_ref = true;
-                            self.borrowed_source_rust_names.insert("__oxid_this".to_string());
-                        } else if !recv_base.is_empty() {
-                            self.borrowed_source_rust_names.insert(recv_base.clone());
-                            for b in self.env.values() {
-                                if b.rust_name == recv_base && !b.usr.is_empty() {
-                                    self.aliased_ref_binding_usrs.insert(b.usr.clone());
-                                }
-                            }
-                        }
-                    }
-                    let mut recv_wrapped = if let Some(recv_base) =
-                        recv_raw.strip_suffix(".reborrow()").map(str::to_string)
-                    {
-                        self.wrap_with_same_type_aliases(
-                            &recv_base,
-                            &recv_nom,
-                            recv_raw,
-                        )
-                    } else {
-                        recv_raw
-                    };
-                    if !recv_nom.is_empty() && recv_nom != target_sig.this_nominal {
-                        self.upcasts.insert((recv_nom, target_sig.this_nominal.clone()));
-                        recv_wrapped = format!("{recv_wrapped}.upcast::<{}>()", target_sig.this_nominal);
-                    }
-                    r_args.push(recv_wrapped);
-                }
-                let raw_args = self.call_arguments(node);
-                if raw_args.len() != target_sig.param_infos.len() {
-                    return Err(format!("Argument count mismatch calling {}", target_sig.qname));
-                }
-                if target_sig.const_view_result {
-                    analyzer::note_assumption(format!("const_view_use:{}", target_sig.qname));
-                }
-                for (i, (arg_node, (_, param_ti))) in
-                    raw_args.iter().zip(target_sig.param_infos.iter()).enumerate()
-                {
-                    // An argument the caller did not write is the callee
-                    // declaration's default, an expression of its own.
-                    let default_arg = (arg_node.kind() == K::UNEXPOSED_EXPR
-                        && arg_node.children().is_empty()
-                        && arg_node.extent().start_offset == arg_node.extent().end_offset)
-                        .then(|| {
-                            target_sig.cursor.canonical().arguments().get(i).and_then(|p| {
-                                p.children()
-                                    .into_iter()
-                                    .filter(|c| !matches!(c.kind(), K::TYPE_REF | K::TEMPLATE_REF | K::NAMESPACE_REF) && !c.kind().is_attribute())
-                                    .last()
-                            })
-                        })
-                        .flatten();
-                    let arg_clean = analyzer::strip_implicit(*arg_node);
-                    let direct_ref_binding = (default_arg.is_none()
-                        && !param_ti.pointee_ty.is_empty()
-                        && matches!(param_ti.category, TypeCategory::ConstRef | TypeCategory::MutRef)
-                        && arg_clean.kind() == K::DECL_REF_EXPR)
-                        .then(|| arg_clean.referenced().and_then(|rc| self.env.get(&rc.usr())))
-                        .flatten()
-                        .filter(|b| {
-                            !b.type_info.pointee_ty.is_empty()
-                                && matches!(
-                                    b.type_info.category,
-                                    TypeCategory::ConstRef | TypeCategory::MutRef
-                                )
-                                && (b.type_info.nominal_ty == param_ti.nominal_ty
-                                    || b.type_info.base_nominals.contains(&param_ti.nominal_ty))
-                        })
-                        .map(|b| b.rust_name.clone());
-                    let r_arg = match (default_arg, direct_ref_binding) {
-                        (Some(d), _) => self.translate_expr(d)?,
-                        (None, Some(ref_name)) => ref_name,
-                        (None, None) => self.translate_expr(*arg_node)?,
-                    };
-                    if param_ti.category == TypeCategory::MutRef {
-                        let base_arg = r_arg
-                            .strip_suffix(".as_ptr()")
-                            .or_else(|| r_arg.strip_suffix(".as_const()"))
-                            .unwrap_or(&r_arg);
-                        if base_arg.ends_with(".into_mut()") {
-                            r_args.push(base_arg.to_string());
-                        } else if let Some(rb_base) = base_arg.strip_suffix(".reborrow()") {
-                            r_args.push(self.wrap_with_same_type_aliases(
-                                rb_base,
-                                &param_ti.nominal_ty,
-                                base_arg.to_string(),
-                            ));
-                        } else {
-                            let arg_clean = analyzer::strip_implicit(*arg_node);
-                            let already_mut_rval = (self.is_direct_oxidized_call(arg_clean)
-                                && arg_clean
-                                    .referenced()
-                                    .and_then(|rc| self.sig_by_usr.get(&rc.usr()))
-                                    .is_some_and(|tsig| {
-                                        tsig.ret_info.category == TypeCategory::MutRef
-                                    }))
-                                || (base_arg.starts_with("CppMut::<")
-                                    && base_arg.ends_with("::null()"))
-                                || base_arg.ends_with(".as_mut()")
-                                || (base_arg.contains("::call___oxid_thunk_")
-                                    && classify_type(arg_node.ty())
-                                        .is_ok_and(|t| t.category == TypeCategory::MutRef));
-                            let is_mut_decl_in_ret = (self.eval_ctx.return_expr
-                                || crate::kernel::dealloc_arg_index(&r.spelling())
-                                    .is_some_and(|(idx, _)| idx == i))
-                                && arg_clean.kind() == K::DECL_REF_EXPR
-                                && arg_clean
-                                    .referenced()
-                                    .and_then(|rc| self.env.get(&rc.usr()))
-                                    .is_some_and(|b| b.type_info.category == TypeCategory::MutRef);
-                            let is_scoped_or_owned_decl = (arg_clean.kind() == K::DECL_REF_EXPR
-                                && arg_clean
-                                    .referenced()
-                                    .and_then(|rc| self.env.get(&rc.usr()))
-                                    .is_some_and(|b| {
-                                        matches!(
-                                            b.type_info.category,
-                                            TypeCategory::ScopedRecord
-                                                | TypeCategory::Record
-                                                | TypeCategory::RvalueRef
-                                        )
-                                    }))
-                                || (!base_arg.ends_with(".reborrow()")
-                                    && !base_arg.ends_with(".into_mut()")
-                                    && classify_type(arg_node.ty()).is_ok_and(|t| {
-                                        matches!(
-                                            t.category,
-                                            TypeCategory::Record
-                                                | TypeCategory::ScopedRecord
-                                                | TypeCategory::RvalueRef
-                                        )
-                                    }));
-                            if already_mut_rval {
-                                r_args.push(base_arg.to_string());
-                            } else if is_mut_decl_in_ret {
-                                r_args.push(format!("{base_arg}.into_mut()"));
-                            } else {
-                                let reborrow_expr = if is_scoped_or_owned_decl {
-                                    format!("{base_arg}.as_mut()")
-                                } else {
-                                    format!("{base_arg}.reborrow()")
-                                };
-                                r_args.push(self.wrap_with_same_type_aliases(
-                                    base_arg,
-                                    &param_ti.nominal_ty,
-                                    reborrow_expr,
-                                ));
-                            }
-                        }
-                    } else if param_ti.category == TypeCategory::ConstRef {
-                        let base_arg = r_arg
-                            .strip_suffix(".as_ptr()")
-                            .or_else(|| r_arg.strip_suffix(".reborrow()"))
-                            .unwrap_or(&r_arg);
-                        if base_arg.ends_with(".as_const()")
-                            || base_arg.ends_with(".into_const()")
-                            || base_arg.ends_with(".as_ref()")
-                        {
-                            r_args.push(base_arg.to_string());
-                        } else {
-                            let arg_clean = analyzer::strip_implicit(*arg_node);
-                            let decl_cat = (arg_clean.kind() == K::DECL_REF_EXPR)
-                                .then(|| arg_clean.referenced())
-                                .flatten()
-                                .and_then(|rc| self.env.get(&rc.usr()))
-                                .map(|b| b.type_info.category);
-                            if decl_cat == Some(TypeCategory::MutRef) {
-                                r_args.push(format!("{base_arg}.as_const()"));
-                            } else if matches!(
-                                decl_cat,
-                                Some(
-                                    TypeCategory::ScopedRecord
-                                        | TypeCategory::Record
-                                        | TypeCategory::RvalueRef
-                                )
-                            ) {
-                                r_args.push(format!("{base_arg}.as_ref()"));
-                            } else {
-                                r_args.push(r_arg);
-                            }
-                        }
-                    } else if param_ti.category == TypeCategory::Ptr {
-                        if r_arg.ends_with(".into_ptr()") || r_arg.ends_with(".as_ptr()") {
-                            r_args.push(r_arg);
-                        } else {
-                            let arg_clean = analyzer::strip_implicit(*arg_node);
-                            if self.is_direct_oxidized_call(arg_clean)
-                                && arg_clean
-                                    .referenced()
-                                    .and_then(|rc| self.sig_by_usr.get(&rc.usr()))
-                                    .is_some_and(|tsig| {
-                                        tsig.ret_info.category == TypeCategory::MutRef
-                                    })
-                            {
-                                r_args.push(format!("{r_arg}.into_ptr()"));
-                            } else if arg_clean.kind() == K::DECL_REF_EXPR
-                                && arg_clean
-                                    .referenced()
-                                    .and_then(|rc| self.env.get(&rc.usr()))
-                                    .is_some_and(|b| b.type_info.category == TypeCategory::MutRef)
-                            {
-                                if self.eval_ctx.return_expr {
-                                    r_args.push(format!("{r_arg}.into_ptr()"));
-                                } else {
-                                    r_args.push(format!("{r_arg}.as_ptr()"));
-                                }
-                            } else {
-                                r_args.push(r_arg);
-                            }
-                        }
-                    } else if crate::kernel::is_c_mode()
-                        && matches!(
-                            param_ti.category,
-                            TypeCategory::Int
-                                | TypeCategory::Uint
-                                | TypeCategory::Float
-                                | TypeCategory::Enum
-                        )
-                    {
-                        if let Ok(arg_ti) = classify_type(arg_node.ty()) {
-                            if matches!(
-                                arg_ti.category,
-                                TypeCategory::Bool
-                                    | TypeCategory::Int
-                                    | TypeCategory::Uint
-                                    | TypeCategory::Float
-                                    | TypeCategory::Enum
-                            ) && arg_ti.rust_scalar_ty != param_ti.rust_scalar_ty
-                            {
-                                r_args.push(format!("({r_arg} as {})", param_ti.rust_scalar_ty));
-                            } else {
-                                r_args.push(r_arg);
-                            }
-                        } else {
-                            r_args.push(r_arg);
-                        }
-                    } else {
-                        r_args.push(r_arg);
-                    }
-                    if matches!(
-                        param_ti.category,
-                        TypeCategory::Ptr | TypeCategory::ConstRef | TypeCategory::MutRef
-                    ) && !param_ti.nominal_ty.is_empty()
-                        && default_arg.is_none()
-                    {
-                        let arg_nom_bases: Option<(String, BTreeSet<String>, bool)> =
-                            if arg_clean.kind() == K::DECL_REF_EXPR
-                                && !r_args
-                                    .last()
-                                    .is_some_and(|s| s.contains("::call___oxid_thunk_"))
-                            {
-                                arg_clean
-                                    .referenced()
-                                    .and_then(|rc| self.env.get(&rc.usr()))
-                                    .map(|b| {
-                                        (
-                                            b.type_info.nominal_ty.clone(),
-                                            b.type_info.base_nominals.clone(),
-                                            b.type_info.points_to_code,
-                                        )
-                                    })
-                                    .or_else(|| {
-                                        classify_type(arg_node.ty()).ok().map(|t| {
-                                            (t.nominal_ty, t.base_nominals, t.points_to_code)
-                                        })
-                                    })
-                            } else if arg_clean.kind() == K::CXX_THIS_EXPR {
-                                Some((
-                                    self.sig.this_nominal.clone(),
-                                    self.sig.this_base_nominals.clone(),
-                                    false,
-                                ))
-                            } else if self.is_direct_oxidized_call(arg_clean) {
-                                arg_clean
-                                    .referenced()
-                                    .and_then(|rc| self.sig_by_usr.get(&rc.usr()))
-                                    .map(|s| {
-                                        (
-                                            s.ret_info.nominal_ty.clone(),
-                                            s.ret_info.base_nominals.clone(),
-                                            s.ret_info.points_to_code,
-                                        )
-                                    })
-                            } else {
-                                classify_type(arg_node.ty()).ok().map(|t| {
-                                    (t.nominal_ty, t.base_nominals, t.points_to_code)
-                                })
-                            };
-                        if let Some((arg_nom, arg_bases, pts_code)) = arg_nom_bases {
-                            if !arg_nom.is_empty()
-                                && arg_nom != param_ti.nominal_ty
-                                && !r_args.last().is_some_and(|s| {
-                                    s.ends_with(&format!(".upcast::<{}>()", param_ti.nominal_ty))
-                                })
-                                && (arg_bases.contains(&param_ti.nominal_ty)
-                                    || (param_ti.pointee_ty.is_empty()
-                                        && ((matches!(
-                                            param_ti.category,
-                                            TypeCategory::Ptr | TypeCategory::MutRef
-                                        )
-                                            && param_ti.nominal_ty == "CppType_void"
-                                            && (!pts_code || crate::kernel::is_c_mode()))
-                                            || (crate::kernel::is_c_mode()
-                                                && matches!(
-                                                    param_ti.category,
-                                                    TypeCategory::Ptr | TypeCategory::MutRef
-                                                )))))
-                            {
-                                self.upcasts.insert((arg_nom, param_ti.nominal_ty.clone()));
-                                if let Some(last) = r_args.last_mut() {
-                                    *last = format!("{last}.upcast::<{}>()", param_ti.nominal_ty);
-                                }
-                            }
-                        }
-                    }
-                }
-                // A callee that requires a lock held receives the caller's
-                // guard of it, for the call's duration. The guard is of a
-                // lock member of `this`; a callee on another object needs
-                // that object's lock, which no guard here is.
-                let num_val_args = raw_args.len();
-                for lock in &target_sig.locks_required {
-                    let same_this = !target_sig.has_this
-                        || r_args.first().is_some_and(|r| r.starts_with("__oxid_this"));
-                    if !same_this {
-                        return Err(format!(
-                            "thread_safety:call_requires_lock_of_other_object:{}:{lock}",
-                            target_sig.qname
-                        ));
-                    }
-                    let Some((_, guard)) =
-                        self.lock_guards.iter().rev().find(|(l, g)| l == lock && !g.is_empty())
-                    else {
-                        return Err(format!(
-                            "thread_safety:call_without_required_lock:{}:{lock}",
-                            target_sig.qname
-                        ));
-                    };
-                    analyzer::note_assumption(format!("check:lock_passed({}:{lock})", target_sig.qname));
-                    r_args.push(format!("{guard}.held_section()"));
-                }
-                if target_sig.has_this && target_sig.this_is_mut && num_val_args > 0 {
-                    let recv_base = r_args[0].split('.').next().unwrap_or("");
-                    let mut bindings = Vec::new();
-                    let mut call_args = vec![r_args[0].clone()];
-                    for (idx, a) in r_args[1..=num_val_args].iter().enumerate() {
-                        let param_ti = &target_sig.param_infos[idx].1;
-                        let is_owned_val = !matches!(
-                            param_ti.category,
-                            TypeCategory::MutRef
-                                | TypeCategory::ConstRef
-                                | TypeCategory::Ptr
-                                | TypeCategory::ScopedRecord
-                        ) && param_ti.pointee_ty.is_empty()
-                            && !param_ti.is_borrowed_view
-                            && !a.contains("__oxid_guard_tmp")
-                            && !recv_base.is_empty()
-                            && a.contains(recv_base);
-                        if is_owned_val {
-                            let tmp = format!("__oxid_arg_{idx}");
-                            bindings.push(format!("let {tmp} = {a};"));
-                            call_args.push(tmp);
-                        } else {
-                            call_args.push(a.clone());
-                        }
-                    }
-                    if !bindings.is_empty() {
-                        call_args.extend(r_args[1 + num_val_args..].iter().cloned());
-                        return Ok(format!(
-                            "{{ {} {}({}) }}",
-                            bindings.join(" "),
-                            target_sig.rust_symbol,
-                            call_args.join(", ")
-                        ));
-                    }
-                }
-                return Ok(format!("{}({})", target_sig.rust_symbol, r_args.join(", ")));
-            }
-
-            return self.emit_value_thunk(node, &e_ti);
+            return self.translate_call_expr(node, &e_ti);
         }
 
         if k == K::STRING_LITERAL && e_ti.category == TypeCategory::Ptr {
@@ -1781,6 +776,1073 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         }
 
         Err(format!("Unsupported expression kind: {:?} at line {}", k, node.location().line))
+    }
+
+    fn translate_unexposed_expr(
+        &mut self,
+        node: Cursor<'tu>,
+        e_ti: &TypeInfo,
+    ) -> Result<String, String> {
+        let ch = expr_children(node);
+        if ch.is_empty() {
+            return match e_ti.category {
+                TypeCategory::Bool => Ok("false".to_string()),
+                TypeCategory::Int | TypeCategory::Uint => {
+                    Ok(format!("(0 as {})", e_ti.rust_scalar_ty))
+                }
+                TypeCategory::Float => Ok(format!("(0.0 as {})", e_ti.rust_scalar_ty)),
+                TypeCategory::Ptr if e_ti.pointee_ty.is_empty() => {
+                    Ok(format!("CppPtr::<{}>::null()", e_ti.nominal_ty))
+                }
+                TypeCategory::MutRef if e_ti.pointee_ty.is_empty() => {
+                    Ok(format!("CppMut::<{}>::null()", e_ti.nominal_ty))
+                }
+                _ => self.emit_value_thunk(node, e_ti),
+            };
+        }
+        if ch.len() == 1 {
+            let inner = ch[0];
+            let inner_ti = classify_type(inner.ty())?;
+            self.register_type(&inner_ti);
+            if e_ti.category == TypeCategory::Bool
+                && matches!(inner_ti.category, TypeCategory::Ptr | TypeCategory::MutRef)
+                && inner_ti.pointee_ty.is_empty()
+            {
+                if matches!(inner.kind(), K::CXX_NULL_PTR_LITERAL_EXPR | K::GNU_NULL_EXPR) {
+                    return Ok("false".to_string());
+                }
+                let r_inner = self.translate_expr(inner)?;
+                return Ok(format!("(!{r_inner}.is_null())"));
+            }
+            // An integer or enumerator in a boolean context (`if (flags &
+            // kBit)`, `!count`, `bool b = n;`): C++'s implicit
+            // conversion is a comparison with zero.
+            if e_ti.category == TypeCategory::Bool
+                && matches!(
+                    inner_ti.category,
+                    TypeCategory::Int | TypeCategory::Uint | TypeCategory::Enum
+                )
+            {
+                let r_inner = self.translate_expr(inner)?;
+                return Ok(format!("({r_inner} != 0)"));
+            }
+            if e_ti.category == TypeCategory::Bool && inner_ti.category == TypeCategory::Float {
+                let r_inner = self.translate_expr(inner)?;
+                return Ok(format!("({r_inner} != 0.0)"));
+            }
+            // A derived-to-base conversion of a pointer or reference: the
+            // same object under a base's name, with the borrow it had.
+            if matches!(
+                e_ti.category,
+                TypeCategory::Ptr | TypeCategory::ConstRef | TypeCategory::MutRef
+            ) && e_ti.category == inner_ti.category
+                && e_ti.pointee_ty.is_empty() == inner_ti.pointee_ty.is_empty()
+                && !e_ti.nominal_ty.is_empty()
+                && e_ti.nominal_ty != inner_ti.nominal_ty
+                && (inner_ti.base_nominals.contains(&e_ti.nominal_ty)
+                    || (e_ti.pointee_ty.is_empty()
+                        && ((matches!(e_ti.category, TypeCategory::Ptr | TypeCategory::MutRef)
+                            && e_ti.nominal_ty == "CppType_void"
+                            && (!inner_ti.points_to_code || crate::kernel::is_c_mode()))
+                            || (crate::kernel::is_c_mode()
+                                && matches!(
+                                    e_ti.category,
+                                    TypeCategory::Ptr | TypeCategory::MutRef
+                                )
+                                && !inner_ti.nominal_ty.is_empty()))))
+            {
+                let r_inner = self.translate_expr(inner)?;
+                if !r_inner.ends_with(&format!(".upcast::<{}>()", e_ti.nominal_ty)) {
+                    self.upcasts
+                        .insert((inner_ti.nominal_ty.clone(), e_ti.nominal_ty.clone()));
+                    return Ok(format!("{r_inner}.upcast::<{}>()", e_ti.nominal_ty));
+                }
+                return Ok(r_inner);
+            }
+            if e_ti.category == TypeCategory::Ptr
+                && matches!(inner.kind(), K::CXX_NULL_PTR_LITERAL_EXPR | K::GNU_NULL_EXPR)
+            {
+                return Ok(format!("CppPtr::<{}>::null()", e_ti.nominal_ty));
+            }
+            // A string literal decayed to a pointer: static storage, so
+            // the pointer the thunk returns is `'static` (below).
+            if e_ti.category == TypeCategory::Ptr && inner.kind() == K::STRING_LITERAL {
+                return self.emit_value_thunk(node, e_ti);
+            }
+            if e_ti.category == TypeCategory::MutRef
+                && e_ti.pointee_ty.is_empty()
+                && matches!(inner.kind(), K::CXX_NULL_PTR_LITERAL_EXPR | K::GNU_NULL_EXPR)
+            {
+                return Ok(format!("CppMut::<{}>::null()", e_ti.nominal_ty));
+            }
+            if !matches!(e_ti.category, TypeCategory::Record | TypeCategory::ScopedRecord)
+                && matches!(inner_ti.category, TypeCategory::Record | TypeCategory::ScopedRecord)
+            {
+                return self.emit_value_thunk(node, e_ti);
+            }
+            if e_ti.category == TypeCategory::Ptr
+                && inner_ti.category == TypeCategory::MutRef
+                && inner_ti.pointee_ty.is_empty()
+            {
+                if inner.kind() == K::UNEXPOSED_EXPR {
+                    let ich = expr_children(inner);
+                    if ich.len() == 1
+                        && classify_type(ich[0].ty()).is_ok_and(|iti| {
+                            matches!(
+                                iti.category,
+                                TypeCategory::Record | TypeCategory::ScopedRecord
+                            )
+                        })
+                    {
+                        return self.emit_value_thunk(node, e_ti);
+                    }
+                }
+                let r_inner = self.translate_expr(inner)?;
+                let inner_clean = analyzer::strip_implicit(inner);
+                let as_const = if let Some(base) = r_inner.strip_suffix(".reborrow()") {
+                    format!("{base}.as_ptr()")
+                } else if let Some(base) = r_inner.strip_suffix(".into_mut()") {
+                    format!("{base}.into_ptr()")
+                } else if inner_clean.kind() == K::DECL_REF_EXPR
+                    && inner_clean
+                        .referenced()
+                        .and_then(|rc| self.env.get(&rc.usr()))
+                        .is_some_and(|b| b.type_info.category == TypeCategory::MutRef)
+                    && !self.eval_ctx.return_expr
+                {
+                    format!("{r_inner}.as_ptr()")
+                } else {
+                    format!("{r_inner}.into_ptr()")
+                };
+                // `const Base* p = derived;`: one Clang cast adds the
+                // qualifier and names the base.
+                if !e_ti.nominal_ty.is_empty()
+                    && e_ti.nominal_ty != inner_ti.nominal_ty
+                    && !as_const.ends_with(&format!(".upcast::<{}>()", e_ti.nominal_ty))
+                    && (inner_ti.base_nominals.contains(&e_ti.nominal_ty)
+                        || (e_ti.pointee_ty.is_empty()
+                            && (e_ti.nominal_ty == "CppType_void" || crate::kernel::is_c_mode())
+                            && (!inner_ti.points_to_code || crate::kernel::is_c_mode())))
+                {
+                    self.upcasts
+                        .insert((inner_ti.nominal_ty.clone(), e_ti.nominal_ty.clone()));
+                    return Ok(format!("{as_const}.upcast::<{}>()", e_ti.nominal_ty));
+                }
+                return Ok(as_const);
+            }
+            let e_is_scalar = matches!(
+                e_ti.category,
+                TypeCategory::Bool
+                    | TypeCategory::Int
+                    | TypeCategory::Uint
+                    | TypeCategory::Float
+                    | TypeCategory::Enum
+            );
+            let inner_is_scalar = matches!(
+                inner_ti.category,
+                TypeCategory::Bool
+                    | TypeCategory::Int
+                    | TypeCategory::Uint
+                    | TypeCategory::Float
+                    | TypeCategory::Enum
+            );
+            if matches!(
+                e_ti.category,
+                TypeCategory::Int | TypeCategory::Uint | TypeCategory::Float | TypeCategory::Enum
+            ) && inner_is_scalar
+                && e_ti.rust_scalar_ty != inner_ti.rust_scalar_ty
+            {
+                let r_inner = self.translate_expr(inner)?;
+                if inner_ti.category == TypeCategory::Bool && e_ti.category == TypeCategory::Float {
+                    return Ok(format!("({r_inner} as u8 as {})", e_ti.rust_scalar_ty));
+                }
+                return Ok(format!("({r_inner} as {})", e_ti.rust_scalar_ty));
+            }
+            if e_is_scalar != inner_is_scalar {
+                return self.emit_value_thunk(node, e_ti);
+            }
+            return self.translate_expr(inner);
+        }
+        self.emit_value_thunk(node, e_ti)
+    }
+
+    fn translate_cast_expr(
+        &mut self,
+        node: Cursor<'tu>,
+        e_ti: &TypeInfo,
+    ) -> Result<String, String> {
+        let ch = expr_children(node);
+        if ch.len() == 1 {
+            let sub = ch[0];
+            let sub_ti = classify_type(sub.ty())?;
+            self.register_type(&sub_ti);
+            if matches!(
+                e_ti.category,
+                TypeCategory::Int | TypeCategory::Uint | TypeCategory::Float | TypeCategory::Enum
+            ) && matches!(
+                sub_ti.category,
+                TypeCategory::Bool
+                    | TypeCategory::Int
+                    | TypeCategory::Uint
+                    | TypeCategory::Float
+                    | TypeCategory::Enum
+            ) {
+                let r_sub = self.translate_expr(sub)?;
+                if e_ti.rust_scalar_ty != sub_ti.rust_scalar_ty {
+                    if sub_ti.category == TypeCategory::Bool && e_ti.category == TypeCategory::Float
+                    {
+                        return Ok(format!("({r_sub} as u8 as {})", e_ti.rust_scalar_ty));
+                    }
+                    return Ok(format!("({r_sub} as {})", e_ti.rust_scalar_ty));
+                }
+                return Ok(r_sub);
+            }
+        }
+        self.emit_value_thunk(node, e_ti)
+    }
+
+    fn translate_bool_literal(
+        &mut self,
+        node: Cursor<'tu>,
+        e_ti: &TypeInfo,
+    ) -> Result<String, String> {
+        let toks = self.tu.tokens(node.extent());
+        if let Some(first) = toks.first() {
+            if first.spelling == "true" {
+                return Ok("true".to_string());
+            }
+            if first.spelling == "false" {
+                return Ok("false".to_string());
+            }
+        }
+        if let Some(val) = node.evaluate() {
+            return Ok(match val {
+                EvalVal::Int(v) => (v != 0).to_string(),
+                EvalVal::Uint(v) => (v != 0).to_string(),
+                EvalVal::Float(v) => (v != 0.0).to_string(),
+            });
+        }
+        self.emit_value_thunk(node, e_ti)
+    }
+
+    fn translate_init_list_expr(
+        &mut self,
+        node: Cursor<'tu>,
+        e_ti: &TypeInfo,
+    ) -> Result<String, String> {
+        let ch = expr_children(node);
+        if ch.is_empty() {
+            match e_ti.category {
+                TypeCategory::Bool => return Ok("false".to_string()),
+                TypeCategory::Int | TypeCategory::Uint => {
+                    return Ok(format!("(0 as {})", e_ti.rust_scalar_ty));
+                }
+                TypeCategory::Float => {
+                    return Ok(format!("(0.0 as {})", e_ti.rust_scalar_ty));
+                }
+                TypeCategory::Ptr if e_ti.pointee_ty.is_empty() => {
+                    return Ok(format!("CppPtr::<{}>::null()", e_ti.nominal_ty));
+                }
+                TypeCategory::MutRef if e_ti.pointee_ty.is_empty() => {
+                    return Ok(format!("CppMut::<{}>::null()", e_ti.nominal_ty));
+                }
+                _ => {}
+            }
+        } else if ch.len() == 1
+            && matches!(
+                e_ti.category,
+                TypeCategory::Bool | TypeCategory::Int | TypeCategory::Uint | TypeCategory::Float
+            )
+        {
+            let sub = ch[0];
+            let sub_ti = classify_type(sub.ty())?;
+            self.register_type(&sub_ti);
+            let r_sub = self.translate_expr(sub)?;
+            if e_ti.category == TypeCategory::Bool {
+                return Ok(r_sub);
+            }
+            if e_ti.rust_scalar_ty != sub_ti.rust_scalar_ty {
+                return Ok(format!("({r_sub} as {})", e_ti.rust_scalar_ty));
+            }
+            return Ok(r_sub);
+        }
+        self.emit_value_thunk(node, e_ti)
+    }
+
+    fn translate_integer_literal(
+        &mut self,
+        node: Cursor<'tu>,
+        e_ti: &TypeInfo,
+    ) -> Result<String, String> {
+        if !crate::kernel::is_c_mode() {
+            let toks = self.tu.tokens(node.extent());
+            if let Some(first) = toks.first() {
+                // C++14 digit separators become Rust's `_`.
+                let raw = first.spelling.trim_end_matches(['u', 'U', 'l', 'L']).replace('\'', "_");
+                if raw.starts_with(|c: char| c.is_ascii_digit()) {
+                    return Ok(format!("{raw}{}", e_ti.rust_scalar_ty));
+                }
+            }
+        }
+        if let Some(val) = node.evaluate() {
+            return match val {
+                EvalVal::Int(v) => Ok(format!("({v} as {})", e_ti.rust_scalar_ty)),
+                EvalVal::Uint(v) => Ok(format!("({v}u64 as {})", e_ti.rust_scalar_ty)),
+                EvalVal::Float(_) => self.emit_value_thunk(node, e_ti),
+            };
+        }
+        self.emit_value_thunk(node, e_ti)
+    }
+
+    fn translate_floating_literal(
+        &mut self,
+        node: Cursor<'tu>,
+        e_ti: &TypeInfo,
+    ) -> Result<String, String> {
+        let toks = self.tu.tokens(node.extent());
+        if let Some(first) = toks.first() {
+            let mut raw = first.spelling.trim_end_matches(['f', 'F', 'l', 'L']).replace('\'', "_");
+            if raw.starts_with(|c: char| c.is_ascii_digit() || c == '.')
+                && !raw.contains(['x', 'X', 'p', 'P'])
+            {
+                // Rust spells the digits on both sides of the point: `1.f` is
+                // `1.0f32` (not a field access), `.5` is `0.5`, `1.e3` is `1.0e3`.
+                if raw.starts_with('.') {
+                    raw.insert(0, '0');
+                }
+                if let Some(i) = raw.find('.') {
+                    if !raw[i + 1..].starts_with(|c: char| c.is_ascii_digit()) {
+                        raw.insert(i + 1, '0');
+                    }
+                }
+                if !raw.contains('.') && !raw.contains('e') && !raw.contains('E') {
+                    raw.push_str(".0");
+                }
+                return Ok(format!("{raw}{}", e_ti.rust_scalar_ty));
+            }
+        }
+        if let Some(EvalVal::Float(v)) = node.evaluate() {
+            if v.is_finite() {
+                return Ok(format!("({v:?} as {})", e_ti.rust_scalar_ty));
+            }
+        }
+        self.emit_value_thunk(node, e_ti)
+    }
+
+    fn translate_cxx_this_expr(&self, e_ti: &TypeInfo) -> Result<String, String> {
+        if !self.env.contains_key("__this__") {
+            return Err("CXX_THIS_EXPR in static function".to_string());
+        }
+        if self.eval_ctx.return_expr {
+            if e_ti.category == TypeCategory::MutRef {
+                return Ok(if self.sig.this_is_mut {
+                    "__oxid_this.into_mut()".to_string()
+                } else {
+                    "__oxid_this.reborrow()".to_string()
+                });
+            }
+            if e_ti.category == TypeCategory::Ptr {
+                return Ok(if self.sig.this_is_mut {
+                    "__oxid_this.into_ptr()".to_string()
+                } else {
+                    "__oxid_this.as_ptr()".to_string()
+                });
+            }
+        }
+        if e_ti.category == TypeCategory::MutRef {
+            return Ok("__oxid_this.reborrow()".to_string());
+        }
+        Ok("__oxid_this.as_ptr()".to_string())
+    }
+
+    fn translate_decl_ref_expr(
+        &mut self,
+        node: Cursor<'tu>,
+        e_ti: &TypeInfo,
+    ) -> Result<String, String> {
+        let r = node
+            .referenced()
+            .ok_or_else(|| format!("Unresolved DECL_REF_EXPR: {}", node.spelling()))?;
+        if r.kind() == K::ENUM_CONSTANT_DECL {
+            return Ok(format!("({}i64 as {})", r.enum_value(), e_ti.rust_scalar_ty));
+        }
+        let u = r.usr();
+        if let Some(b) = self.env.get(&u).cloned() {
+            if !b.type_info.pointee_ty.is_empty()
+                && matches!(
+                    b.type_info.category,
+                    TypeCategory::ConstRef | TypeCategory::MutRef | TypeCategory::RvalueRef
+                )
+                && matches!(
+                    e_ti.category,
+                    TypeCategory::Bool
+                        | TypeCategory::Int
+                        | TypeCategory::Uint
+                        | TypeCategory::Float
+                        | TypeCategory::Enum
+                        | TypeCategory::Ptr
+                        | TypeCategory::MutRef
+                )
+            {
+                return self.emit_value_thunk(node, e_ti);
+            }
+            return Ok(b.rust_name);
+        }
+        if analyzer::is_nonlocal_var_decl(r)
+            || matches!(
+                r.kind(),
+                K::FUNCTION_DECL
+                    | K::CXX_METHOD
+                    | K::CONVERSION_FUNCTION
+                    | K::FUNCTION_TEMPLATE
+                    | K::TEMPLATE_NON_TYPE_PARAMETER
+            )
+        {
+            return self.emit_value_thunk(node, e_ti);
+        }
+        Err(format!("Reference to non-local symbol {} ({:?})", node.spelling(), r.kind()))
+    }
+
+    fn translate_unary_op(
+        &mut self,
+        node: Cursor<'tu>,
+        e_ti: &TypeInfo,
+    ) -> Result<String, String> {
+        let ch = node.children();
+        if ch.len() != 1 {
+            return Err("Malformed UNARY_OPERATOR".to_string());
+        }
+        let sub = ch[0];
+        let op = node.unary_operator_spelling();
+        match op.as_str() {
+            "!" => {
+                let cond = self.translate_bool_expr(sub)?;
+                if e_ti.category == TypeCategory::Bool {
+                    return Ok(format!("(!{cond})"));
+                }
+                Ok(format!("((!{cond}) as {})", e_ti.rust_scalar_ty))
+            }
+            "-" => {
+                let r_sub = self.translate_expr(sub)?;
+                if e_ti.category == TypeCategory::Uint {
+                    return Ok(format!("({r_sub}).wrapping_neg()"));
+                }
+                Ok(format!("(-{r_sub})"))
+            }
+            "+" => self.translate_expr(sub),
+            "~" => {
+                let r_sub = self.translate_expr(sub)?;
+                if let Ok(sub_ti) = classify_type(sub.ty()) {
+                    if sub_ti.rust_scalar_ty != e_ti.rust_scalar_ty {
+                        return Ok(format!("(!({r_sub} as {}))", e_ti.rust_scalar_ty));
+                    }
+                }
+                Ok(format!("(!{r_sub})"))
+            }
+            _ => self.emit_value_thunk(node, e_ti),
+        }
+    }
+
+    fn translate_binary_op(
+        &mut self,
+        node: Cursor<'tu>,
+        e_ti: &TypeInfo,
+    ) -> Result<String, String> {
+        let ch = node.children();
+        if ch.len() != 2 {
+            return Err("Malformed BINARY_OPERATOR".to_string());
+        }
+        let (lhs, rhs) = (ch[0], ch[1]);
+        let op = node.binary_operator_spelling();
+        if op.is_empty() {
+            return self.emit_value_thunk(node, e_ti);
+        }
+        if matches!(op.as_str(), "&&" | "||") {
+            let r_lhs = self.translate_bool_expr(lhs)?;
+            let r_rhs = self.translate_bool_expr(rhs)?;
+            if e_ti.category == TypeCategory::Bool {
+                return Ok(format!("({r_lhs} {op} {r_rhs})"));
+            }
+            return Ok(format!("(({r_lhs} {op} {r_rhs}) as {})", e_ti.rust_scalar_ty));
+        }
+        if matches!(
+            op.as_str(),
+            "+" | "-"
+                | "*"
+                | "/"
+                | "%"
+                | "=="
+                | "!="
+                | "<"
+                | "<="
+                | ">"
+                | ">="
+                | "&"
+                | "|"
+                | "^"
+                | "<<"
+                | ">>"
+        ) {
+            let lhs_ti = classify_type(lhs.ty())?;
+            let rhs_ti = classify_type(rhs.ty())?;
+            let ptr_eq = matches!(op.as_str(), "==" | "!=");
+            let lhs_ok = matches!(
+                lhs_ti.category,
+                TypeCategory::Bool
+                    | TypeCategory::Int
+                    | TypeCategory::Uint
+                    | TypeCategory::Float
+                    | TypeCategory::Enum
+            ) || (ptr_eq
+                && (lhs_ti.category == TypeCategory::Ptr
+                    || (lhs_ti.category == TypeCategory::MutRef && lhs_ti.pointee_ty.is_empty())));
+            let rhs_ok = matches!(
+                rhs_ti.category,
+                TypeCategory::Bool
+                    | TypeCategory::Int
+                    | TypeCategory::Uint
+                    | TypeCategory::Float
+                    | TypeCategory::Enum
+            ) || (ptr_eq
+                && (rhs_ti.category == TypeCategory::Ptr
+                    || (rhs_ti.category == TypeCategory::MutRef && rhs_ti.pointee_ty.is_empty())));
+            if lhs_ok && rhs_ok {
+                let lhs_is_ptr = lhs_ti.category == TypeCategory::Ptr
+                    || (lhs_ti.category == TypeCategory::MutRef && lhs_ti.pointee_ty.is_empty());
+                let rhs_is_ptr = rhs_ti.category == TypeCategory::Ptr
+                    || (rhs_ti.category == TypeCategory::MutRef && rhs_ti.pointee_ty.is_empty());
+                if ptr_eq && lhs_is_ptr != rhs_is_ptr {
+                    let ptr_expr = if lhs_is_ptr {
+                        self.translate_expr(lhs)?
+                    } else {
+                        self.translate_expr(rhs)?
+                    };
+                    let cmp_expr = if op == "==" {
+                        format!("({ptr_expr}.is_null())")
+                    } else {
+                        format!("(!{ptr_expr}.is_null())")
+                    };
+                    if e_ti.category != TypeCategory::Bool {
+                        return Ok(format!("({cmp_expr} as {})", e_ti.rust_scalar_ty));
+                    }
+                    return Ok(cmp_expr);
+                }
+                let mut r_lhs = self.translate_expr(lhs)?;
+                let mut r_rhs = self.translate_expr(rhs)?;
+                if !lhs_is_ptr
+                    && !rhs_is_ptr
+                    && (lhs_ti.rust_scalar_ty != rhs_ti.rust_scalar_ty
+                        || (!matches!(
+                            op.as_str(),
+                            "==" | "!=" | "<" | "<=" | ">" | ">=" | "<<" | ">>"
+                        ) && lhs_ti.rust_scalar_ty != e_ti.rust_scalar_ty))
+                {
+                    if matches!(op.as_str(), "<<" | ">>") {
+                        if lhs_ti.rust_scalar_ty != e_ti.rust_scalar_ty {
+                            r_lhs = format!("({r_lhs} as {})", e_ti.rust_scalar_ty);
+                        }
+                        r_rhs = format!("({r_rhs} as u32)");
+                    } else if matches!(op.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=") {
+                        if rhs_ti.category == TypeCategory::Bool
+                            && lhs_ti.category == TypeCategory::Float
+                        {
+                            r_rhs = format!("({r_rhs} as u8 as {})", lhs_ti.rust_scalar_ty);
+                        } else if lhs_ti.category == TypeCategory::Bool
+                            && rhs_ti.category == TypeCategory::Float
+                        {
+                            r_lhs = format!("({r_lhs} as u8 as {})", rhs_ti.rust_scalar_ty);
+                        } else {
+                            r_rhs = format!("({r_rhs} as {})", lhs_ti.rust_scalar_ty);
+                        }
+                    } else {
+                        if lhs_ti.rust_scalar_ty != e_ti.rust_scalar_ty {
+                            r_lhs = if lhs_ti.category == TypeCategory::Bool
+                                && e_ti.category == TypeCategory::Float
+                            {
+                                format!("({r_lhs} as u8 as {})", e_ti.rust_scalar_ty)
+                            } else {
+                                format!("({r_lhs} as {})", e_ti.rust_scalar_ty)
+                            };
+                        }
+                        if rhs_ti.rust_scalar_ty != e_ti.rust_scalar_ty {
+                            r_rhs = if rhs_ti.category == TypeCategory::Bool
+                                && e_ti.category == TypeCategory::Float
+                            {
+                                format!("({r_rhs} as u8 as {})", e_ti.rust_scalar_ty)
+                            } else {
+                                format!("({r_rhs} as {})", e_ti.rust_scalar_ty)
+                            };
+                        }
+                    }
+                }
+                if matches!(op.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=")
+                    && e_ti.category != TypeCategory::Bool
+                {
+                    return Ok(format!("(({r_lhs} {op} {r_rhs}) as {})", e_ti.rust_scalar_ty));
+                }
+                return Ok(format!("({r_lhs} {op} {r_rhs})"));
+            }
+        }
+        self.emit_value_thunk(node, e_ti)
+    }
+
+    fn translate_conditional_op(
+        &mut self,
+        node: Cursor<'tu>,
+        e_ti: &TypeInfo,
+    ) -> Result<String, String> {
+        if matches!(e_ti.category, TypeCategory::Record | TypeCategory::ScopedRecord) {
+            return self.emit_value_thunk(node, e_ti);
+        }
+        let ch = node.children();
+        if ch.len() != 3 {
+            return Err("Malformed CONDITIONAL_OPERATOR".to_string());
+        }
+        let r_cond = self.with_eval_ctx(self.eval_ctx.with_return_expr(false), |this| {
+            this.translate_bool_expr(ch[0])
+        })?;
+        let mut r_then = self.translate_expr(ch[1])?;
+        let mut r_else = self.translate_expr(ch[2])?;
+        if matches!(
+            e_ti.category,
+            TypeCategory::Int | TypeCategory::Uint | TypeCategory::Float | TypeCategory::Enum
+        ) {
+            if let Ok(t1) = classify_type(ch[1].ty()) {
+                if matches!(
+                    t1.category,
+                    TypeCategory::Bool
+                        | TypeCategory::Int
+                        | TypeCategory::Uint
+                        | TypeCategory::Float
+                        | TypeCategory::Enum
+                ) && t1.rust_scalar_ty != e_ti.rust_scalar_ty
+                {
+                    r_then = if t1.category == TypeCategory::Bool
+                        && e_ti.category == TypeCategory::Float
+                    {
+                        format!("({r_then} as u8 as {})", e_ti.rust_scalar_ty)
+                    } else {
+                        format!("({r_then} as {})", e_ti.rust_scalar_ty)
+                    };
+                }
+            }
+            if let Ok(t2) = classify_type(ch[2].ty()) {
+                if matches!(
+                    t2.category,
+                    TypeCategory::Bool
+                        | TypeCategory::Int
+                        | TypeCategory::Uint
+                        | TypeCategory::Float
+                        | TypeCategory::Enum
+                ) && t2.rust_scalar_ty != e_ti.rust_scalar_ty
+                {
+                    r_else = if t2.category == TypeCategory::Bool
+                        && e_ti.category == TypeCategory::Float
+                    {
+                        format!("({r_else} as u8 as {})", e_ti.rust_scalar_ty)
+                    } else {
+                        format!("({r_else} as {})", e_ti.rust_scalar_ty)
+                    };
+                }
+            }
+        }
+        Ok(format!("(if {r_cond} {{ {r_then} }} else {{ {r_else} }})"))
+    }
+
+    fn translate_call_expr(
+        &mut self,
+        node: Cursor<'tu>,
+        e_ti: &TypeInfo,
+    ) -> Result<String, String> {
+        if self.is_math_builtin_call(node) {
+            let arg = self.call_arguments(node)[0];
+            let mut r_arg = self.translate_expr(arg)?;
+            let arg_ti = classify_type(arg.ty())?;
+            let r = node.referenced().unwrap();
+            let m = math_builtin_method(&r.spelling()).unwrap();
+            if e_ti.category == TypeCategory::Int && m == "abs" {
+                return Ok(format!("(({r_arg}) as {}).wrapping_abs()", e_ti.rust_scalar_ty));
+            }
+            if e_ti.category == TypeCategory::Uint && m == "abs" {
+                return Ok(format!("(({r_arg}) as {})", e_ti.rust_scalar_ty));
+            }
+            if e_ti.category == TypeCategory::Float {
+                if arg_ti.category == TypeCategory::Bool {
+                    r_arg = format!("({r_arg} as u8)");
+                }
+                return Ok(format!("(({r_arg}) as {}).{m}()", e_ti.rust_scalar_ty));
+            }
+            return self.emit_value_thunk(node, e_ti);
+        }
+
+        if self.is_direct_oxidized_call(node) {
+            return self.translate_direct_oxidized_call(node);
+        }
+
+        self.emit_value_thunk(node, e_ti)
+    }
+
+    fn translate_direct_oxidized_call(&mut self, node: Cursor<'tu>) -> Result<String, String> {
+        let r = node.referenced().unwrap();
+        let target_sig = self.sig_by_usr[&r.usr()].clone();
+        let mut r_args = Vec::new();
+        if target_sig.has_this {
+            let (recv_raw, recv_nom) = self
+                .direct_oxidized_receiver_expr(node, &target_sig)
+                .ok_or_else(|| "Invalid direct oxidized receiver".to_string())?;
+            if self.eval_ctx.local_ref_init {
+                let recv_base = recv_raw.split('.').next().unwrap_or(&recv_raw).to_string();
+                if recv_base == "__oxid_this" {
+                    self.has_aliased_local_ref = true;
+                    self.borrowed_source_rust_names.insert("__oxid_this".to_string());
+                } else if !recv_base.is_empty() {
+                    self.borrowed_source_rust_names.insert(recv_base.clone());
+                    for b in self.env.values() {
+                        if b.rust_name == recv_base && !b.usr.is_empty() {
+                            self.aliased_ref_binding_usrs.insert(b.usr.clone());
+                        }
+                    }
+                }
+            }
+            let mut recv_wrapped =
+                if let Some(recv_base) = recv_raw.strip_suffix(".reborrow()").map(str::to_string) {
+                    self.wrap_with_same_type_aliases(&recv_base, &recv_nom, recv_raw)
+                } else {
+                    recv_raw
+                };
+            if !recv_nom.is_empty() && recv_nom != target_sig.this_nominal {
+                self.upcasts.insert((recv_nom, target_sig.this_nominal.clone()));
+                recv_wrapped = format!("{recv_wrapped}.upcast::<{}>()", target_sig.this_nominal);
+            }
+            r_args.push(recv_wrapped);
+        }
+        let raw_args = self.call_arguments(node);
+        if raw_args.len() != target_sig.param_infos.len() {
+            return Err(format!("Argument count mismatch calling {}", target_sig.qname));
+        }
+        if target_sig.const_view_result {
+            analyzer::note_assumption(format!("const_view_use:{}", target_sig.qname));
+        }
+        for (i, (arg_node, (_, param_ti))) in
+            raw_args.iter().zip(target_sig.param_infos.iter()).enumerate()
+        {
+            r_args.push(self.translate_direct_call_arg(*arg_node, i, r, &target_sig, param_ti)?);
+        }
+        // A callee that requires a lock held receives the caller's
+        // guard of it, for the call's duration. The guard is of a
+        // lock member of `this`; a callee on another object needs
+        // that object's lock, which no guard here is.
+        let num_val_args = raw_args.len();
+        for lock in &target_sig.locks_required {
+            let same_this = !target_sig.has_this
+                || r_args.first().is_some_and(|r| r.starts_with("__oxid_this"));
+            if !same_this {
+                return Err(format!(
+                    "thread_safety:call_requires_lock_of_other_object:{}:{lock}",
+                    target_sig.qname
+                ));
+            }
+            let Some((_, guard)) =
+                self.lock_guards.iter().rev().find(|(l, g)| l == lock && !g.is_empty())
+            else {
+                return Err(format!(
+                    "thread_safety:call_without_required_lock:{}:{lock}",
+                    target_sig.qname
+                ));
+            };
+            analyzer::note_assumption(format!("check:lock_passed({}:{lock})", target_sig.qname));
+            r_args.push(format!("{guard}.held_section()"));
+        }
+        if target_sig.has_this && target_sig.this_is_mut && num_val_args > 0 {
+            let recv_base = r_args[0].split('.').next().unwrap_or("");
+            let mut bindings = Vec::new();
+            let mut call_args = vec![r_args[0].clone()];
+            for (idx, a) in r_args[1..=num_val_args].iter().enumerate() {
+                let param_ti = &target_sig.param_infos[idx].1;
+                let is_owned_val = !matches!(
+                    param_ti.category,
+                    TypeCategory::MutRef
+                        | TypeCategory::ConstRef
+                        | TypeCategory::Ptr
+                        | TypeCategory::ScopedRecord
+                ) && param_ti.pointee_ty.is_empty()
+                    && !param_ti.is_borrowed_view
+                    && !a.contains("__oxid_guard_tmp")
+                    && !recv_base.is_empty()
+                    && a.contains(recv_base);
+                if is_owned_val {
+                    let tmp = format!("__oxid_arg_{idx}");
+                    bindings.push(format!("let {tmp} = {a};"));
+                    call_args.push(tmp);
+                } else {
+                    call_args.push(a.clone());
+                }
+            }
+            if !bindings.is_empty() {
+                call_args.extend(r_args[1 + num_val_args..].iter().cloned());
+                return Ok(format!(
+                    "{{ {} {}({}) }}",
+                    bindings.join(" "),
+                    target_sig.rust_symbol,
+                    call_args.join(", ")
+                ));
+            }
+        }
+        Ok(format!("{}({})", target_sig.rust_symbol, r_args.join(", ")))
+    }
+
+    fn translate_direct_call_arg(
+        &mut self,
+        arg_node: Cursor<'tu>,
+        i: usize,
+        callee: Cursor<'tu>,
+        target_sig: &OxidizedFuncSig<'tu>,
+        param_ti: &TypeInfo,
+    ) -> Result<String, String> {
+        // An argument the caller did not write is the callee
+        // declaration's default, an expression of its own.
+        let default_arg = (arg_node.kind() == K::UNEXPOSED_EXPR
+            && arg_node.children().is_empty()
+            && arg_node.extent().start_offset == arg_node.extent().end_offset)
+            .then(|| {
+                target_sig.cursor.canonical().arguments().get(i).and_then(|p| {
+                    p.children()
+                        .into_iter()
+                        .filter(|c| {
+                            !matches!(c.kind(), K::TYPE_REF | K::TEMPLATE_REF | K::NAMESPACE_REF)
+                                && !c.kind().is_attribute()
+                        })
+                        .last()
+                })
+            })
+            .flatten();
+        let arg_clean = analyzer::strip_implicit(arg_node);
+        let direct_ref_binding = (default_arg.is_none()
+            && !param_ti.pointee_ty.is_empty()
+            && matches!(param_ti.category, TypeCategory::ConstRef | TypeCategory::MutRef)
+            && arg_clean.kind() == K::DECL_REF_EXPR)
+            .then(|| arg_clean.referenced().and_then(|rc| self.env.get(&rc.usr())))
+            .flatten()
+            .filter(|b| {
+                !b.type_info.pointee_ty.is_empty()
+                    && matches!(
+                        b.type_info.category,
+                        TypeCategory::ConstRef | TypeCategory::MutRef
+                    )
+                    && (b.type_info.nominal_ty == param_ti.nominal_ty
+                        || b.type_info.base_nominals.contains(&param_ti.nominal_ty))
+            })
+            .map(|b| b.rust_name.clone());
+        let r_arg = match (default_arg, direct_ref_binding) {
+            (Some(d), _) => self.translate_expr(d)?,
+            (None, Some(ref_name)) => ref_name,
+            (None, None) => self.translate_expr(arg_node)?,
+        };
+        let mut out_arg = if param_ti.category == TypeCategory::MutRef {
+            let base_arg = r_arg
+                .strip_suffix(".as_ptr()")
+                .or_else(|| r_arg.strip_suffix(".as_const()"))
+                .unwrap_or(&r_arg);
+            if base_arg.ends_with(".into_mut()") {
+                base_arg.to_string()
+            } else if let Some(rb_base) = base_arg.strip_suffix(".reborrow()") {
+                self.wrap_with_same_type_aliases(rb_base, &param_ti.nominal_ty, base_arg.to_string())
+            } else {
+                let already_mut_rval = (self.is_direct_oxidized_call(arg_clean)
+                    && arg_clean
+                        .referenced()
+                        .and_then(|rc| self.sig_by_usr.get(&rc.usr()))
+                        .is_some_and(|tsig| tsig.ret_info.category == TypeCategory::MutRef))
+                    || (base_arg.starts_with("CppMut::<") && base_arg.ends_with("::null()"))
+                    || base_arg.ends_with(".as_mut()")
+                    || (base_arg.contains("::call___oxid_thunk_")
+                        && classify_type(arg_node.ty())
+                            .is_ok_and(|t| t.category == TypeCategory::MutRef));
+                let is_mut_decl_in_ret = (self.eval_ctx.return_expr
+                    || crate::kernel::dealloc_arg_index(&callee.spelling())
+                        .is_some_and(|(idx, _)| idx == i))
+                    && arg_clean.kind() == K::DECL_REF_EXPR
+                    && arg_clean
+                        .referenced()
+                        .and_then(|rc| self.env.get(&rc.usr()))
+                        .is_some_and(|b| b.type_info.category == TypeCategory::MutRef);
+                let is_scoped_or_owned_decl = (arg_clean.kind() == K::DECL_REF_EXPR
+                    && arg_clean
+                        .referenced()
+                        .and_then(|rc| self.env.get(&rc.usr()))
+                        .is_some_and(|b| {
+                            matches!(
+                                b.type_info.category,
+                                TypeCategory::ScopedRecord
+                                    | TypeCategory::Record
+                                    | TypeCategory::RvalueRef
+                            )
+                        }))
+                    || (!base_arg.ends_with(".reborrow()")
+                        && !base_arg.ends_with(".into_mut()")
+                        && classify_type(arg_node.ty()).is_ok_and(|t| {
+                            matches!(
+                                t.category,
+                                TypeCategory::Record
+                                    | TypeCategory::ScopedRecord
+                                    | TypeCategory::RvalueRef
+                            )
+                        }));
+                if already_mut_rval {
+                    base_arg.to_string()
+                } else if is_mut_decl_in_ret {
+                    format!("{base_arg}.into_mut()")
+                } else {
+                    let reborrow_expr = if is_scoped_or_owned_decl {
+                        format!("{base_arg}.as_mut()")
+                    } else {
+                        format!("{base_arg}.reborrow()")
+                    };
+                    self.wrap_with_same_type_aliases(base_arg, &param_ti.nominal_ty, reborrow_expr)
+                }
+            }
+        } else if param_ti.category == TypeCategory::ConstRef {
+            let base_arg = r_arg
+                .strip_suffix(".as_ptr()")
+                .or_else(|| r_arg.strip_suffix(".reborrow()"))
+                .unwrap_or(&r_arg);
+            if base_arg.ends_with(".as_const()")
+                || base_arg.ends_with(".into_const()")
+                || base_arg.ends_with(".as_ref()")
+            {
+                base_arg.to_string()
+            } else {
+                let decl_cat = (arg_clean.kind() == K::DECL_REF_EXPR)
+                    .then(|| arg_clean.referenced())
+                    .flatten()
+                    .and_then(|rc| self.env.get(&rc.usr()))
+                    .map(|b| b.type_info.category);
+                if decl_cat == Some(TypeCategory::MutRef) {
+                    format!("{base_arg}.as_const()")
+                } else if matches!(
+                    decl_cat,
+                    Some(
+                        TypeCategory::ScopedRecord | TypeCategory::Record | TypeCategory::RvalueRef
+                    )
+                ) {
+                    format!("{base_arg}.as_ref()")
+                } else {
+                    r_arg
+                }
+            }
+        } else if param_ti.category == TypeCategory::Ptr {
+            if r_arg.ends_with(".into_ptr()") || r_arg.ends_with(".as_ptr()") {
+                r_arg
+            } else if self.is_direct_oxidized_call(arg_clean)
+                && arg_clean
+                    .referenced()
+                    .and_then(|rc| self.sig_by_usr.get(&rc.usr()))
+                    .is_some_and(|tsig| tsig.ret_info.category == TypeCategory::MutRef)
+            {
+                format!("{r_arg}.into_ptr()")
+            } else if arg_clean.kind() == K::DECL_REF_EXPR
+                && arg_clean
+                    .referenced()
+                    .and_then(|rc| self.env.get(&rc.usr()))
+                    .is_some_and(|b| b.type_info.category == TypeCategory::MutRef)
+            {
+                if self.eval_ctx.return_expr {
+                    format!("{r_arg}.into_ptr()")
+                } else {
+                    format!("{r_arg}.as_ptr()")
+                }
+            } else {
+                r_arg
+            }
+        } else if crate::kernel::is_c_mode()
+            && matches!(
+                param_ti.category,
+                TypeCategory::Int | TypeCategory::Uint | TypeCategory::Float | TypeCategory::Enum
+            )
+        {
+            if let Ok(arg_ti) = classify_type(arg_node.ty()) {
+                if matches!(
+                    arg_ti.category,
+                    TypeCategory::Bool
+                        | TypeCategory::Int
+                        | TypeCategory::Uint
+                        | TypeCategory::Float
+                        | TypeCategory::Enum
+                ) && arg_ti.rust_scalar_ty != param_ti.rust_scalar_ty
+                {
+                    format!("({r_arg} as {})", param_ti.rust_scalar_ty)
+                } else {
+                    r_arg
+                }
+            } else {
+                r_arg
+            }
+        } else {
+            r_arg
+        };
+        if matches!(
+            param_ti.category,
+            TypeCategory::Ptr | TypeCategory::ConstRef | TypeCategory::MutRef
+        ) && !param_ti.nominal_ty.is_empty()
+            && default_arg.is_none()
+        {
+            let arg_nom_bases: Option<(String, BTreeSet<String>, bool)> = if arg_clean.kind()
+                == K::DECL_REF_EXPR
+                && !out_arg.contains("::call___oxid_thunk_")
+            {
+                arg_clean
+                    .referenced()
+                    .and_then(|rc| self.env.get(&rc.usr()))
+                    .map(|b| {
+                        (
+                            b.type_info.nominal_ty.clone(),
+                            b.type_info.base_nominals.clone(),
+                            b.type_info.points_to_code,
+                        )
+                    })
+                    .or_else(|| {
+                        classify_type(arg_node.ty())
+                            .ok()
+                            .map(|t| (t.nominal_ty, t.base_nominals, t.points_to_code))
+                    })
+            } else if arg_clean.kind() == K::CXX_THIS_EXPR {
+                Some((self.sig.this_nominal.clone(), self.sig.this_base_nominals.clone(), false))
+            } else if self.is_direct_oxidized_call(arg_clean) {
+                arg_clean.referenced().and_then(|rc| self.sig_by_usr.get(&rc.usr())).map(|s| {
+                    (
+                        s.ret_info.nominal_ty.clone(),
+                        s.ret_info.base_nominals.clone(),
+                        s.ret_info.points_to_code,
+                    )
+                })
+            } else {
+                classify_type(arg_node.ty())
+                    .ok()
+                    .map(|t| (t.nominal_ty, t.base_nominals, t.points_to_code))
+            };
+            if let Some((arg_nom, arg_bases, pts_code)) = arg_nom_bases {
+                if !arg_nom.is_empty()
+                    && arg_nom != param_ti.nominal_ty
+                    && !out_arg.ends_with(&format!(".upcast::<{}>()", param_ti.nominal_ty))
+                    && (arg_bases.contains(&param_ti.nominal_ty)
+                        || (param_ti.pointee_ty.is_empty()
+                            && ((matches!(
+                                param_ti.category,
+                                TypeCategory::Ptr | TypeCategory::MutRef
+                            ) && param_ti.nominal_ty == "CppType_void"
+                                && (!pts_code || crate::kernel::is_c_mode()))
+                                || (crate::kernel::is_c_mode()
+                                    && matches!(
+                                        param_ti.category,
+                                        TypeCategory::Ptr | TypeCategory::MutRef
+                                    )))))
+                {
+                    self.upcasts.insert((arg_nom, param_ti.nominal_ty.clone()));
+                    out_arg = format!("{out_arg}.upcast::<{}>()", param_ti.nominal_ty);
+                }
+            }
+        }
+        Ok(out_arg)
     }
 
     pub(super) fn is_do_while_zero(&self, stmt: Cursor<'tu>) -> bool {
