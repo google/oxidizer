@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Typed Rust IR for shadow types, statements, functions, FFI boundary
-//! declarations, safe thunk wrappers, and module rendering.
+//! Typed Rust IR for shadow types, expressions, statements, functions, FFI
+//! boundary declarations, safe thunk wrappers, and module rendering.
 
 use std::fmt;
 
@@ -559,6 +559,265 @@ impl FfiModule {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum UnaryOp {
+    Not,
+    Neg,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum RustExpr {
+    Ident(String),
+    BoolLit(bool),
+    Literal(String),
+    NullPtr {
+        is_mut: bool,
+        nominal: String,
+    },
+    Paren(Box<RustExpr>),
+    Unary {
+        op: UnaryOp,
+        expr: Box<RustExpr>,
+    },
+    Binary {
+        lhs: Box<RustExpr>,
+        op: String,
+        rhs: Box<RustExpr>,
+    },
+    Cast {
+        expr: Box<RustExpr>,
+        ty: RustType,
+    },
+    Ref {
+        mutable: bool,
+        expr: Box<RustExpr>,
+    },
+    MethodCall {
+        receiver: Box<RustExpr>,
+        method: String,
+        turbofish: Vec<String>,
+        args: Vec<RustExpr>,
+    },
+    Call {
+        callee: String,
+        turbofish: Vec<String>,
+        args: Vec<RustExpr>,
+    },
+    IfExpr {
+        cond: Box<RustExpr>,
+        then_expr: Box<RustExpr>,
+        else_expr: Box<RustExpr>,
+    },
+    InlineBlock {
+        stmts: Vec<String>,
+        tail: Box<RustExpr>,
+    },
+    BlockExpr {
+        prefix: Vec<RustStmt>,
+        tail: Option<Box<RustExpr>>,
+        base_indent: usize,
+    },
+    Raw(String),
+}
+
+impl RustExpr {
+    pub(super) fn ident(name: impl Into<String>) -> Self {
+        Self::Ident(name.into())
+    }
+
+    pub(super) fn literal(lit: impl Into<String>) -> Self {
+        Self::Literal(lit.into())
+    }
+
+    pub(super) fn null_ptr(is_mut: bool, nominal: impl Into<String>) -> Self {
+        Self::NullPtr { is_mut, nominal: nominal.into() }
+    }
+
+    pub(super) fn paren(self) -> Self {
+        Self::Paren(Box::new(self))
+    }
+
+    pub(super) fn not(self) -> Self {
+        Self::Unary { op: UnaryOp::Not, expr: Box::new(self) }
+    }
+
+    pub(super) fn neg(self) -> Self {
+        Self::Unary { op: UnaryOp::Neg, expr: Box::new(self) }
+    }
+
+    pub(super) fn binary(self, op: impl Into<String>, rhs: RustExpr) -> Self {
+        Self::Binary { lhs: Box::new(self), op: op.into(), rhs: Box::new(rhs) }
+    }
+
+    pub(super) fn cast(self, ty: RustType) -> Self {
+        Self::Cast { expr: Box::new(self), ty }
+    }
+
+    pub(super) fn cast_scalar_paren(
+        self,
+        src_is_bool: bool,
+        dst_cat: TypeCategory,
+        dst_scalar_ty: &str,
+    ) -> Self {
+        if src_is_bool && dst_cat == TypeCategory::Float {
+            self.cast(RustType::scalar("u8"))
+                .cast(RustType::scalar(dst_scalar_ty))
+                .paren()
+        } else {
+            self.cast(RustType::scalar(dst_scalar_ty)).paren()
+        }
+    }
+
+    pub(super) fn ref_mut(self) -> Self {
+        Self::Ref { mutable: true, expr: Box::new(self) }
+    }
+
+    pub(super) fn method(self, name: impl Into<String>) -> Self {
+        Self::MethodCall {
+            receiver: Box::new(self),
+            method: name.into(),
+            turbofish: Vec::new(),
+            args: Vec::new(),
+        }
+    }
+
+    pub(super) fn upcast(self, nominal: impl Into<String>) -> Self {
+        Self::MethodCall {
+            receiver: Box::new(self),
+            method: "upcast".to_string(),
+            turbofish: vec![nominal.into()],
+            args: Vec::new(),
+        }
+    }
+
+    pub(super) fn call(callee: impl Into<String>, args: Vec<RustExpr>) -> Self {
+        Self::Call { callee: callee.into(), turbofish: Vec::new(), args }
+    }
+
+    pub(super) fn call_turbofish(
+        callee: impl Into<String>,
+        turbofish: Vec<String>,
+        args: Vec<RustExpr>,
+    ) -> Self {
+        Self::Call { callee: callee.into(), turbofish, args }
+    }
+
+    pub(super) fn strip_no_arg_method(&self, target: &str) -> Option<&RustExpr> {
+        match self {
+            Self::MethodCall { receiver, method, turbofish, args }
+                if method == target && turbofish.is_empty() && args.is_empty() =>
+            {
+                Some(receiver)
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn ends_with_no_arg_method(&self, target: &str) -> bool {
+        self.strip_no_arg_method(target).is_some()
+    }
+
+    pub(super) fn ends_with_upcast(&self, nominal: &str) -> bool {
+        matches!(
+            self,
+            Self::MethodCall { method, turbofish, args, .. }
+                if method == "upcast"
+                    && args.is_empty()
+                    && turbofish.len() == 1
+                    && turbofish[0] == nominal
+        )
+    }
+
+    pub(super) fn is_mut_null(&self) -> bool {
+        matches!(self, Self::NullPtr { is_mut: true, .. })
+    }
+
+    pub(super) fn leading_ident(&self) -> Option<&str> {
+        match self {
+            Self::Ident(name) => Some(name.as_str()),
+            Self::MethodCall { receiver, .. } => receiver.leading_ident(),
+            _ => None,
+        }
+    }
+
+    pub(super) fn contains_thunk_call(&self) -> bool {
+        match self {
+            Self::Call { callee, args, .. } => {
+                callee.contains("::call___oxid_thunk_")
+                    || args.iter().any(Self::contains_thunk_call)
+            }
+            Self::MethodCall { receiver, args, .. } => {
+                receiver.contains_thunk_call() || args.iter().any(Self::contains_thunk_call)
+            }
+            Self::Paren(e) | Self::Unary { expr: e, .. } | Self::Cast { expr: e, .. }
+            | Self::Ref { expr: e, .. } => e.contains_thunk_call(),
+            Self::Binary { lhs, rhs, .. } => lhs.contains_thunk_call() || rhs.contains_thunk_call(),
+            Self::IfExpr { cond, then_expr, else_expr } => {
+                cond.contains_thunk_call()
+                    || then_expr.contains_thunk_call()
+                    || else_expr.contains_thunk_call()
+            }
+            Self::InlineBlock { stmts, tail } => {
+                stmts.iter().any(|s| s.contains("::call___oxid_thunk_"))
+                    || tail.contains_thunk_call()
+            }
+            Self::BlockExpr { prefix, tail, .. } => {
+                render_stmts(prefix, 0)
+                    .iter()
+                    .any(|l| l.contains("::call___oxid_thunk_"))
+                    || tail.as_deref().is_some_and(Self::contains_thunk_call)
+            }
+            Self::Raw(s) => s.contains("::call___oxid_thunk_"),
+            Self::Ident(_) | Self::BoolLit(_) | Self::Literal(_) | Self::NullPtr { .. } => false,
+        }
+    }
+}
+
+impl fmt::Display for RustExpr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Ident(name) | Self::Literal(name) | Self::Raw(name) => f.write_str(name),
+            Self::BoolLit(true) => f.write_str("true"),
+            Self::BoolLit(false) => f.write_str("false"),
+            Self::NullPtr { is_mut: true, nominal } => write!(f, "CppMut::<{nominal}>::null()"),
+            Self::NullPtr { is_mut: false, nominal } => write!(f, "CppPtr::<{nominal}>::null()"),
+            Self::Paren(inner) => write!(f, "({inner})"),
+            Self::Unary { op: UnaryOp::Not, expr } => write!(f, "!{expr}"),
+            Self::Unary { op: UnaryOp::Neg, expr } => write!(f, "-{expr}"),
+            Self::Binary { lhs, op, rhs } => write!(f, "{lhs} {op} {rhs}"),
+            Self::Cast { expr, ty } => write!(f, "{expr} as {ty}"),
+            Self::Ref { mutable: true, expr } => write!(f, "&mut {expr}"),
+            Self::Ref { mutable: false, expr } => write!(f, "&{expr}"),
+            Self::MethodCall { receiver, method, turbofish, args } => {
+                write!(f, "{receiver}.{method}")?;
+                if !turbofish.is_empty() {
+                    write!(f, "::<{}>", turbofish.join(", "))?;
+                }
+                write!(f, "({})", join_display(args, ", "))
+            }
+            Self::Call { callee, turbofish, args } => {
+                f.write_str(callee)?;
+                if !turbofish.is_empty() {
+                    write!(f, "::<{}>", turbofish.join(", "))?;
+                }
+                write!(f, "({})", join_display(args, ", "))
+            }
+            Self::IfExpr { cond, then_expr, else_expr } => {
+                write!(f, "if {cond} {{ {then_expr} }} else {{ {else_expr} }}")
+            }
+            Self::InlineBlock { stmts, tail } => {
+                write!(f, "{{ {} {tail} }}", stmts.join(" "))
+            }
+            Self::BlockExpr { prefix, tail: None, base_indent } => {
+                f.write_str(&render_stmts(prefix, *base_indent).join("\n"))
+            }
+            Self::BlockExpr { prefix, tail: Some(tail), base_indent } => {
+                f.write_str(&render_block_expr(prefix, &tail.to_string(), *base_indent))
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum LetPattern {
     Ident {
@@ -977,5 +1236,46 @@ mod tests {
             "}"
         );
         assert!(rendered.contains(expected_fn), "unexpected render:\n{rendered}");
+    }
+
+    #[test]
+    fn rust_expr_rendering_and_structural_queries() {
+        let reborrow = RustExpr::ident("__oxid_this").method("reborrow");
+        assert_eq!(reborrow.leading_ident(), Some("__oxid_this"));
+        assert_eq!(
+            reborrow.strip_no_arg_method("reborrow"),
+            Some(&RustExpr::ident("__oxid_this"))
+        );
+
+        let upcast = reborrow.clone().upcast("CppType_Base");
+        assert_eq!(upcast.to_string(), "__oxid_this.reborrow().upcast::<CppType_Base>()");
+        assert!(upcast.ends_with_upcast("CppType_Base"));
+        assert!(!upcast.ends_with_upcast("CppType_Other"));
+        assert_eq!(upcast.leading_ident(), Some("__oxid_this"));
+
+        let aliased = RustExpr::call(
+            "alias_mut",
+            vec![reborrow, RustExpr::ident("other").ref_mut()],
+        );
+        assert_eq!(aliased.to_string(), "alias_mut(__oxid_this.reborrow(), &mut other)");
+        assert_eq!(aliased.leading_ident(), None);
+
+        let null_mut = RustExpr::null_ptr(true, "CppType_Foo");
+        assert!(null_mut.is_mut_null());
+        assert_eq!(null_mut.to_string(), "CppMut::<CppType_Foo>::null()");
+
+        let thunk = RustExpr::call_turbofish(
+            "super::m_ffi::call___oxid_thunk_m_0_0",
+            vec!["'s".to_string()],
+            vec![RustExpr::ident("x").method("as_ptr")],
+        );
+        assert!(thunk.contains_thunk_call());
+        assert_eq!(
+            thunk.to_string(),
+            "super::m_ffi::call___oxid_thunk_m_0_0::<'s>(x.as_ptr())"
+        );
+
+        let cast_f64 = RustExpr::BoolLit(true).cast_scalar_paren(true, TypeCategory::Float, "f64");
+        assert_eq!(cast_f64.to_string(), "(true as u8 as f64)");
     }
 }

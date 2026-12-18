@@ -915,7 +915,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                         }
                     }
                     self.register_type(&ti);
-                    let rust_expr = self.translate_expr(sub_node)?;
+                    let rust_expr = self.translate_expr(sub_node)?.to_string();
                     (ti, rust_expr)
                 } else if let Some(mut ti) = Self::call_ref_return_type_info(sub_node) {
                     // A reference read through a guard temporary is consumed
@@ -935,8 +935,9 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                         .with_local_ref_init(true)
                         .with_lifted_sub(true)
                         .with_guard_local_init(self.eval_ctx.guard_local_init || through_guard);
-                    let rust_expr =
-                        self.with_eval_ctx(next_ctx, |this| this.emit_value_thunk(sub_node, &ti))?;
+                    let rust_expr = self
+                        .with_eval_ctx(next_ctx, |this| this.emit_value_thunk(sub_node, &ti))?
+                        .to_string();
                     (ti, rust_expr)
                 } else {
                     let mut ti = classify_type(sub_node.ty())?;
@@ -948,7 +949,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                         ti.category = TypeCategory::ScopedRecord;
                     }
                     self.register_type(&ti);
-                    let rust_expr = self.translate_expr(sub_node)?;
+                    let rust_expr = self.translate_expr(sub_node)?.to_string();
                     (ti, rust_expr)
                 };
             let sub_usr = format!("__lifted_sub_{idx}");
@@ -1018,7 +1019,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         self.binds_in_progress.insert(sub_node.key());
         let rust_expr_res = self.emit_value_thunk(sub_node, &ti);
         self.binds_in_progress.remove(&sub_node.key());
-        let mut rust_expr = rust_expr_res?;
+        let mut rust_expr = rust_expr_res?.to_string();
         for (h, site) in &consumers {
             let consumer = h.consumer();
             // A storage or operator consumer (`param x`, `field y`,
@@ -1673,11 +1674,13 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
             });
             let idx2 = thunk_params.len();
             if self.sig.this_is_mut {
-                let reborrow_expr = self.wrap_with_same_type_aliases(
-                    "__oxid_this",
-                    &self.sig.this_nominal,
-                    "__oxid_this.reborrow()".to_string(),
-                );
+                let reborrow_expr = self
+                    .wrap_with_same_type_aliases(
+                        "__oxid_this",
+                        &self.sig.this_nominal,
+                        RustExpr::ident("__oxid_this").method("reborrow"),
+                    )
+                    .to_string();
                 thunk_params.push(ThunkParam {
                     extern_rust_ty: RustType::usize_ty(),
                     wrapper_rust_ty: RustType::cpp_mut(
@@ -1740,8 +1743,9 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                 self.wrap_with_same_type_aliases(
                     "__oxid_this",
                     &self.sig.this_nominal,
-                    "__oxid_this.reborrow()".to_string(),
+                    RustExpr::ident("__oxid_this").method("reborrow"),
                 )
+                .to_string()
             };
             thunk_params.push(ThunkParam {
                 extern_rust_ty: RustType::usize_ty(),
@@ -1840,11 +1844,12 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
             }
             TypeCategory::Ptr => {
                 if is_mutated_binding {
-                    let reborrow_expr = format!("{r_arg}.reborrow()");
+                    let reborrow_expr = RustExpr::Raw(r_arg).method("reborrow");
                     (
                         RustType::cpp_mut(Lifetime::Param(idx), ti.nominal_ty.clone()),
                         format!("p{idx}.raw()"),
-                        self.wrap_with_same_type_aliases(&b.rust_name, &ti.nominal_ty, reborrow_expr),
+                        self.wrap_with_same_type_aliases(&b.rust_name, &ti.nominal_ty, reborrow_expr)
+                            .to_string(),
                     )
                 } else if is_invalidated_alias {
                     (
@@ -1873,11 +1878,12 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
             }
             TypeCategory::ConstRef => {
                 if is_mutated_binding {
-                    let reborrow_expr = format!("{r_arg}.reborrow()");
+                    let reborrow_expr = RustExpr::Raw(r_arg).method("reborrow");
                     (
                         RustType::cpp_mut(Lifetime::Param(idx), ti.nominal_ty.clone()),
                         format!("p{idx}.raw()"),
-                        self.wrap_with_same_type_aliases(&b.rust_name, &ti.nominal_ty, reborrow_expr),
+                        self.wrap_with_same_type_aliases(&b.rust_name, &ti.nominal_ty, reborrow_expr)
+                            .to_string(),
                     )
                 } else if is_invalidated_alias {
                     (
@@ -1932,11 +1938,12 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                         format!("{r_arg}.into_mut()"),
                     )
                 } else {
-                    let reborrow_expr = format!("{r_arg}.reborrow()");
+                    let reborrow_expr = RustExpr::Raw(r_arg).method("reborrow");
                     (
                         RustType::cpp_mut(Lifetime::Param(idx), ti.nominal_ty.clone()),
                         format!("p{idx}.raw()"),
-                        self.wrap_with_same_type_aliases(&b.rust_name, &ti.nominal_ty, reborrow_expr),
+                        self.wrap_with_same_type_aliases(&b.rust_name, &ti.nominal_ty, reborrow_expr)
+                            .to_string(),
                     )
                 }
             }
@@ -2147,16 +2154,20 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
     }
 
     /// Prefixes the result checks collected for the thunk just built.
-    pub(super) fn with_result_checks(&mut self, call: String) -> String {
+    pub(super) fn with_result_checks(&mut self, call: RustExpr) -> RustExpr {
         let checks = std::mem::take(&mut self.thunk_result_checks);
         if checks.is_empty() {
             call
         } else {
-            format!("{{ {} {call} }}", checks.join(" "))
+            RustExpr::InlineBlock { stmts: checks, tail: Box::new(call) }
         }
     }
 
-    pub(super) fn emit_value_thunk(&mut self, expr: Cursor<'tu>, ret_ti: &TypeInfo) -> Result<String, String> {
+    pub(super) fn emit_value_thunk(
+        &mut self,
+        expr: Cursor<'tu>,
+        ret_ti: &TypeInfo,
+    ) -> Result<RustExpr, String> {
         // The callees this thunk stands for, by the line of the expression.
         let line = expr.location().line;
         for n in expr.walk() {
@@ -2348,7 +2359,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
 
         // A lifetime no parameter pins would be inferred freely (and could
         // satisfy `'static`); pin it to the function's scope.
-        let turbofish = if is_lt_ret
+        let turbofish: Vec<String> = if is_lt_ret
             && !params_carry_ret_lt
             && !crate::kernel::is_independent_ptr_load(expr)
         {
@@ -2359,26 +2370,25 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                 )
             }) || analyzer::strip_implicit(expr).kind() == K::STRING_LITERAL;
             let ret_pin = if is_process_scoped { "'static" } else { "'s" };
-            let args: Vec<&str> = lts
-                .iter()
-                .map(|lt| if *lt == Lifetime::RET { ret_pin } else { "_" })
-                .collect();
-            format!("::<{}>", args.join(", "))
+            lts.iter()
+                .map(|lt| if *lt == Lifetime::RET { ret_pin } else { "_" }.to_string())
+                .collect()
         } else {
-            String::new()
+            Vec::new()
         };
-        Ok(self.with_result_checks(format!(
-            "super::{}_ffi::call_{thunk_name}{turbofish}({})",
-            self.module_name,
-            caller_p.join(", ")
-        )))
+        let call = RustExpr::call_turbofish(
+            format!("super::{}_ffi::call_{thunk_name}", self.module_name),
+            turbofish,
+            caller_p.into_iter().map(RustExpr::Raw).collect(),
+        );
+        Ok(self.with_result_checks(call))
     }
 
     pub(super) fn emit_record_out_thunk(
         &mut self,
         expr: Cursor<'tu>,
         out_rust_var: &str,
-    ) -> Result<String, String> {
+    ) -> Result<RustExpr, String> {
         let is_borrowed_ret = self.sig.ret_info.is_borrowed_view;
         let next_ctx = if is_borrowed_ret {
             self.eval_ctx.with_return_expr(true)
@@ -2443,11 +2453,11 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
             },
         });
 
-        Ok(self.with_result_checks(format!(
-            "super::{}_ffi::call_{thunk_name}({})",
-            self.module_name,
-            caller_p.join(", ")
-        )))
+        let call = RustExpr::call(
+            format!("super::{}_ffi::call_{thunk_name}", self.module_name),
+            caller_p.into_iter().map(RustExpr::Raw).collect(),
+        );
+        Ok(self.with_result_checks(call))
     }
 
     pub(super) fn emit_local_record_init_thunk(
@@ -2456,7 +2466,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         v_ti: &TypeInfo,
         slot_name: &str,
         is_non_owning_record: bool,
-    ) -> Result<String, String> {
+    ) -> Result<RustExpr, String> {
         let inits = expr_children(decl);
         let init_node = if inits.len() == 1 { inits[0] } else { decl };
         self.emit_record_slot_init_from_expr(init_node, v_ti, slot_name, is_non_owning_record)
@@ -2468,7 +2478,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         v_ti: &TypeInfo,
         slot_name: &str,
         is_non_owning_record: bool,
-    ) -> Result<String, String> {
+    ) -> Result<RustExpr, String> {
         let next_ctx = if is_non_owning_record {
             self.eval_ctx.with_local_ref_init(true)
         } else {
@@ -2549,10 +2559,10 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
             },
         });
 
-        Ok(self.with_result_checks(format!(
-            "super::{}_ffi::call_{thunk_name}({})",
-            self.module_name,
-            caller_p.join(", ")
-        )))
+        let call = RustExpr::call(
+            format!("super::{}_ffi::call_{thunk_name}", self.module_name),
+            caller_p.into_iter().map(RustExpr::Raw).collect(),
+        );
+        Ok(self.with_result_checks(call))
     }
 }

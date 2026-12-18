@@ -1663,3 +1663,32 @@ void post_blink_sv_bad(blink::StringView sv) {
     assert!(audit.contains("\"param:base::ThreadPool::PostTask\""), "audit:\n{audit}");
     assert!(audit.contains("\"unmatched_rules\": ["), "audit:\n{audit}");
 }
+
+#[test]
+fn direct_call_hoists_owned_arg_with_aliased_mut_receiver() {
+    let src = r#"
+struct Counter {
+  int x;
+  int get_and_inc() {
+    x += 1;
+    return x;
+  }
+  void add(int v) { x += v; }
+  void add_mut_call(Counter* other) {
+    const int& r = other->x;
+    (void)r;
+    add(get_and_inc());
+  }
+  void add_post_inc(Counter* other) {
+    const int& r = other->x;
+    (void)r;
+    add(x++);
+  }
+};
+"#;
+    let (fns, rs) = run_oxidizer("alias_mut_hoist", "counter.cc", src, &[], &["-std=c++20"]);
+    let map = by_name(&fns);
+    assert_eq!(map["Counter::add_mut_call"].verdict, "oxidizable", "rs:\n{rs}");
+    assert_eq!(map["Counter::add_post_inc"].verdict, "oxidizable", "rs:\n{rs}");
+    assert!(rs.contains("let __oxid_arg_0 ="), "expected hoisted arg in:\n{rs}");
+}
