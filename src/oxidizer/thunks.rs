@@ -722,6 +722,14 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
     pub(super) fn is_pure_read_projection_callee(callee: Cursor<'tu>) -> bool {
         let cls = analyzer::owning_class(callee);
         let name = callee.spelling();
+        if matches!(name.as_str(), "operator()" | "Run" | "Notify")
+            || analyzer::decl_has_attr(cls, "rust::fn_mut")
+            || analyzer::decl_has_attr(cls, "rust::snapshot_iter")
+            || analyzer::decl_has_attr(cls, "rust::reentrant")
+            || analyzer::decl_has_attr(Some(callee), "rust::reentrant")
+        {
+            return false;
+        }
         if callee.kind() == K::CONSTRUCTOR {
             return analyzer::decl_has_attr(cls, "gsl::Pointer")
                 || analyzer::decl_has_attr(cls, "rust::raw_ptr")

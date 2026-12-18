@@ -102,14 +102,57 @@ pub(super) enum RustType {
     },
 }
 
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn contains_ident_token(text: &str, ident: &str) -> bool {
+    if ident.is_empty() {
+        return false;
+    }
+    let bytes = text.as_bytes();
+    let mut start = 0;
+    while let Some(pos) = text[start..].find(ident) {
+        let abs = start + pos;
+        let end = abs + ident.len();
+        let before_ok = abs == 0
+            || (!is_ident_byte(bytes[abs - 1])
+                && bytes[abs - 1] != b'.'
+                && bytes[abs - 1] != b'\''
+                && !(abs >= 2 && &bytes[abs - 2..abs] == b"::"));
+        let after_ok = (end == bytes.len() || !is_ident_byte(bytes[end]))
+            && !(end + 2 <= bytes.len() && &bytes[end..end + 2] == b"::");
+        if before_ok && after_ok {
+            return true;
+        }
+        start = abs + text[abs..].chars().next().map_or(1, char::len_utf8);
+    }
+    false
+}
+
+fn raw_has_mut_borrow(text: &str) -> bool {
+    text.contains("&mut")
+        || contains_ident_token(text, "alias_mut")
+        || [
+            ".reborrow(",
+            ".as_mut(",
+            ".into_mut(",
+            ".borrow_mut(",
+            ".borrow_exclusive(",
+            ".unverified_rawptr(",
+            ".borrow_slot(",
+        ]
+        .iter()
+        .any(|m| text.contains(m))
+}
+
 fn contains_lifetime_token(text: &str, needle: &str) -> bool {
     let bytes = text.as_bytes();
     let mut start = 0;
     while let Some(pos) = text[start..].find(needle) {
         let abs = start + pos;
         let end = abs + needle.len();
-        let boundary_ok = end == bytes.len()
-            || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+        let boundary_ok = end == bytes.len() || !is_ident_byte(bytes[end]);
         if boundary_ok {
             return true;
         }
@@ -125,8 +168,7 @@ fn replace_lifetime_token(text: &str, from: &str, to: &str) -> String {
     while i < text.len() {
         if text[i..].starts_with(from) {
             let end = i + from.len();
-            let boundary_ok = end == bytes.len()
-                || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+            let boundary_ok = end == bytes.len() || !is_ident_byte(bytes[end]);
             if boundary_ok {
                 out.push_str(to);
                 i = end;
@@ -732,11 +774,137 @@ impl RustExpr {
         matches!(self, Self::NullPtr { is_mut: true, .. })
     }
 
-    pub(super) fn leading_ident(&self) -> Option<&str> {
+    /// Evaluates `bindings` before `tail`. When `check_both_orders` is true
+    /// and 2+ bindings exist, emits both forward and reverse orders under
+    /// `if any_order()` so `rustc` rejects UAFs across unsequenced operands.
+    pub(super) fn eval_bindings(
+        bindings: Vec<(String, RustExpr)>,
+        tail: RustExpr,
+        check_both_orders: bool,
+    ) -> Self {
+        debug_assert!(!bindings.is_empty());
+        let stmts = if !check_both_orders || bindings.len() == 1 {
+            bindings
+                .into_iter()
+                .map(|(name, expr)| format!("let {name} = {expr};"))
+                .collect()
+        } else {
+            let vars: Vec<&str> = bindings.iter().map(|(n, _)| n.as_str()).collect();
+            let tuple = format!("({})", vars.join(", "));
+            let fwd = bindings
+                .iter()
+                .map(|(n, e)| format!("let {n} = {e};"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let rev = bindings
+                .iter()
+                .rev()
+                .map(|(n, e)| format!("let {n} = {e};"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            vec![format!(
+                "let {tuple} = if any_order() {{ {fwd} {tuple} }} else {{ {rev} {tuple} }};"
+            )]
+        };
+        Self::InlineBlock { stmts, tail: Box::new(tail) }
+    }
+
+    pub(super) fn is_borrow_free_value(&self) -> bool {
+        match self {
+            Self::Ident(_) | Self::BoolLit(_) | Self::Literal(_) | Self::NullPtr { .. } => true,
+            Self::Paren(e) | Self::Unary { expr: e, .. } | Self::Cast { expr: e, .. } => {
+                e.is_borrow_free_value()
+            }
+            Self::Binary { lhs, rhs, .. } => {
+                lhs.is_borrow_free_value() && rhs.is_borrow_free_value()
+            }
+            _ => false,
+        }
+    }
+
+    /// Base identifier of a receiver expression, peering through method chains
+    /// and `alias_mut(primary, &mut peer)` wrappers to the primary receiver.
+    pub(super) fn receiver_ident(&self) -> Option<&str> {
         match self {
             Self::Ident(name) => Some(name.as_str()),
-            Self::MethodCall { receiver, .. } => receiver.leading_ident(),
+            Self::MethodCall { receiver, .. } => receiver.receiver_ident(),
+            Self::Call { callee, args, .. } if callee == "alias_mut" => {
+                args.first().and_then(Self::receiver_ident)
+            }
             _ => None,
+        }
+    }
+
+    pub(super) fn references_ident(&self, target: &str) -> bool {
+        if target.is_empty() {
+            return false;
+        }
+        match self {
+            Self::Ident(name) => name == target,
+            Self::BoolLit(_) | Self::Literal(_) | Self::NullPtr { .. } => false,
+            Self::Paren(e)
+            | Self::Unary { expr: e, .. }
+            | Self::Cast { expr: e, .. }
+            | Self::Ref { expr: e, .. } => e.references_ident(target),
+            Self::Binary { lhs, rhs, .. } => {
+                lhs.references_ident(target) || rhs.references_ident(target)
+            }
+            Self::MethodCall { receiver, args, .. } => {
+                receiver.references_ident(target)
+                    || args.iter().any(|a| a.references_ident(target))
+            }
+            Self::Call { callee, args, .. } => {
+                callee == target || args.iter().any(|a| a.references_ident(target))
+            }
+            Self::IfExpr { cond, then_expr, else_expr } => {
+                cond.references_ident(target)
+                    || then_expr.references_ident(target)
+                    || else_expr.references_ident(target)
+            }
+            Self::InlineBlock { stmts, tail } => {
+                stmts.iter().any(|s| contains_ident_token(s, target))
+                    || tail.references_ident(target)
+            }
+            Self::BlockExpr { prefix, tail, .. } => {
+                prefix.iter().any(|s| s.references_ident(target))
+                    || tail.as_deref().is_some_and(|t| t.references_ident(target))
+            }
+            Self::Raw(s) => contains_ident_token(s, target),
+        }
+    }
+
+    pub(super) fn has_mut_borrow(&self) -> bool {
+        match self {
+            Self::Ident(_) | Self::BoolLit(_) | Self::Literal(_) | Self::NullPtr { .. } => false,
+            Self::Ref { mutable: true, .. } | Self::BlockExpr { .. } => true,
+            Self::Ref { mutable: false, expr: e }
+            | Self::Paren(e)
+            | Self::Unary { expr: e, .. }
+            | Self::Cast { expr: e, .. } => e.has_mut_borrow(),
+            Self::Binary { lhs, rhs, .. } => lhs.has_mut_borrow() || rhs.has_mut_borrow(),
+            Self::MethodCall { receiver, method, args, .. } => {
+                matches!(
+                    method.as_str(),
+                    "reborrow"
+                        | "as_mut"
+                        | "into_mut"
+                        | "borrow_mut"
+                        | "borrow_exclusive"
+                        | "unverified_rawptr"
+                        | "borrow_slot"
+                ) || receiver.has_mut_borrow()
+                    || args.iter().any(Self::has_mut_borrow)
+            }
+            Self::Call { callee, args, .. } => {
+                callee == "alias_mut" || args.iter().any(Self::has_mut_borrow)
+            }
+            Self::IfExpr { cond, then_expr, else_expr } => {
+                cond.has_mut_borrow() || then_expr.has_mut_borrow() || else_expr.has_mut_borrow()
+            }
+            Self::InlineBlock { stmts, tail } => {
+                stmts.iter().any(|s| raw_has_mut_borrow(s)) || tail.has_mut_borrow()
+            }
+            Self::Raw(s) => raw_has_mut_borrow(s),
         }
     }
 
@@ -983,6 +1151,39 @@ pub(super) enum RustStmt {
 }
 
 impl RustStmt {
+    pub(super) fn references_ident(&self, target: &str) -> bool {
+        match self {
+            Self::LineMarker(_) | Self::Break { .. } | Self::Continue { .. } | Self::Unreachable => {
+                false
+            }
+            Self::Block(body) | Self::LabeledBlock { body, .. } | Self::Loop { body, .. } => {
+                body.iter().any(|s| s.references_ident(target))
+            }
+            Self::InlineBlock(body) => body
+                .iter()
+                .any(|s| matches!(s, InlineStmt::AssignBool { lhs, .. } if lhs == target)),
+            Self::If { cond, then_body, else_body } => {
+                cond.references_ident(target)
+                    || then_body.iter().any(|s| s.references_ident(target))
+                    || else_body
+                        .as_deref()
+                        .is_some_and(|b| b.iter().any(|s| s.references_ident(target)))
+            }
+            Self::InlineIf { cond, body } => {
+                cond.references_ident(target)
+                    || body
+                        .iter()
+                        .any(|s| matches!(s, InlineStmt::AssignBool { lhs, .. } if lhs == target))
+            }
+            Self::While { cond, body, .. } => {
+                cond.references_ident(target) || body.iter().any(|s| s.references_ident(target))
+            }
+            Self::Let { init, .. } => init.as_ref().is_some_and(|e| e.references_ident(target)),
+            Self::Assign { lhs, rhs, .. } => lhs == target || rhs.references_ident(target),
+            Self::Return(expr) => expr.as_ref().is_some_and(|e| e.references_ident(target)),
+            Self::Assert(expr) | Self::Expr(expr) => expr.references_ident(target),
+        }
+    }
     pub(super) fn assign(
         lhs: impl Into<String>,
         op: impl Into<String>,
@@ -1278,7 +1479,8 @@ mod tests {
     #[test]
     fn rust_expr_rendering_and_structural_queries() {
         let reborrow = RustExpr::ident("__oxid_this").method("reborrow");
-        assert_eq!(reborrow.leading_ident(), Some("__oxid_this"));
+        assert_eq!(reborrow.receiver_ident(), Some("__oxid_this"));
+        assert!(reborrow.has_mut_borrow());
         assert_eq!(
             reborrow.strip_no_arg_method("reborrow"),
             Some(&RustExpr::ident("__oxid_this"))
@@ -1288,17 +1490,30 @@ mod tests {
         assert_eq!(upcast.to_string(), "__oxid_this.reborrow().upcast::<CppType_Base>()");
         assert!(upcast.ends_with_upcast("CppType_Base"));
         assert!(!upcast.ends_with_upcast("CppType_Other"));
-        assert_eq!(upcast.leading_ident(), Some("__oxid_this"));
+        assert_eq!(upcast.receiver_ident(), Some("__oxid_this"));
 
         let aliased = RustExpr::call(
             "alias_mut",
             vec![reborrow, RustExpr::ident("other").ref_mut()],
         );
         assert_eq!(aliased.to_string(), "alias_mut(__oxid_this.reborrow(), &mut other)");
-        assert_eq!(aliased.leading_ident(), None);
+        assert_eq!(aliased.receiver_ident(), Some("__oxid_this"));
+        assert!(aliased.has_mut_borrow());
+
+        let aliased_other_upcast = RustExpr::call(
+            "alias_mut",
+            vec![
+                RustExpr::ident("other").method("reborrow"),
+                RustExpr::ident("__oxid_this").ref_mut(),
+            ],
+        )
+        .upcast("CppType_Base");
+        assert_eq!(aliased_other_upcast.receiver_ident(), Some("other"));
 
         let null_mut = RustExpr::null_ptr(true, "CppType_Foo");
         assert!(null_mut.is_mut_null());
+        assert!(null_mut.is_borrow_free_value());
+        assert!(RustExpr::literal("4i32").cast(RustType::scalar("u64")).paren().is_borrow_free_value());
         assert_eq!(null_mut.to_string(), "CppMut::<CppType_Foo>::null()");
 
         let thunk = RustExpr::call_turbofish(
@@ -1309,6 +1524,7 @@ mod tests {
         assert!(thunk.contains_thunk_call());
         assert!(thunk.contains_no_arg_method("as_ptr"));
         assert!(!thunk.contains_no_arg_method("into_ptr"));
+        assert!(!thunk.has_mut_borrow());
         assert_eq!(
             thunk.to_string(),
             "super::m_ffi::call___oxid_thunk_m_0_0::<'s>(x.as_ptr())"
@@ -1316,5 +1532,49 @@ mod tests {
 
         let cast_f64 = RustExpr::BoolLit(true).cast_scalar_paren(true, TypeCategory::Float, "f64");
         assert_eq!(cast_f64.to_string(), "(true as u8 as f64)");
+
+        assert!(aliased.references_ident("__oxid_this"));
+        assert!(aliased.references_ident("other"));
+        assert!(!aliased.references_ident("reborrow"));
+        assert!(!aliased.references_ident("o"));
+        assert!(RustExpr::Raw("__oxid_this.as_const()".to_string()).references_ident("__oxid_this"));
+        assert!(!RustExpr::Raw("__oxid_this.as_const()".to_string()).has_mut_borrow());
+        assert!(RustExpr::Raw("other.reborrow()".to_string()).has_mut_borrow());
+        assert!(RustExpr::Raw(
+            "{ let mut __oxid_guard_tmp = CppGuardTemporary; __oxid_guard_tmp.borrow_mut() }"
+                .to_string()
+        )
+        .references_ident("__oxid_guard_tmp"));
+        assert!(!RustExpr::Raw("super::a_ffi::call_x(ab.a())".to_string()).references_ident("a"));
+        assert!(!RustExpr::Raw("CppRef<'a, CppType_a>".to_string()).references_ident("a"));
+        assert!(!RustExpr::Raw("a::bar(foo::a())".to_string()).references_ident("a"));
+        assert!(RustExpr::BlockExpr {
+            prefix: vec![RustStmt::Expr(RustExpr::ident("p").method("as_const"))],
+            tail: Some(Box::new(RustExpr::literal("0i32"))),
+            base_indent: 0,
+        }
+        .references_ident("p"));
+
+        let ordered = RustExpr::eval_bindings(
+            vec![
+                ("a".to_string(), RustExpr::ident("x")),
+                ("b".to_string(), RustExpr::ident("y")),
+            ],
+            RustExpr::ident("a").binary("+", RustExpr::ident("b")).paren(),
+            true,
+        );
+        assert_eq!(
+            ordered.to_string(),
+            "{ let (a, b) = if any_order() { let a = x; let b = y; (a, b) } else { let b = y; let a = x; (a, b) }; (a + b) }"
+        );
+        let seq = RustExpr::eval_bindings(
+            vec![
+                ("a".to_string(), RustExpr::ident("x")),
+                ("b".to_string(), RustExpr::ident("y")),
+            ],
+            RustExpr::ident("a").binary("+", RustExpr::ident("b")).paren(),
+            false,
+        );
+        assert_eq!(seq.to_string(), "{ let a = x; let b = y; (a + b) }");
     }
 }

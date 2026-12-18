@@ -1406,7 +1406,26 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                         }
                     }
                 }
-                let combined = r_lhs.binary(op.clone(), r_rhs).paren();
+                let combined = if !matches!(op.as_str(), "<<" | ">>")
+                    && !r_lhs.is_borrow_free_value()
+                    && !r_rhs.is_borrow_free_value()
+                    && (Self::expr_may_mutate(lhs, &r_lhs) || Self::expr_may_mutate(rhs, &r_rhs))
+                    && !r_lhs.references_ident("__oxid_guard_tmp")
+                    && !r_rhs.references_ident("__oxid_guard_tmp")
+                {
+                    RustExpr::eval_bindings(
+                        vec![
+                            ("__oxid_lhs".to_string(), r_lhs),
+                            ("__oxid_rhs".to_string(), r_rhs),
+                        ],
+                        RustExpr::ident("__oxid_lhs")
+                            .binary(op.clone(), RustExpr::ident("__oxid_rhs"))
+                            .paren(),
+                        true,
+                    )
+                } else {
+                    r_lhs.binary(op.clone(), r_rhs).paren()
+                };
                 if matches!(op.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=")
                     && e_ti.category != TypeCategory::Bool
                 {
@@ -1527,6 +1546,9 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
     }
 
     fn translate_direct_oxidized_call(&mut self, node: Cursor<'tu>) -> Result<RustExpr, String> {
+        if let Some(callee_name) = self.weak_resolution_across_call(node) {
+            return Err(format!("reentrancy:weak_resolution_across_call:{callee_name}"));
+        }
         let r = node.referenced().unwrap();
         let target_sig = self.sig_by_usr[&r.usr()].clone();
         let mut r_args: Vec<RustExpr> = Vec::new();
@@ -1535,7 +1557,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                 .direct_oxidized_receiver_expr(node, &target_sig)
                 .ok_or_else(|| "Invalid direct oxidized receiver".to_string())?;
             let recv_raw = recv_opt.ok_or_else(|| "Invalid direct oxidized receiver".to_string())?;
-            let recv_base = recv_raw.leading_ident().unwrap_or("").to_string();
+            let recv_base = recv_raw.receiver_ident().unwrap_or("").to_string();
             if self.eval_ctx.local_ref_init {
                 if recv_base == "__oxid_this" {
                     self.has_aliased_local_ref = true;
@@ -1567,19 +1589,24 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         if target_sig.const_view_result {
             analyzer::note_assumption(format!("const_view_use:{}", target_sig.qname));
         }
+        let mut effective_args: Vec<Cursor<'tu>> = Vec::with_capacity(raw_args.len());
         for (i, (arg_node, (_, param_ti))) in
             raw_args.iter().zip(target_sig.param_infos.iter()).enumerate()
         {
-            r_args.push(self.translate_direct_call_arg(*arg_node, i, r, &target_sig, param_ti)?);
+            let (arg_expr, eff) =
+                self.translate_direct_call_arg(*arg_node, i, r, &target_sig, param_ti)?;
+            r_args.push(arg_expr);
+            effective_args.push(eff);
         }
         // A callee that requires a lock held receives the caller's
         // guard of it, for the call's duration. The guard is of a
         // lock member of `this`; a callee on another object needs
         // that object's lock, which no guard here is.
+        let val_start = usize::from(target_sig.has_this);
         let num_val_args = raw_args.len();
         for lock in &target_sig.locks_required {
             let same_this = !target_sig.has_this
-                || r_args.first().and_then(RustExpr::leading_ident) == Some("__oxid_this");
+                || r_args.first().and_then(RustExpr::receiver_ident) == Some("__oxid_this");
             if !same_this {
                 return Err(format!(
                     "thread_safety:call_requires_lock_of_other_object:{}:{lock}",
@@ -1601,15 +1628,11 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
             analyzer::note_assumption(format!("check:lock_passed({}:{lock})", target_sig.qname));
             r_args.push(RustExpr::ident(guard.to_string()).method("held_section"));
         }
-        if target_sig.has_this && target_sig.this_is_mut && num_val_args > 0 {
-            let recv_rendered = r_args[0].to_string();
-            let recv_base = recv_rendered.split('.').next().unwrap_or("");
-            let mut bindings = Vec::new();
-            let mut call_args = vec![r_args[0].clone()];
-            for (idx, a) in r_args[1..=num_val_args].iter().enumerate() {
+        if num_val_args > 0 {
+            let val_args = &r_args[val_start..val_start + num_val_args];
+            let is_owned_param = |idx: usize| {
                 let param_ti = &target_sig.param_infos[idx].1;
-                let a_rendered = a.to_string();
-                let is_owned_val = !matches!(
+                !matches!(
                     param_ti.category,
                     TypeCategory::MutRef
                         | TypeCategory::ConstRef
@@ -1617,26 +1640,88 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                         | TypeCategory::ScopedRecord
                 ) && param_ti.pointee_ty.is_empty()
                     && !param_ti.is_borrowed_view
-                    && !a_rendered.contains("__oxid_guard_tmp")
-                    && !recv_base.is_empty()
-                    && a_rendered.contains(recv_base);
-                if is_owned_val {
-                    let tmp = format!("__oxid_arg_{idx}");
-                    bindings.push(format!("let {tmp} = {a_rendered};"));
-                    call_args.push(RustExpr::ident(tmp));
-                } else {
-                    call_args.push(a.clone());
+            };
+            let is_hoistable = |idx: usize, a: &RustExpr| {
+                if a.is_borrow_free_value()
+                    || a.references_ident("__oxid_guard_tmp")
+                    || Self::expr_has_guard_temp(effective_args[idx])
+                {
+                    return false;
                 }
-            }
-            if !bindings.is_empty() {
-                call_args.extend(r_args[1 + num_val_args..].iter().cloned());
-                return Ok(RustExpr::InlineBlock {
-                    stmts: bindings,
-                    tail: Box::new(RustExpr::call(target_sig.rust_symbol, call_args)),
-                });
+                is_owned_param(idx)
+                    || !Self::expr_is_pure_read_projection(effective_args[idx], &HashSet::new())
+            };
+            let recv_base = if target_sig.has_this && target_sig.this_is_mut {
+                r_args[0].receiver_ident().unwrap_or("")
+            } else {
+                ""
+            };
+            let hoistable: Vec<(usize, &RustExpr)> = val_args
+                .iter()
+                .enumerate()
+                .filter(|(idx, a)| is_hoistable(*idx, a))
+                .collect();
+            let needs_recv_hoist = !recv_base.is_empty()
+                && hoistable
+                    .iter()
+                    .any(|(idx, a)| is_owned_param(*idx) && a.references_ident(recv_base));
+            let any_mutates = hoistable
+                .iter()
+                .any(|(idx, a)| Self::expr_may_mutate(effective_args[*idx], a));
+            let needs_order_check = hoistable.len() >= 2 && any_mutates;
+            if needs_recv_hoist || needs_order_check {
+                let mut bindings: Vec<(String, RustExpr)> = Vec::new();
+                let mut call_args = r_args[..val_start].to_vec();
+                for (idx, a) in val_args.iter().enumerate() {
+                    if is_hoistable(idx, a) {
+                        let tmp = format!("__oxid_arg_{idx}");
+                        bindings.push((tmp.clone(), a.clone()));
+                        call_args.push(RustExpr::ident(tmp));
+                    } else {
+                        call_args.push(a.clone());
+                    }
+                }
+                if !bindings.is_empty() {
+                    call_args.extend(r_args[val_start + num_val_args..].iter().cloned());
+                    return Ok(RustExpr::eval_bindings(
+                        bindings,
+                        RustExpr::call(target_sig.rust_symbol, call_args),
+                        any_mutates,
+                    ));
+                }
             }
         }
         Ok(RustExpr::call(target_sig.rust_symbol, r_args))
+    }
+
+    fn expr_may_mutate(cpp_expr: Cursor<'tu>, rust_expr: &RustExpr) -> bool {
+        rust_expr.has_mut_borrow()
+            && !Self::expr_is_pure_read_projection(cpp_expr, &HashSet::new())
+    }
+
+    fn expr_has_guard_temp(expr: Cursor<'tu>) -> bool {
+        let is_guard_ty = |t| {
+            analyzer::is_guard_type(t)
+                || analyzer::type_has_attr(t, "rust::lock_guard")
+                || analyzer::type_has_attr(t, "rust::lock_release")
+        };
+        walk_without_lambda_bodies(expr).into_iter().any(|n| {
+            if !is_guard_ty(n.ty()) {
+                return false;
+            }
+            match n.kind() {
+                K::CALL_EXPR
+                | K::CXX_TEMPORARY_OBJECT_EXPR
+                | K::CXX_FUNCTIONAL_CAST_EXPR
+                | K::INIT_LIST_EXPR
+                | K::COMPOUND_LITERAL_EXPR => true,
+                K::UNEXPOSED_EXPR => !is_guard_ty(analyzer::strip_implicit(n).ty()),
+                K::CXX_STATIC_CAST_EXPR | K::CSTYLE_CAST_EXPR => {
+                    expr_children(n).first().is_some_and(|c| !is_guard_ty(c.ty()))
+                }
+                _ => false,
+            }
+        })
     }
 
     fn translate_direct_call_arg(
@@ -1646,7 +1731,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         callee: Cursor<'tu>,
         target_sig: &OxidizedFuncSig<'tu>,
         param_ti: &TypeInfo,
-    ) -> Result<RustExpr, String> {
+    ) -> Result<(RustExpr, Cursor<'tu>), String> {
         // An argument the caller did not write is the callee
         // declaration's default, an expression of its own.
         let default_arg = (arg_node.kind() == K::UNEXPOSED_EXPR
@@ -1892,7 +1977,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                 }
             }
         }
-        Ok(out_arg)
+        Ok((out_arg, default_arg.unwrap_or(arg_node)))
     }
 
     pub(super) fn is_do_while_zero(&self, stmt: Cursor<'tu>) -> bool {

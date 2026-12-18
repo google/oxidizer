@@ -464,6 +464,10 @@ pub fn emit_oxid_runtime_mod() -> String {
     pub fn alias_mut<'a, T, U>(primary: CppMut<'a, T>, _peer: &mut U) -> CppMut<'a, T> {
         primary
     }
+
+    pub fn any_order() -> bool {
+        true
+    }
 }"#
     .to_string()
 }

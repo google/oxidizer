@@ -1667,13 +1667,87 @@ void post_blink_sv_bad(blink::StringView sv) {
 #[test]
 fn direct_call_hoists_owned_arg_with_aliased_mut_receiver() {
     let src = r#"
+#include <algorithm>
+#include <cstdlib>
+#include <functional>
+#include <memory>
+#include <vector>
+
+#define GUARDED_BY(x) __attribute__((guarded_by(x)))
+#define REQUIRES(...) __attribute__((requires_capability(__VA_ARGS__)))
+
+class [[clang::annotate("rust::lock")]] Lock {
+ public:
+  void Acquire();
+  void Release();
+};
+class [[clang::annotate("rust::lock_guard")]] AutoLock {
+ public:
+  struct AlreadyAcquired {};
+  explicit AutoLock(Lock& l);
+  AutoLock(Lock& l, AlreadyAcquired);
+  ~AutoLock();
+ private:
+  Lock& lock_;
+};
+class [[clang::annotate("rust::lock_release")]] AutoUnlock {
+ public:
+  explicit AutoUnlock(Lock& l);
+  ~AutoUnlock();
+ private:
+  Lock& lock_;
+};
+template <typename T>
+class [[clang::annotate("rust::guard")]] Guard {
+ public:
+  T* get() const;
+  ~Guard();
+};
+template <typename T>
+class [[clang::annotate("rust::box")]] Box {
+ public:
+  Guard<T> BorrowMut();
+};
+template <typename T>
+class [[clang::annotate("rust::weak")]] Weak {
+ public:
+  T* get() const;
+};
+
+int sum2(int a, int b) { return a + b; }
+void free_write_rev(int n, int* q) { *q += n; }
+
 struct Counter {
-  int x;
+  Lock lock_;
+  Box<int> box_;
+  Weak<int> weak_;
+  std::vector<int> v;
+  int x = 0;
+  int y = 0;
+  int guarded GUARDED_BY(lock_) = 0;
+
   int get_and_inc() {
     x += 1;
     return x;
   }
-  void add(int v) { x += v; }
+  int get_const() const { return x; }
+  int clear_and_zero() {
+    v.clear();
+    return 0;
+  }
+  int* clear_and_ret_ptr() {
+    v.clear();
+    return &x;
+  }
+  void add(int val) { x += val; }
+  void add2(int a, int b) { x += a + b; }
+  void add_ref(const int& val) { x += val; }
+  void take_int_and_mut_ptr(int a, int* q) { *q += a; x += a; }
+  void take_mut_ptr_and_int(int* q, int a) { *q += a; x += a; }
+  void take_mut_s_ptr_and_int(Counter* peer, int a) { peer->x += a; x += a; }
+  void take_int_and_mut_s_ptr(int a, Counter* peer) { peer->x += a; x += a; }
+  void locked_inc() REQUIRES(lock_) { guarded += 1; }
+
   void add_mut_call(Counter* other) {
     const int& r = other->x;
     (void)r;
@@ -1684,13 +1758,331 @@ struct Counter {
     (void)r;
     add(x++);
   }
+  void add_const_call(Counter* other) {
+    const int& r = other->x;
+    (void)r;
+    add(get_const());
+  }
+  int add_const_call_live_alias_bad(Counter* other) {
+    const int& r = other->x;
+    add(get_const());
+    return r;
+  }
+  void other_add_mut_this_call(Counter* other) {
+    const int& r1 = x;
+    const int& r2 = other->x;
+    (void)r1;
+    (void)r2;
+    other->add(get_and_inc());
+  }
+  void add_ref_arg_bad(Counter* other) {
+    const int& r = x;
+    const int& r2 = other->x;
+    (void)r2;
+    add_ref(r);
+  }
+
+  // Valid multi-arg and mut-pointer-arg calls.
+  void add2_const_calls_ok(Counter* other) {
+    const int& r = other->x;
+    (void)r;
+    add2(get_const(), get_const());
+  }
+  void add2_vec_reads_ok() { add2(v[0], v[1]); }
+  void add2_mut_and_lit_ok() { add2(get_and_inc(), 1); }
+  void add2_post_inc_and_lit_ok() { add2(x++, 1); }
+  void add2_std_math_ok() { add2(std::abs(x), std::min(x, y)); }
+  void add2_stmt_expr_ok() {
+    add2(({ int t = x; if (t > 0) t += 1; t; }), 1);
+  }
+  void add_weak_deref_ok() { add(*weak_.get()); }
+  void valid_ptr_1(int* q) { take_int_and_mut_ptr(x + *q, q); }
+  void valid_ptr_2(int* q) { take_mut_ptr_and_int(q, x + *q); }
+  void valid_ptr_3() { int local = 42; take_int_and_mut_ptr(x + local, &local); }
+  void valid_ptr_4(Counter* other) { take_mut_s_ptr_and_int(other, x + other->x); }
+  void valid_ptr_5(Counter* other) { take_int_and_mut_s_ptr(x + other->x, other); }
+  void valid_vec_data_and_size(std::vector<int>& vec) {
+    take_mut_ptr_and_int(vec.data(), x + static_cast<int>(vec.size()));
+  }
+  void valid_size_and_vec_data(std::vector<int>& vec) {
+    take_int_and_mut_ptr(x + static_cast<int>(vec.size()), vec.data());
+  }
+  void valid_vec_elem_ptr_and_size(std::vector<int>& vec) {
+    take_mut_ptr_and_int(&vec[0], x + static_cast<int>(vec.size()));
+  }
+  void valid_unique_ptr_get_and_deref(std::unique_ptr<int>& up) {
+    take_mut_ptr_and_int(up.get(), x + *up);
+  }
+  void valid_deref_and_unique_ptr_get(std::unique_ptr<int>& up) {
+    take_int_and_mut_ptr(x + *up, up.get());
+  }
+  void valid_named_guard_param(Guard<int>& g) { add(*g.get() + x); }
+  void valid_named_guard_add2(Guard<int>& g) { add2(*g.get() + x, y); }
+  void valid_named_guard_array(Guard<int>* gp) { add(*gp[0].get() + x); }
+  void valid_named_guard_ternary(bool c, Guard<int>& g1, Guard<int>& g2) {
+    add(*(c ? g1 : g2).get() + x);
+  }
+  int valid_this_vec_ref_plus_idx() {
+    const int& r = v[0];
+    return r + v[1];
+  }
+  int valid_param_vec_ref_plus_idx(std::vector<int>& vec) {
+    const int& r = vec[0];
+    return r + vec[1];
+  }
+  int valid_this_vec_ref_plus_at() {
+    const int& r = v[0];
+    return r + v.at(1);
+  }
+  void valid_add2_ref_plus_x_and_vec_idx() {
+    const int& r = v[0];
+    add2(r + x, v[1]);
+  }
+
+  // Unsequenced / indeterminately-sequenced UAFs and guard/weak hazards.
+  void bad_std_fn_ptr_aliased(Counter* other, const std::function<int*()>& fn_ptr) {
+    const int& r = other->v[0];
+    take_int_and_mut_ptr(x + r, fn_ptr());
+  }
+  void bad_noncall_mut_ptr_local_aliased(Counter* other) {
+    const int& r = other->x;
+    (void)r;
+    int local = 1;
+    const int& lr = local;
+    take_int_and_mut_ptr(x + lr, (++local, &local));
+  }
+  void add_uaf_single_plus_bad(Counter* other) {
+    const int& r = other->v[0];
+    add(r + x + other->clear_and_zero());
+  }
+  void add_uaf_single_sum2_bad(Counter* other) {
+    const int& r = other->v[0];
+    add(sum2(r + x, other->clear_and_zero()));
+  }
+  void add2_uaf_nested_plus_bad(Counter* other) {
+    const int& r = other->v[0];
+    add2(r + other->clear_and_zero(), x);
+  }
+  void add2_uaf_other_bad(Counter* other) {
+    const int& r = other->v[0];
+    add2(r + get_const(), clear_and_zero());
+  }
+  void add2_uaf_self_bad(Counter* other) {
+    const int& ro = other->x;
+    (void)ro;
+    const int& r = v[0];
+    add2(r + x, clear_and_zero());
+  }
+  void add2_uaf_unaliased_bad() {
+    const int& r = v[0];
+    add2(r + get_const(), clear_and_zero());
+  }
+  void add2_uaf_other_mut_bad(Counter* other) {
+    const int& r = other->v[0];
+    add2(r + get_const(), other->clear_and_zero());
+  }
+  void take_ptr_mut_call_uaf_bad(Counter* other) {
+    const int& r = other->v[0];
+    take_mut_ptr_and_int(other->clear_and_ret_ptr(), r + get_const());
+  }
+  void guard_temp_multi_aliased_bad(Counter* other) {
+    const int& r = other->x;
+    (void)r;
+    add2(x, *box_.BorrowMut().get());
+  }
+  void weak_temp_multi_uaf_aliased_bad(Counter* other) {
+    const int& r = other->x;
+    (void)r;
+    add2(*weak_.get(), clear_and_zero());
+  }
+
+  // Aliased REQUIRES(lock_) checks.
+  void locked_helper_with_dead_alias(Counter* other) {
+    const int& r = other->x;
+    (void)r;
+    AutoLock g(lock_);
+    locked_inc();
+  }
+  void locked_helper_on_other_bad(Counter* other) {
+    const int& r = x;
+    (void)r;
+    AutoLock g(lock_);
+    other->locked_inc();
+  }
+  int locked_helper_with_live_alias_bad(Counter* other) {
+    const int& r = other->x;
+    AutoLock g(lock_);
+    locked_inc();
+    return r;
+  }
+  void locked_helper_unlocked_aliased_bad(Counter* other) {
+    const int& r = other->x;
+    (void)r;
+    AutoLock g(lock_);
+    {
+      AutoUnlock u(lock_);
+      locked_inc();
+    }
+  }
+  void locked_helper_manual_release_aliased_bad(Counter* other) {
+    const int& r = other->x;
+    (void)r;
+    AutoLock g(lock_);
+    lock_.Release();
+    locked_inc();
+  }
+  void locked_helper_already_acquired_aliased_bad(Counter* other) {
+    const int& r = other->x;
+    (void)r;
+    AutoLock g(lock_, AutoLock::AlreadyAcquired{});
+    locked_inc();
+  }
 };
+
+void free_uaf_single_plus_bad(Counter* p, Counter* q) {
+  const int& r = q->v[0];
+  p->add(r + p->x + q->clear_and_zero());
+}
+
+void valid_free_size_and_vec_data(std::vector<int>& vec) {
+  free_write_rev(static_cast<int>(vec.size()), vec.data());
+}
+
+void valid_free_deref_and_up_get(std::unique_ptr<int>& up) {
+  free_write_rev(*up, up.get());
+}
+
+void no_spurious_hoist_for_substring_match(Counter* a, int ab) {
+  a->add(ab);
+}
 "#;
     let (fns, rs) = run_oxidizer("alias_mut_hoist", "counter.cc", src, &[], &["-std=c++20"]);
     let map = by_name(&fns);
     assert_eq!(map["Counter::add_mut_call"].verdict, "oxidizable", "rs:\n{rs}");
     assert_eq!(map["Counter::add_post_inc"].verdict, "oxidizable", "rs:\n{rs}");
-    assert!(rs.contains("let __oxid_arg_0 ="), "expected hoisted arg in:\n{rs}");
+    assert_eq!(map["Counter::add_const_call"].verdict, "oxidizable", "rs:\n{rs}");
+    assert_eq!(
+        map["Counter::add_const_call_live_alias_bad"].verdict, "non_oxidizable",
+        "rs:\n{rs}"
+    );
+    assert_eq!(map["Counter::other_add_mut_this_call"].verdict, "oxidizable", "rs:\n{rs}");
+    assert_eq!(map["Counter::add_ref_arg_bad"].verdict, "non_oxidizable", "rs:\n{rs}");
+    assert_eq!(map["Counter::add2_const_calls_ok"].verdict, "oxidizable", "rs:\n{rs}");
+    assert_eq!(map["Counter::add2_vec_reads_ok"].verdict, "oxidizable", "rs:\n{rs}");
+    assert_eq!(map["Counter::add2_mut_and_lit_ok"].verdict, "oxidizable", "rs:\n{rs}");
+    assert_eq!(map["Counter::add2_post_inc_and_lit_ok"].verdict, "oxidizable", "rs:\n{rs}");
+    assert_eq!(map["Counter::add2_std_math_ok"].verdict, "oxidizable", "rs:\n{rs}");
+    assert_eq!(map["Counter::add2_stmt_expr_ok"].verdict, "oxidizable", "rs:\n{rs}");
+    assert_eq!(map["Counter::add_weak_deref_ok"].verdict, "oxidizable", "rs:\n{rs}");
+    assert_eq!(map["Counter::valid_ptr_1"].verdict, "oxidizable", "rs:\n{rs}");
+    assert_eq!(map["Counter::valid_ptr_2"].verdict, "oxidizable", "rs:\n{rs}");
+    assert_eq!(map["Counter::valid_ptr_3"].verdict, "oxidizable", "rs:\n{rs}");
+    assert_eq!(map["Counter::valid_ptr_4"].verdict, "oxidizable", "rs:\n{rs}");
+    assert_eq!(map["Counter::valid_ptr_5"].verdict, "oxidizable", "rs:\n{rs}");
+    assert_eq!(map["Counter::valid_vec_data_and_size"].verdict, "oxidizable", "rs:\n{rs}");
+    assert_eq!(map["Counter::valid_size_and_vec_data"].verdict, "oxidizable", "rs:\n{rs}");
+    assert_eq!(map["Counter::valid_vec_elem_ptr_and_size"].verdict, "oxidizable", "rs:\n{rs}");
+    assert_eq!(map["Counter::valid_unique_ptr_get_and_deref"].verdict, "oxidizable", "rs:\n{rs}");
+    assert_eq!(map["Counter::valid_deref_and_unique_ptr_get"].verdict, "oxidizable", "rs:\n{rs}");
+    assert_eq!(map["Counter::valid_named_guard_param"].verdict, "oxidizable", "rs:\n{rs}");
+    assert_eq!(map["Counter::valid_named_guard_add2"].verdict, "oxidizable", "rs:\n{rs}");
+    assert_eq!(map["Counter::valid_named_guard_array"].verdict, "oxidizable", "rs:\n{rs}");
+    assert_eq!(map["Counter::valid_named_guard_ternary"].verdict, "oxidizable", "rs:\n{rs}");
+    assert_eq!(map["Counter::valid_this_vec_ref_plus_idx"].verdict, "oxidizable", "rs:\n{rs}");
+    assert_eq!(map["Counter::valid_param_vec_ref_plus_idx"].verdict, "oxidizable", "rs:\n{rs}");
+    assert_eq!(map["Counter::valid_this_vec_ref_plus_at"].verdict, "oxidizable", "rs:\n{rs}");
+    assert_eq!(
+        map["Counter::valid_add2_ref_plus_x_and_vec_idx"].verdict, "oxidizable",
+        "rs:\n{rs}"
+    );
+    assert_eq!(map["Counter::bad_std_fn_ptr_aliased"].verdict, "non_oxidizable", "rs:\n{rs}");
+    assert_eq!(map["valid_free_size_and_vec_data"].verdict, "oxidizable", "rs:\n{rs}");
+    assert_eq!(map["valid_free_deref_and_up_get"].verdict, "oxidizable", "rs:\n{rs}");
+    assert_eq!(
+        map["Counter::bad_noncall_mut_ptr_local_aliased"].verdict, "non_oxidizable",
+        "rs:\n{rs}"
+    );
+    assert_eq!(map["Counter::add_uaf_single_plus_bad"].verdict, "non_oxidizable", "rs:\n{rs}");
+    assert_eq!(map["Counter::add_uaf_single_sum2_bad"].verdict, "non_oxidizable", "rs:\n{rs}");
+    assert_eq!(map["Counter::add2_uaf_nested_plus_bad"].verdict, "non_oxidizable", "rs:\n{rs}");
+    assert_eq!(map["Counter::add2_uaf_other_bad"].verdict, "non_oxidizable", "rs:\n{rs}");
+    assert_eq!(map["Counter::add2_uaf_self_bad"].verdict, "non_oxidizable", "rs:\n{rs}");
+    assert_eq!(map["Counter::add2_uaf_unaliased_bad"].verdict, "non_oxidizable", "rs:\n{rs}");
+    assert_eq!(map["Counter::add2_uaf_other_mut_bad"].verdict, "non_oxidizable", "rs:\n{rs}");
+    assert_eq!(
+        map["Counter::take_ptr_mut_call_uaf_bad"].verdict, "non_oxidizable",
+        "rs:\n{rs}"
+    );
+    assert_eq!(
+        map["Counter::guard_temp_multi_aliased_bad"].verdict, "non_oxidizable",
+        "rs:\n{rs}"
+    );
+    assert_eq!(
+        map["Counter::weak_temp_multi_uaf_aliased_bad"].verdict, "non_oxidizable",
+        "rs:\n{rs}"
+    );
+    assert_eq!(map["free_uaf_single_plus_bad"].verdict, "non_oxidizable", "rs:\n{rs}");
+    assert_eq!(
+        map["Counter::locked_helper_with_dead_alias"].verdict, "oxidizable",
+        "rs:\n{rs}"
+    );
+    assert_eq!(
+        map["Counter::locked_helper_on_other_bad"].verdict, "non_oxidizable",
+        "rs:\n{rs}"
+    );
+    assert!(
+        map["Counter::locked_helper_on_other_bad"]
+            .verification
+            .contains("call_requires_lock_of_other_object"),
+        "verification: {}",
+        map["Counter::locked_helper_on_other_bad"].verification
+    );
+    assert_eq!(
+        map["Counter::locked_helper_with_live_alias_bad"].verdict, "non_oxidizable",
+        "rs:\n{rs}"
+    );
+    assert_eq!(
+        map["Counter::locked_helper_unlocked_aliased_bad"].verdict, "non_oxidizable",
+        "rs:\n{rs}"
+    );
+    assert!(
+        map["Counter::locked_helper_unlocked_aliased_bad"]
+            .verification
+            .contains("call_without_required_lock"),
+        "verification: {}",
+        map["Counter::locked_helper_unlocked_aliased_bad"].verification
+    );
+    assert_eq!(
+        map["Counter::locked_helper_manual_release_aliased_bad"].verdict, "non_oxidizable",
+        "rs:\n{rs}"
+    );
+    assert!(
+        map["Counter::locked_helper_manual_release_aliased_bad"]
+            .verification
+            .contains("lock_state_not_tracked"),
+        "verification: {}",
+        map["Counter::locked_helper_manual_release_aliased_bad"].verification
+    );
+    assert_eq!(
+        map["Counter::locked_helper_already_acquired_aliased_bad"].verdict, "non_oxidizable",
+        "rs:\n{rs}"
+    );
+    assert!(
+        map["Counter::locked_helper_already_acquired_aliased_bad"]
+            .verification
+            .contains("lock_state_not_tracked"),
+        "verification: {}",
+        map["Counter::locked_helper_already_acquired_aliased_bad"].verification
+    );
+    assert_eq!(map["no_spurious_hoist_for_substring_match"].verdict, "oxidizable", "rs:\n{rs}");
+    let fn_start = rs
+        .find("pub fn __oxidized_counter_no_spurious_hoist_for_substring_match")
+        .expect("missing emitted function");
+    assert!(
+        !rs[fn_start..].contains("__oxid_arg_0"),
+        "spurious arg hoist on substring match:\n{}",
+        &rs[fn_start..]
+    );
 }
 
 #[test]
