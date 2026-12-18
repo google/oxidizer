@@ -155,6 +155,4 @@ class [[clang::annotate("rust::owns_args")]] list;
 #endif
 #endif
 
-#include "oxid_chrome_contracts.h"
-
 #endif  // TOOLS_OXIDIZABLE_OXID_STD_CONTRACTS_H_

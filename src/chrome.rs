@@ -21,20 +21,26 @@ use std::sync::LazyLock;
 use clang_sys::{Cursor, CursorKind as K, Type, TypeKind as TK};
 
 pub fn is_callback_container(first_ns: Option<&str>, name: &str) -> bool {
-    first_ns == Some("base") && name == "circular_deque"
+    crate::config::chrome_rules_enabled()
+        && first_ns == Some("base")
+        && name == "circular_deque"
 }
 
 pub fn is_sync_primitive(last_ns: Option<&str>, name: &str) -> bool {
-    last_ns == Some("absl") && matches!(name, "once_flag" | "Mutex" | "CondVar")
+    crate::config::chrome_rules_enabled()
+        && last_ns == Some("absl")
+        && matches!(name, "once_flag" | "Mutex" | "CondVar")
 }
 
 pub fn is_lock_guard(last_ns: Option<&str>, name: &str) -> bool {
-    last_ns == Some("absl")
+    crate::config::chrome_rules_enabled()
+        && last_ns == Some("absl")
         && matches!(name, "MutexLock" | "ReaderMutexLock" | "WriterMutexLock")
 }
 
 pub fn is_projection_accessor(qn: &str, method_name: &str) -> bool {
-    qn.starts_with("base::")
+    crate::config::chrome_rules_enabled()
+        && qn.starts_with("base::")
         && matches!(
             method_name,
             "get"
@@ -52,13 +58,17 @@ pub fn is_projection_accessor(qn: &str, method_name: &str) -> bool {
 }
 
 pub fn is_jni_stub_name(qname: &str) -> bool {
-    qname.rsplit("::").next().is_some_and(|n| n.starts_with("Java_"))
+    crate::config::chrome_rules_enabled()
+        && qname.rsplit("::").next().is_some_and(|n| n.starts_with("Java_"))
 }
 
 /// Perfetto TrackEvent / DataSource helpers expanded by `TRACE_EVENT*` /
 /// `TRACE_STATE` macros. They invoke their callback argument synchronously on
 /// the calling thread when tracing is enabled and never retain it.
 pub fn is_sync_trace_callback_callee(qname: &str) -> bool {
+    if !crate::config::chrome_rules_enabled() {
+        return false;
+    }
     let Some((prefix, method)) = qname.rsplit_once("::") else {
         return false;
     };
@@ -810,7 +820,7 @@ fn param_contracts(param: Cursor<'_>) -> &'static [&'static str] {
 /// Returns only annotations that belong directly on `decl` (not inherited
 /// from base classes), matching inline `[[clang::annotate(...)]]` semantics.
 pub fn builtin_decl_contracts(decl: Cursor<'_>) -> &'static [&'static str] {
-    if !crate::config::default_contracts_enabled() {
+    if !crate::config::chrome_contracts_enabled() {
         return &[];
     }
     match decl.kind() {
@@ -829,7 +839,7 @@ pub fn builtin_decl_contracts(decl: Cursor<'_>) -> &'static [&'static str] {
 
 /// Out-of-line `EXCLUSIVE_LOCKS_REQUIRED` lock names for core Chromium methods.
 pub fn builtin_locks_required(method: Cursor<'_>) -> &'static [&'static str] {
-    if !crate::config::default_contracts_enabled() {
+    if !crate::config::chrome_contracts_enabled() {
         return &[];
     }
     lookup_static_table(&LOCKS_REQUIRED_INDEX, method)

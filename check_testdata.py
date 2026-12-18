@@ -78,7 +78,7 @@ def compare(path, expected, rebaseline):
   )
 
 
-def run_case(oxidizer, rustc, work_dir, clang_args, source):
+def run_case(oxidizer, rustc, work_dir, profile, clang_args, source):
   case = os.path.basename(source)
   stem = case[: -len('.cc')]
   case_work = os.path.join(work_dir, stem)
@@ -94,6 +94,8 @@ def run_case(oxidizer, rustc, work_dir, clang_args, source):
     os.path.abspath(rustc),
     '--work-dir',
     case_work,
+    '--profile',
+    profile,
     '--emit-rust',
     rust_path,
     '--',
@@ -107,6 +109,7 @@ def main():
   parser.add_argument('--oxidizer', required=True)
   parser.add_argument('--rustc', default=shutil.which('rustc') or 'rustc')
   parser.add_argument('--work-dir', required=True)
+  parser.add_argument('--profile', default='chromium')
   parser.add_argument('--stamp')
   parser.add_argument('--rebaseline', action='store_true')
   parser.add_argument('sources', nargs='+', help='.cc files')
@@ -132,7 +135,7 @@ def main():
     runs = list(
       pool.map(
         lambda s: run_case(
-          args.oxidizer, args.rustc, args.work_dir, clang_args, s
+          args.oxidizer, args.rustc, args.work_dir, args.profile, clang_args, s
         ),
         sources,
       )

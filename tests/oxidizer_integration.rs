@@ -1351,7 +1351,7 @@ void post_jni_leaked_ref_bad(jni_zero::LeakedJavaGlobalRef<jstring> ref) {
         fns
     };
 
-    let fns = run_with(&[], "default");
+    let fns = run_with(&["--profile=chromium"], "chromium");
     let map = by_name(&fns);
     assert_eq!(map["LockOwner::read_locked_ok"].verdict, "oxidizable");
     assert_eq!(map["LockOwner::read_unlocked_bad"].verdict, "non_oxidizable");
@@ -1383,8 +1383,17 @@ void post_jni_leaked_ref_bad(jni_zero::LeakedJavaGlobalRef<jstring> ref) {
     assert_eq!(map["post_jni_leaked_ref_bad"].verdict, "non_oxidizable");
     assert!(map["post_jni_leaked_ref_bad"].diag_codes.iter().any(|c| c == "E0277"));
 
-    // --no-default-contracts disables the built-in out-of-line contracts too.
-    let disabled = run_with(&["--no-default-contracts"], "disabled");
+    // Pure --profile=cpp (the default for C++ TUs) does not enable Chromium contracts.
+    let pure_cpp = run_with(&[], "pure_cpp");
+    let pmap = by_name(&pure_cpp);
+    assert_eq!(pmap["LockOwner::read_unlocked_bad"].verdict, "oxidizable");
+    assert_eq!(
+        pmap["JniHolder::read_local_ref_during_mut_borrow_ok"].verdict,
+        "non_oxidizable"
+    );
+
+    // --no-default-contracts disables the built-in out-of-line contracts under chromium too.
+    let disabled = run_with(&["--profile=chromium", "--no-default-contracts"], "disabled");
     let dmap = by_name(&disabled);
     assert_eq!(dmap["LockOwner::read_unlocked_bad"].verdict, "oxidizable");
     assert_eq!(

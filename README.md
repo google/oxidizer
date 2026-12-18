@@ -50,12 +50,14 @@ LIBCLANG_PATH=/usr/lib/llvm-21/lib cargo build --release
   Chromium toolchain if present, else `rustc` on `PATH`).
 * `--work-dir <dir>`: Optional. Directory for temporary `rustc` verification
   artifacts (defaults to the system temporary directory).
-* `--profile <cpp|c|linux-kernel>`: Optional. Analysis profile. When omitted,
-  inferred from the file extension and clang flags (`-D__KERNEL__` or
+* `--profile <cpp|chromium|c|linux-kernel>`: Optional. Analysis profile. When
+  omitted, inferred from the file extension and clang flags (`-D__KERNEL__` or
   `-D__ANDROID_COMMON_KERNEL__` selects `linux-kernel`; `.c` or `-x c` /
-  `-std=c*` selects plain `c`; everything else selects `cpp`). Plain `c` stays
-  fail-closed on mutable globals and external pointer escapes; Linux kernel
-  domain rules apply only under `linux-kernel`.
+  `-std=c*` selects plain `c`; everything else selects pure `cpp`). Pure `cpp`
+  loads only standard library contracts (`oxid_std_contracts.h`). Chromium
+  domain rules and out-of-line contracts apply only under `chromium`. Plain `c`
+  stays fail-closed on mutable globals and external pointer escapes; Linux
+  kernel domain rules apply only under `linux-kernel`.
 * `--contracts <header>`: Optional, repeatable. Pre-include an additional
   contract header (`-include <header>`).
 * `--no-default-contracts`: Optional. Disable automatic pre-inclusion of

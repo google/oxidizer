@@ -249,7 +249,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() || !args.iter().any(|a| a == "--report") {
         eprintln!(
-            "Usage: oxidizer <source> --report <path> [--emit-rust <path>] [--rustc <path>] [--work-dir <dir>] [--profile <cpp|c|linux-kernel>] [--contracts <header>] [--no-default-contracts] [-- <clang-flags...>]"
+            "Usage: oxidizer <source> --report <path> [--emit-rust <path>] [--rustc <path>] [--work-dir <dir>] [--profile <cpp|chromium|c|linux-kernel>] [--contracts <header>] [--no-default-contracts] [-- <clang-flags...>]"
         );
         return ExitCode::FAILURE;
     }

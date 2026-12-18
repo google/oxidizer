@@ -21,11 +21,14 @@ use std::cell::Cell;
 use std::path::{Path, PathBuf};
 
 /// Target language and domain profile governing translation and verification
-/// rules. Standard C (`C`) stays fail-closed on globals and external escapes;
-/// Linux kernel-specific assumptions apply only under `LinuxKernel`.
+/// rules. Pure C++ (`Cpp`) loads only standard library contracts; Chromium
+/// (`Chromium`) additionally enables Chromium/Blink/Abseil/JNI rules and
+/// out-of-line contracts. Standard C (`C`) stays fail-closed on globals and
+/// external escapes; Linux kernel assumptions apply only under `LinuxKernel`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum AnalysisProfile {
     Cpp,
+    Chromium,
     C,
     LinuxKernel,
 }
@@ -34,10 +37,11 @@ impl AnalysisProfile {
     pub fn parse(s: &str) -> Result<Self, String> {
         match s {
             "cpp" | "c++" => Ok(Self::Cpp),
+            "chromium" | "chrome" => Ok(Self::Chromium),
             "c" => Ok(Self::C),
             "linux-kernel" | "kernel" => Ok(Self::LinuxKernel),
             other => Err(format!(
-                "Unknown --profile `{other}` (expected one of: cpp, c, linux-kernel)"
+                "Unknown --profile `{other}` (expected one of: cpp, chromium, c, linux-kernel)"
             )),
         }
     }
@@ -50,6 +54,10 @@ impl AnalysisProfile {
             return Self::C;
         }
         Self::Cpp
+    }
+
+    pub fn is_chromium(self) -> bool {
+        matches!(self, Self::Chromium)
     }
 
     pub fn is_c_language(self) -> bool {
@@ -161,12 +169,13 @@ impl RunConfig {
         if self.no_default_contracts {
             return out;
         }
-        let header_name = match self.profile {
-            AnalysisProfile::Cpp => Some("oxid_std_contracts.h"),
-            AnalysisProfile::LinuxKernel => Some("oxid_kernel_contracts.h"),
-            AnalysisProfile::C => None,
+        let header_names: &[&str] = match self.profile {
+            AnalysisProfile::Cpp => &["oxid_std_contracts.h"],
+            AnalysisProfile::Chromium => &["oxid_std_contracts.h", "oxid_chrome_contracts.h"],
+            AnalysisProfile::LinuxKernel => &["oxid_kernel_contracts.h"],
+            AnalysisProfile::C => &[],
         };
-        if let Some(name) = header_name {
+        for name in header_names {
             if let Some(found) = find_bundled_header(name) {
                 if !out.iter().any(|p| p == &found) {
                     out.push(found);
@@ -236,9 +245,13 @@ pub fn active_profile() -> AnalysisProfile {
     ACTIVE_CONFIG.with(Cell::get).profile
 }
 
-pub fn default_contracts_enabled() -> bool {
+pub fn chrome_rules_enabled() -> bool {
+    active_profile().is_chromium()
+}
+
+pub fn chrome_contracts_enabled() -> bool {
     let cfg = ACTIVE_CONFIG.with(Cell::get);
-    cfg.profile == AnalysisProfile::Cpp && cfg.default_contracts
+    cfg.profile.is_chromium() && cfg.default_contracts
 }
 
 /// RAII scope guard that restores the previous thread-local `ActiveConfig`
@@ -301,6 +314,15 @@ mod tests {
             hdrs.iter().any(|p| p.ends_with("oxid_std_contracts.h") && p.exists()),
             "expected oxid_std_contracts.h in {hdrs:?}"
         );
+        assert!(
+            !hdrs.iter().any(|p| p.ends_with("oxid_chrome_contracts.h")),
+            "pure cpp profile must not load oxid_chrome_contracts.h: {hdrs:?}"
+        );
+
+        let chrome = RunConfig { profile: AnalysisProfile::Chromium, ..Default::default() };
+        let chdrs = chrome.resolve_contract_headers();
+        assert!(chdrs.iter().any(|p| p.ends_with("oxid_std_contracts.h") && p.exists()));
+        assert!(chdrs.iter().any(|p| p.ends_with("oxid_chrome_contracts.h") && p.exists()));
 
         let kern = RunConfig { profile: AnalysisProfile::LinuxKernel, ..Default::default() };
         let khdrs = kern.resolve_contract_headers();
@@ -316,7 +338,7 @@ mod tests {
     #[test]
     fn config_scope_restores_nested_and_on_unwind() {
         let orig_profile = active_profile();
-        let orig_contracts = default_contracts_enabled();
+        let orig_contracts = chrome_contracts_enabled();
 
         let outer = RunConfig {
             profile: AnalysisProfile::LinuxKernel,
@@ -324,25 +346,38 @@ mod tests {
             ..Default::default()
         };
         let inner = RunConfig {
-            profile: AnalysisProfile::Cpp,
+            profile: AnalysisProfile::Chromium,
             no_default_contracts: false,
             ..Default::default()
         };
         with_run_config(&outer, || {
             assert_eq!(active_profile(), AnalysisProfile::LinuxKernel);
-            assert!(!default_contracts_enabled());
+            assert!(!chrome_rules_enabled());
+            assert!(!chrome_contracts_enabled());
             let panicked = std::panic::catch_unwind(|| {
                 let _guard = enter_run_config(&inner);
-                assert_eq!(active_profile(), AnalysisProfile::Cpp);
-                assert!(default_contracts_enabled());
+                assert_eq!(active_profile(), AnalysisProfile::Chromium);
+                assert!(chrome_rules_enabled());
+                assert!(chrome_contracts_enabled());
                 panic!("simulated unwind");
             });
             assert!(panicked.is_err());
             assert_eq!(active_profile(), AnalysisProfile::LinuxKernel);
-            assert!(!default_contracts_enabled());
+            assert!(!chrome_rules_enabled());
+            assert!(!chrome_contracts_enabled());
         });
 
         assert_eq!(active_profile(), orig_profile);
-        assert_eq!(default_contracts_enabled(), orig_contracts);
+        assert_eq!(chrome_contracts_enabled(), orig_contracts);
+    }
+
+    #[test]
+    fn parse_recognizes_chromium_profile() {
+        assert_eq!(AnalysisProfile::parse("cpp"), Ok(AnalysisProfile::Cpp));
+        assert_eq!(AnalysisProfile::parse("chromium"), Ok(AnalysisProfile::Chromium));
+        assert_eq!(AnalysisProfile::parse("chrome"), Ok(AnalysisProfile::Chromium));
+        assert_eq!(AnalysisProfile::parse("c"), Ok(AnalysisProfile::C));
+        assert_eq!(AnalysisProfile::parse("linux-kernel"), Ok(AnalysisProfile::LinuxKernel));
+        assert!(AnalysisProfile::parse("invalid").is_err());
     }
 }

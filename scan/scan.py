@@ -232,6 +232,7 @@ class Scan:
     self.jobs = args.jobs or os.cpu_count()
     self.timeout = args.timeout
     self.cache_dir = os.path.abspath(args.cache_dir) if args.cache_dir else None
+    self.profile = args.profile
     if args.scope and os.path.exists(args.scope):
       self.rules = read_scope(args.scope)
       self.scope_hash = sha256_file(args.scope)
@@ -313,6 +314,8 @@ class Scan:
       return None
     h = hashlib.sha256()
     h.update(translator_hash.encode())
+    profile = self.entry_profile(entry)
+    h.update((profile or 'auto').encode())
     h.update('\0'.join(entry['flags']).encode())
     h.update(self.resource_dir.encode())
     for path in [entry.get('abs_path') or os.path.join(self.src_root, entry['path'])] + inputs:
@@ -322,6 +325,11 @@ class Scan:
       except FileNotFoundError:
         return None
     return h.hexdigest()
+
+  def entry_profile(self, entry):
+    if self.profile:
+      return self.profile
+    return None if entry['path'].endswith('.c') else 'chromium'
 
   def run_one(self, entry, translator_hash):
     """Returns (report dict, timing dict, cache_hit)."""
@@ -351,6 +359,8 @@ class Scan:
         return report, {'wall_ms': 0}, True
 
     with tempfile.TemporaryDirectory(prefix='oxid-') as work:
+      profile = self.entry_profile(entry)
+      profile_args = ['--profile', profile] if profile else []
       command = (
         [
           self.oxidizer,
@@ -363,8 +373,9 @@ class Scan:
           work,
           '--emit-rust',
           model_path,
-          '--',
         ]
+        + profile_args
+        + ['--']
         + entry['flags']
         + ['-resource-dir', self.resource_dir]
       )
@@ -520,6 +531,10 @@ def main():
   parser.add_argument('--scope')
   parser.add_argument('--jobs', type=int)
   parser.add_argument('--timeout', type=int, default=120, help='seconds per TU')
+  parser.add_argument(
+    '--profile',
+    help='explicit oxidizer profile (defaults to chromium for C++ TUs, inferred for .c)',
+  )
   parser.add_argument('--cache-dir', help='reuse reports of unchanged TUs')
   parser.add_argument(
     '--build',
