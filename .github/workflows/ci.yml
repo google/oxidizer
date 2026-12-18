@@ -24,7 +24,7 @@ permissions:
 
 jobs:
   build-and-test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     env:
       LIBCLANG_PATH: /usr/lib/llvm-21/lib
       RUSTFLAGS: "-D warnings"

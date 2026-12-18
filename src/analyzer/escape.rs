@@ -91,6 +91,12 @@ pub fn is_pointer_like(t: Type<'_>) -> bool {
         || type_has_attr(t, "rust::raw_ptr")
 }
 
+fn is_non_owning_guard_handle(t: Type<'_>) -> bool {
+    type_has_attr(t, "rust::lock_guard")
+        || type_has_attr(t, "rust::lock_release")
+        || type_has_attr(t, "rust::guard")
+}
+
 pub fn strip_ref(t: Type<'_>) -> Type<'_> {
     let ct = t.canonical();
     if matches!(ct.kind(), TK::LVALUEREFERENCE | TK::RVALUEREFERENCE) {
@@ -246,6 +252,14 @@ pub(super) fn arg_pointer_is_retained(
     if decl_has_attr(cls, "gsl::Pointer") || is_std_forwarding_fn(callee) {
         return Err(());
     }
+    if is_non_owning_guard_handle(strip_ref(pointer_ty)) {
+        return Ok(true);
+    }
+    if callee.kind() == K::CONSTRUCTOR
+        && cls.is_some_and(|c| is_non_owning_guard_handle(c.ty()))
+    {
+        return Ok(true);
+    }
     if decl_has_attr(cls, "rust::box") || decl_has_attr(cls, "rust::rc") {
         return Ok(true);
     }
@@ -266,6 +280,126 @@ pub(super) fn arg_pointer_is_retained(
         .into_iter()
         .any(|a| same_pointer_type(a, pointer_ty));
     Ok(in_class_args || in_fn_args)
+}
+
+fn member_base_decl(member_ref: Cursor<'_>) -> Option<Cursor<'_>> {
+    let mut cur = *member_ref.children().first()?;
+    let mut saw_smart_ptr_deref = false;
+    for _ in 0..8 {
+        cur = strip_implicit(cur);
+        match cur.kind() {
+            K::DECL_REF_EXPR => {
+                let base = cur.referenced()?;
+                if saw_smart_ptr_deref && base.ty().canonical().kind() == TK::POINTER {
+                    return None;
+                }
+                return Some(base);
+            }
+            K::UNARY_OPERATOR if matches!(cur.unary_operator_spelling().as_str(), "*" | "&") => {
+                if saw_smart_ptr_deref {
+                    return None;
+                }
+                cur = *cur.children().first()?;
+            }
+            K::CALL_EXPR => {
+                let callee = cur.referenced()?;
+                if !matches!(callee.spelling().as_str(), "operator->" | "operator*" | "get") {
+                    return None;
+                }
+                let recv = call_parts(cur).receiver?;
+                let rt = strip_ref(recv.ty());
+                if !is_pointer_like(rt)
+                    && !type_has_attr(rt, "rust::box")
+                    && !type_has_attr(rt, "rust::rc")
+                    && !type_has_attr(rt, "rust::weak")
+                {
+                    return None;
+                }
+                saw_smart_ptr_deref = true;
+                cur = recv;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Whether `call` is a local scoped `rust::lock_guard` / `rust::lock_release`
+/// variable constructor whose 0th pointer argument directly names an own
+/// `rust::lock` field, a stable-handle `rust::lock` field, or a stack-local
+/// `rust::lock` value, and whose guard local is never referenced after
+/// initialization (so it cannot be returned or moved out).
+fn is_local_scoped_lock_guard_arg<'tu>(
+    fn_cursor: Cursor<'tu>,
+    call: Cursor<'tu>,
+    i: usize,
+    owner: Option<Cursor<'tu>>,
+    parents: &Parents<'tu>,
+) -> bool {
+    if i != 0 {
+        return false;
+    }
+    let Some(callee) = call.referenced() else {
+        return false;
+    };
+    if callee.kind() != K::CONSTRUCTOR {
+        return false;
+    }
+    let cls = owning_class(callee);
+    if !(decl_has_attr(cls, "rust::lock_guard") || decl_has_attr(cls, "rust::lock_release")) {
+        return false;
+    }
+    let Some(var_decl) = strip_up(parents, call).filter(|p| {
+        p.kind() == K::VAR_DECL && p.storage_class() != StorageClass::STATIC && !p.is_thread_local()
+    }) else {
+        return false;
+    };
+    if var_is_referenced_outside_init(fn_cursor, var_decl) {
+        return false;
+    }
+    let Some(&arg0) = call_parts(call).args.first() else {
+        return false;
+    };
+    let mut a = strip_implicit(arg0);
+    if a.kind() == K::UNARY_OPERATOR && a.unary_operator_spelling() == "&" {
+        let ch = a.children();
+        if ch.len() != 1 {
+            return false;
+        }
+        a = strip_implicit(ch[0]);
+    }
+    match a.kind() {
+        K::MEMBER_REF_EXPR => {
+            if !a
+                .referenced()
+                .is_some_and(|f| f.kind() == K::FIELD_DECL && type_has_attr(f.ty(), "rust::lock"))
+            {
+                return false;
+            }
+            if own_field_ref(a, owner).is_some() || a.children().is_empty() {
+                return true;
+            }
+            member_base_decl(a).is_some_and(|base| {
+                !base.is_thread_local()
+                    && !var_is_reassigned(base)
+                    && (base.kind() == K::PARM_DECL
+                        || (base.kind() == K::VAR_DECL
+                            && base.storage_class() != StorageClass::STATIC
+                            && !is_non_owning_type(base.ty())))
+            })
+        }
+        K::DECL_REF_EXPR => a.referenced().is_some_and(|r| {
+            r.kind() == K::VAR_DECL
+                && r.storage_class() != StorageClass::STATIC
+                && !r.is_thread_local()
+                && !matches!(
+                    r.ty().canonical().kind(),
+                    TK::POINTER | TK::LVALUEREFERENCE | TK::RVALUEREFERENCE
+                )
+                && type_has_attr(r.ty(), "rust::lock")
+        }),
+        _ => false,
+    }
 }
 
 /// Whether `init`, a direct child of constructor `ctor`, initializes a field
@@ -429,10 +563,11 @@ pub fn escaping_sources<'tu>(
                     continue;
                 }
                 let t = strip_ref(r.ty());
-                if is_pointer_like(t) {
+                if is_pointer_like(t) || is_non_owning_guard_handle(t) {
                     if (crate::kernel::is_kernel_mode() && !is_func_kind(expr.kind()))
-                        || type_has_attr(t.pointee(), "rust::runtime_owned")
-                        || pointee_lifetime_is_contracted(t, owner_def)
+                        || (is_pointer_like(t)
+                            && (type_has_attr(t.pointee(), "rust::runtime_owned")
+                                || pointee_lifetime_is_contracted(t, owner_def)))
                     {
                         continue;
                     }
@@ -605,9 +740,32 @@ impl<'tu> EscapeCtx<'_, 'tu> {
                                 if !matches!(pk, TK::LVALUEREFERENCE | TK::RVALUEREFERENCE) {
                                     return false;
                                 }
+                                if i == 0
+                                    && callee.is_some_and(|c| {
+                                        c.kind() == K::CONSTRUCTOR
+                                            && owning_class(c)
+                                                .is_some_and(|cls| is_non_owning_guard_handle(cls.ty()))
+                                    })
+                                    && !strip_up(parents, up).is_some_and(|p| {
+                                        p.kind() == K::VAR_DECL
+                                            && p.storage_class() != StorageClass::STATIC
+                                            && !p.is_thread_local()
+                                    })
+                                {
+                                    return true;
+                                }
                                 return callee
                                     .and_then(|c| self.fx.param_escapes.get(&c.usr()))
                                     .is_some_and(|flags| flags.get(i).copied().unwrap_or(true));
+                            }
+                            if is_local_scoped_lock_guard_arg(
+                                self.fn_cursor,
+                                up,
+                                i,
+                                self.owner,
+                                parents,
+                            ) {
+                                return false;
                             }
                             if src == "__this__"
                                 && ((self.refcounted && call_retains_refcounted_this(callee))

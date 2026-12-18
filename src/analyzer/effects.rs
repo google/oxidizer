@@ -42,6 +42,10 @@ pub struct TuEffects {
     /// (`HandOffReport::deps`).
     pub callback_param_deps: HashMap<String, Vec<ContractDep>>,
     pub callback_field_deps: HashMap<String, Vec<ContractDep>>,
+    /// TU-local functions that transitively perform a manual lock transition
+    /// (such as `Lock::Release()` / `Mutex::unlock()`) or construct an
+    /// `AlreadyAcquired` guard.
+    pub manual_lock_fns: HashSet<String>,
 }
 
 /// Annotations of wrapper types that hold their template argument by
@@ -397,7 +401,13 @@ pub(super) fn system_callee_runs_foreign_code(callee: Cursor<'_>, cls: Option<Cu
             return type_decl(cls_ty)
                 .is_none_or(|d| record_layout_carries_code(d, 0, &mut HashSet::new()));
         }
-        let reach = if callee.is_const_method() { CodeReach::Observe } else { CodeReach::Mutate };
+        let reach = if callee.spelling() == "operator()" {
+            CodeReach::Value
+        } else if callee.is_const_method() {
+            CodeReach::Observe
+        } else {
+            CodeReach::Mutate
+        };
         // libclang exposes no template arguments on method cursors, so a
         // method template's callable argument (`std::thread`'s constructor)
         // is read from the instantiated parameter types. The reference is
@@ -480,7 +490,19 @@ pub(super) fn classify_call_inner(
         K::CXX_METHOD | K::CONVERSION_FUNCTION | K::CONSTRUCTOR | K::DESTRUCTOR
     ) && !callee.is_static_method();
 
-    if name == "Run" && decl_has_attr(cls, "rust::fn_mut") {
+    let is_fn_mut_receiver = || {
+        call_parts(call).receiver.is_some_and(|r| {
+            let clean = strip_implicit(r);
+            let mut t = strip_ref(clean.ty()).canonical();
+            if t.kind() == TK::POINTER {
+                t = t.pointee();
+            }
+            type_has_attr(t, "rust::fn_mut")
+        })
+    };
+    if matches!(name.as_str(), "Run" | "operator()")
+        && (decl_has_attr(cls, "rust::fn_mut") || is_fn_mut_receiver())
+    {
         return Some(("callback", qualified));
     }
     if name == "Notify" && decl_has_attr(cls, "rust::snapshot_iter") {
@@ -516,16 +538,17 @@ pub(super) fn classify_call_inner(
         return None;
     }
 
-    if decl_has_attr(cls, "gsl::Pointer")
-        || decl_has_attr(cls, "rust::raw_ptr")
-        || decl_has_attr(cls, "rust::weak")
+    if name != "operator()"
+        && (decl_has_attr(cls, "gsl::Pointer")
+            || decl_has_attr(cls, "rust::raw_ptr")
+            || decl_has_attr(cls, "rust::weak"))
     {
         return None;
     }
     let (contract_class, class_notes) = with_deferred_notes(|| {
         decl_has_attr_matching(cls, crate::attrs::ContractAttr::is_contract_class)
     });
-    if is_instance_method && callee.is_const_method() && contract_class {
+    if is_instance_method && callee.is_const_method() && contract_class && name != "operator()" {
         note_assumptions(class_notes);
         return None;
     }
@@ -681,6 +704,36 @@ pub fn compute_tu_effects<'tu>(funcs: &[AnalyzedFunc<'tu>]) -> TuEffects {
                 .filter(|n| n.kind() == K::CALL_EXPR)
                 .all(|n| classify_call(n, *owner, &fx).is_none());
             if !is_inert && fx.inert_fns.remove(usr) {
+                changed = true;
+            }
+            let does_manual_lock = without_notes(|| {
+                cursor.walk().into_iter().any(|n| {
+                    if n.kind() == K::LAMBDA_EXPR && lambda_has_nontrivial_init_capture(n) {
+                        return owner.is_some_and(|o| !owner_lock_fields(o).is_empty())
+                            || cursor.walk().into_iter().any(|sub| {
+                                let st = strip_ref(sub.ty()).canonical();
+                                type_has_attr(st, "rust::lock")
+                                    || (is_pointer_like(st)
+                                        && type_has_attr(st.pointee(), "rust::lock"))
+                            });
+                    }
+                    matches!(
+                        n.kind(),
+                        K::CALL_EXPR | K::CXX_FUNCTIONAL_CAST_EXPR | K::CXX_TEMPORARY_OBJECT_EXPR
+                    ) && (!manual_lock_transitions(n, *owner, &parents).is_empty()
+                        || is_guard_over_acquired_lock(n)
+                        || n.referenced().is_some_and(|c| {
+                            fx.manual_lock_fns.contains(&c.usr())
+                                || (!fx.local_fns.contains(&c.usr())
+                                    && callee_body_has_manual_lock_transition(
+                                        c,
+                                        &mut HashSet::new(),
+                                        0,
+                                    ))
+                        }))
+                })
+            });
+            if does_manual_lock && fx.manual_lock_fns.insert(usr.clone()) {
                 changed = true;
             }
             let empty_bounded_binds = HashSet::new();

@@ -456,10 +456,13 @@ struct FunctionTranslator<'a, 'tu> {
     /// acquired lock): their holding state is not derivable from scopes, so
     /// every access to a field they guard is refused.
     lock_untracked: HashSet<String>,
+    /// Set when an unresolved manual lock transition or `AlreadyAcquired`
+    /// guard (e.g. via a helper call or ternary) may alias any lock field.
+    all_locks_untracked: bool,
     /// While a `rust::lock_release` local is being initialized: the guard
-    /// local whose critical section it suspends, borrowed exclusively for
+    /// locals whose critical sections it suspends, borrowed exclusively for
     /// the release local's scope.
-    releasing_lock_guard: Option<String>,
+    releasing_lock_guards: Vec<String>,
     /// Lock-guard locals whose protection the expression being lifted
     /// relies on: a pointer, reference or view it yields borrows them, so
     /// it cannot outlive the critical section.
@@ -639,7 +642,8 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
             saw_guard_temporary: false,
             lock_guards: Vec::new(),
             lock_untracked: HashSet::new(),
-            releasing_lock_guard: None,
+            all_locks_untracked: false,
+            releasing_lock_guards: Vec::new(),
             lock_guards_for_result: Vec::new(),
             return_flowing_usrs,
             has_aliased_local_ref: false,
@@ -714,10 +718,14 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         res
     }
 
+    pub(super) fn is_lock_untracked(&self, lock: &str) -> bool {
+        self.all_locks_untracked || self.lock_untracked.contains(lock)
+    }
+
     /// Innermost active guard name for `lock`, or `None` if untracked,
     /// not held, or currently suspended by a `rust::lock_release`.
     pub(super) fn active_lock_guard(&self, lock: &str) -> Option<&str> {
-        if self.lock_untracked.contains(lock) {
+        if self.is_lock_untracked(lock) {
             return None;
         }
         self.lock_guards

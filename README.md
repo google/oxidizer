@@ -53,7 +53,8 @@ LIBCLANG_PATH=/usr/lib/llvm-21/lib cargo build --release
 
 ### CLI Options
 
-* `--report <path>`: Required. Output path for the JSON analysis report.
+* `--report <path>`: Output path for the JSON analysis report (required unless
+  `--audit-chrome-contracts` is used).
 * `--emit-rust <path>`: Optional. Write the generated Rust shadow module.
 * `--rustc <path>`: Optional. Explicit path to `rustc` (defaults to bundled
   Chromium toolchain if present, else `rustc` on `PATH`).

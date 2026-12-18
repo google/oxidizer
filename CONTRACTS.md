@@ -11,7 +11,8 @@ out-of-line contracts are active automatically for their respective profile
 unless `--no-default-contracts` is passed:
 
 * `src/abseil.rs`: Abseil C++ (`absl::Mutex`, `absl::MutexLock`,
-  `absl::WriterMutexLock`, `absl::Notification`, `absl::Status`,
+  `absl::WriterMutexLock`, `absl::ReaderMutexLock`, `absl::ReleasableMutexLock`,
+  `absl::Notification`, `absl::Status`,
   `absl::StatusOr`, `absl::Duration`, `absl::Time`, `absl::InlinedVector`,
   `absl::FixedArray`, hash/btree containers, `absl::Span`, `absl::FunctionRef`,
   `absl::AnyInvocable`), active under both `--profile=cpp` and
@@ -54,7 +55,7 @@ headers to detect upstream signature drift.
 | `[[clang::annotate("rust::atomic")]]` | Class | Atomic primitive (`Send + Sync`, safe in static storage). |
 | `[[clang::annotate("rust::lazy_lock")]]` | Class / template | Thread-safe lazy initialization wrapper (e.g. `base::NoDestructor`); inner type must be `Sync`. |
 | `[[clang::annotate("rust::lock")]]` | Class | Mutex/lock primitive (e.g. `base::Lock`, `base::internal::CheckedLock`, `absl::Mutex`). |
-| `[[clang::annotate("rust::lock_guard")]]` | Class | Scoped exclusive lock acquisition guard (e.g. `base::AutoLock`, `absl::MutexLock`, `absl::WriterMutexLock`). Shared or releasable guards such as `absl::ReaderMutexLock` and `absl::ReleasableMutexLock` are excluded. |
+| `[[clang::annotate("rust::lock_guard")]]` | Class | Scoped exclusive lock acquisition guard (e.g. `base::AutoLock`, `absl::MutexLock`, `absl::WriterMutexLock`). Shared or releasable guards such as `absl::ReaderMutexLock` and `absl::ReleasableMutexLock` are excluded from `rust::lock_guard` and modeled as `rust::guard` instead so they retain their mutex borrow until destruction without authorizing exclusive `GUARDED_BY` writes. |
 | `[[clang::annotate("rust::lock_release")]]` | Class | Scoped lock suspension guard (e.g. `base::AutoUnlock`). |
 | `[[clang::annotate("rust::reentrant")]]` | Class | Reentrant lock (disables non-reentrant aliasing assumptions across external calls). |
 | `GUARDED_BY(mu)` / `ABSL_GUARDED_BY(mu)` / `PT_GUARDED_BY(mu)` | Field | Enforces that `mu` (declared on this class or a base class) is held whenever the field is accessed. |
@@ -71,7 +72,7 @@ headers to detect upstream signature drift.
 | `[[clang::annotate("rust::returns(<bounds>)")]]` | Function | Declares capture bounds promised on the returned callback. |
 | `[[clang::annotate("rust::runs_on_caller")]]` | Parameter | Callback executes synchronously on the calling thread before the call returns. |
 | `[[clang::annotate("rust::runs_on_target_sequence")]]` | Parameter | Callback runs on the receiver's sequence; `Send` is waived only when the receiver is provably the current sequence (`rust::current_sequence`) and never reassigned or mutably aliased. |
-| `[[clang::annotate("rust::current_sequence")]]` | Function | Returns the task runner for the currently executing sequence. |
+| `[[clang::annotate("rust::current_sequence")]]` | Function | Returns a handle bound to the currently executing sequence (such as a current-sequence task runner or a sequence-bound Mojo `Remote` proxy accessor). |
 | `[[clang::annotate("rust::reply_on_origin")]]` | Parameter | Reply callback runs on the origin sequence (`'static`, `Send` waived). |
 | `[[clang::annotate("rust::result_to_origin")]]` | Parameter | Task return value crosses back to the origin sequence (must be `Send`). |
 | `[[clang::annotate("rust::scoped_to_receiver")]]` | Parameter | Callback lifetime is bounded by a local receiver carrying `rust::join_on_drop`. |

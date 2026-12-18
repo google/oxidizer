@@ -337,6 +337,61 @@ const FUNC_CONTRACTS: &[FuncContractRule] = &[
         guard: None,
     },
     FuncContractRule {
+        qname: "mojo::Remote::get",
+        contracts: &["rust::current_sequence"],
+        guard: None,
+    },
+    FuncContractRule {
+        qname: "mojo::Remote::operator->",
+        contracts: &["rust::current_sequence"],
+        guard: None,
+    },
+    FuncContractRule {
+        qname: "mojo::Remote::operator*",
+        contracts: &["rust::current_sequence"],
+        guard: None,
+    },
+    FuncContractRule {
+        qname: "mojo::AssociatedRemote::get",
+        contracts: &["rust::current_sequence"],
+        guard: None,
+    },
+    FuncContractRule {
+        qname: "mojo::AssociatedRemote::operator->",
+        contracts: &["rust::current_sequence"],
+        guard: None,
+    },
+    FuncContractRule {
+        qname: "mojo::AssociatedRemote::operator*",
+        contracts: &["rust::current_sequence"],
+        guard: None,
+    },
+    FuncContractRule {
+        qname: "mojo::RemoteSetImpl::Get",
+        contracts: &["rust::current_sequence"],
+        guard: None,
+    },
+    FuncContractRule {
+        qname: "blink::HeapMojoRemote::get",
+        contracts: &["rust::current_sequence"],
+        guard: None,
+    },
+    FuncContractRule {
+        qname: "blink::HeapMojoRemote::operator->",
+        contracts: &["rust::current_sequence"],
+        guard: None,
+    },
+    FuncContractRule {
+        qname: "blink::HeapMojoAssociatedRemote::get",
+        contracts: &["rust::current_sequence"],
+        guard: None,
+    },
+    FuncContractRule {
+        qname: "blink::HeapMojoAssociatedRemote::operator->",
+        contracts: &["rust::current_sequence"],
+        guard: None,
+    },
+    FuncContractRule {
         qname: "base::SequenceBound::SequenceBound",
         contracts: &["rust::posts_only"],
         guard: Some(is_sequence_bound_posting_ctor),
@@ -803,7 +858,10 @@ fn param_contract_rule(param: Cursor<'_>) -> Option<(Option<&'static str>, &'sta
     }
     let (idx, argc) = param_position(param, parent)?;
     if maybe_mojo_proxy && is_mojo_proxy_response_callback(param, parent, idx, argc) {
-        return Some((None, &["rust::requires('static)"]));
+        return Some((
+            None,
+            &["rust::requires(Send + 'static)", "rust::runs_on_target_sequence"],
+        ));
     }
     let rules = known_rules?;
     let qn = crate::analyzer::canonical_qualified_name(parent);

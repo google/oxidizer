@@ -726,7 +726,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
             match e {
                 IntroducerEntry::Default => {}
                 IntroducerEntry::This => sources.push(CaptureSource::This),
-                IntroducerEntry::Named { by_ref, name } => {
+                IntroducerEntry::Named { by_ref, name, .. } => {
                     let child = consistent.then(|| named_children[next_child]);
                     next_child += 1;
                     let Some(c) = child else {
@@ -1027,7 +1027,14 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                             && !callee.is_const_method()
                             && !matches!(
                                 callee.spelling().as_str(),
-                                "Run" | "Then" | "Reset" | "operator bool" | "is_null" | "IsCancelled" | "MaybeValid"
+                                "Run"
+                                    | "operator()"
+                                    | "Then"
+                                    | "Reset"
+                                    | "operator bool"
+                                    | "is_null"
+                                    | "IsCancelled"
+                                    | "MaybeValid"
                             )
                         {
                             return Self::unknown_local_callback(var, &format!("mutated_by_{}", callee.spelling()));

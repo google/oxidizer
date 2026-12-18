@@ -29,7 +29,7 @@ fn is_top_level_absl(namespaces: &[String]) -> bool {
 pub fn is_sync_primitive(namespaces: &[String], name: &str) -> bool {
     crate::config::cpp_default_contracts_enabled()
         && is_top_level_absl(namespaces)
-        && matches!(name, "once_flag" | "Mutex" | "CondVar" | "Notification")
+        && matches!(name, "once_flag" | "Mutex" | "CondVar")
 }
 
 pub fn is_lock_guard(namespaces: &[String], name: &str) -> bool {
@@ -48,13 +48,16 @@ fn trailing_ident(qname: &'static str) -> &'static str {
 /// Out-of-line contracts for upstream Abseil types.
 ///
 /// `absl::ReaderMutexLock` (shared lock) and `absl::ReleasableMutexLock`
-/// (supports early `.Release()`) are intentionally excluded from
-/// `rust::lock_guard`, which authorizes exclusive writes to `GUARDED_BY`
-/// members for the full lexical scope of the guard.
+/// (supports early `.Release()`) are excluded from `rust::lock_guard`
+/// (which authorizes exclusive writes to `GUARDED_BY` members for the full
+/// lexical scope of the guard), and instead carry `rust::guard` so they are
+/// modeled as non-owning RAII borrows of their mutex.
 const TYPE_CONTRACTS: &[(&str, &[&str])] = &[
     ("absl::Mutex", &["rust::send", "rust::sync", "rust::lock"]),
     ("absl::MutexLock", &["rust::lock_guard"]),
     ("absl::WriterMutexLock", &["rust::lock_guard"]),
+    ("absl::ReaderMutexLock", &["rust::guard"]),
+    ("absl::ReleasableMutexLock", &["rust::guard"]),
     ("absl::Notification", &["rust::send", "rust::sync"]),
     ("absl::Duration", &["rust::send", "rust::sync"]),
     ("absl::Time", &["rust::send", "rust::sync"]),
@@ -142,14 +145,21 @@ mod tests {
             let bucket = TYPE_CONTRACTS_INDEX.get(sp).expect("missing spelling bucket");
             assert!(bucket.iter().any(|(q, _)| *q == qname));
         }
-        assert!(
-            !seen.contains("absl::ReaderMutexLock"),
-            "ReaderMutexLock must not be marked rust::lock_guard"
-        );
-        assert!(
-            !seen.contains("absl::ReleasableMutexLock"),
-            "ReleasableMutexLock must not be marked rust::lock_guard"
-        );
+        for name in ["absl::ReaderMutexLock", "absl::ReleasableMutexLock"] {
+            let contracts = TYPE_CONTRACTS
+                .iter()
+                .find(|&&(q, _)| q == name)
+                .map(|&(_, c)| c)
+                .expect("expected guard entry");
+            assert!(
+                !contracts.contains(&"rust::lock_guard"),
+                "{name} must not be marked rust::lock_guard"
+            );
+            assert!(
+                contracts.contains(&"rust::guard"),
+                "{name} must be marked rust::guard"
+            );
+        }
     }
 
     #[test]
@@ -163,7 +173,7 @@ mod tests {
             &RunConfig { profile: AnalysisProfile::Cpp, ..Default::default() },
             || {
                 assert!(is_sync_primitive(&absl_ns, "Mutex"));
-                assert!(is_sync_primitive(&absl_ns, "Notification"));
+                assert!(!is_sync_primitive(&absl_ns, "Notification"));
                 assert!(!is_sync_primitive(&nested_ns, "Mutex"));
                 assert!(is_lock_guard(&absl_ns, "MutexLock"));
                 assert!(is_lock_guard(&absl_ns, "ReaderMutexLock"));

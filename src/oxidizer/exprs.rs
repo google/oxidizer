@@ -20,6 +20,9 @@ use super::*;
 
 impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
     pub(super) fn const_cast_strips_const(&self, node: Cursor<'tu>, sub: Cursor<'tu>) -> bool {
+        if matches!(node.kind(), K::CSTYLE_CAST_EXPR | K::CXX_FUNCTIONAL_CAST_EXPR) {
+            return analyzer::cstyle_cast_strips_const(node);
+        }
         let mut s = analyzer::strip_ref(sub.ty());
         let mut d = analyzer::strip_ref(node.ty());
         let casts_to_ref = self
@@ -681,7 +684,11 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         let e_ti = classify_type(node.ty())?;
         self.register_type(&e_ti);
 
-        if k == K::CXX_CONST_CAST_EXPR {
+        if k == K::CXX_CONST_CAST_EXPR
+            || (!crate::kernel::is_c_mode()
+                && matches!(k, K::CSTYLE_CAST_EXPR | K::CXX_FUNCTIONAL_CAST_EXPR)
+                && analyzer::cstyle_cast_strips_const(node))
+        {
             return self.emit_value_thunk(node, &e_ti);
         }
 
@@ -1613,7 +1620,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                     target_sig.qname
                 ));
             }
-            if self.lock_untracked.contains(lock) {
+            if self.is_lock_untracked(lock) {
                 return Err(format!(
                     "thread_safety:lock_state_not_tracked:{}:{lock}",
                     target_sig.qname

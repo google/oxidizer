@@ -98,8 +98,19 @@ def main():
       cmd = entry.get('arguments') if 'arguments' in entry else entry['command']
       flags = scan_lib.split_command(cmd, f_raw) + ['-resource-dir', rdir] + extra_clang
       tasks.append((src, cwd, flags))
-  for src in args.sources:
-    tasks.append((os.path.abspath(src), os.getcwd(), extra_clang))
+  if args.sources:
+    src_root = os.path.abspath(args.src_root) if args.src_root else scan_lib.SRC
+    has_rdir = any(
+      f == '-resource-dir' or f.startswith('-resource-dir=')
+      for f in extra_clang
+    )
+    pos_flags = (
+      extra_clang
+      if has_rdir
+      else ['-resource-dir', scan_lib.resource_dir(src_root)] + extra_clang
+    )
+    for src in args.sources:
+      tasks.append((os.path.abspath(src), os.getcwd(), pos_flags))
 
   if not tasks:
     parser.error('Provide --build-dir, --compdb, or at least one source file')

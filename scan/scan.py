@@ -59,22 +59,25 @@ def is_chromium_checkout(src_root):
 
 
 def default_oxidizer():
-  candidates = []
   cargo_target = os.environ.get('CARGO_TARGET_DIR')
   if cargo_target:
-    candidates.append(os.path.join(cargo_target, 'release', 'oxidizer'))
-    candidates.append(os.path.join(cargo_target, 'debug', 'oxidizer'))
-  candidates.extend([
-    os.path.join(_REPO_ROOT, 'target', 'release', 'oxidizer'),
-    os.path.join(_REPO_ROOT, 'target', 'debug', 'oxidizer'),
-  ])
-  on_path = shutil.which('oxidizer')
-  if on_path:
-    candidates.append(on_path)
+    abs_target = os.path.abspath(cargo_target)
+    candidates = [
+      os.path.join(abs_target, 'release', 'oxidizer'),
+      os.path.join(abs_target, 'debug', 'oxidizer'),
+    ]
+  else:
+    candidates = [
+      os.path.join(_REPO_ROOT, 'target', 'release', 'oxidizer'),
+      os.path.join(_REPO_ROOT, 'target', 'debug', 'oxidizer'),
+    ]
+    on_path = shutil.which('oxidizer')
+    if on_path:
+      candidates.append(os.path.abspath(on_path))
   for cand in candidates:
     if os.path.exists(cand):
-      return cand
-  return candidates[0]
+      return os.path.abspath(cand)
+  return os.path.abspath(candidates[0])
 
 
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -147,8 +150,8 @@ def compile_database(build_dir, compdb_path=None, src_root=SRC):
 
 def src_relative(base_dir, file_in_command, src_root=SRC):
   """`../../components/x.cc` as seen from the build directory, as `components/x.cc`."""
-  absolute = os.path.normpath(os.path.join(base_dir, file_in_command))
-  return os.path.relpath(absolute, src_root)
+  absolute = os.path.realpath(os.path.join(base_dir, file_in_command))
+  return os.path.relpath(absolute, os.path.realpath(src_root))
 
 
 def split_command(command, file_in_command=''):
@@ -190,10 +193,16 @@ def recorded_deps(build_dir, outputs, src_root=SRC):
     [ninja, '-C', build_dir, '-t', 'deps'],
     ['siso', 'query', 'deps', '-C', build_dir],
   ):
+    if not (os.path.exists(command[0]) or shutil.which(command[0])):
+      continue
     for i in range(0, len(outputs), 500):
-      proc = subprocess.run(
-        command + outputs[i : i + 500], capture_output=True, text=True
-      )
+      try:
+        proc = subprocess.run(
+          command + outputs[i : i + 500], capture_output=True, text=True
+        )
+      except FileNotFoundError:
+        text = ''
+        break
       if i == 0 and ('deps not found' in proc.stdout or not proc.stdout.strip()):
         text = ''
         break
@@ -230,12 +239,12 @@ def resource_dir(src_root=SRC):
     if lc_dirs:
       return sorted(lc_dirs)[-1]
   for clang_bin in (
-    'clang',
     'clang-21',
+    '/usr/lib/llvm-21/bin/clang',
+    'clang',
     'clang-20',
     'clang-19',
     'clang-18',
-    '/usr/lib/llvm-21/bin/clang',
   ):
     resolved = shutil.which(clang_bin) if not os.path.isabs(clang_bin) else clang_bin
     if resolved and os.path.exists(resolved):
@@ -259,7 +268,7 @@ class Scan:
       self.build_dir = os.path.dirname(self.compdb_path)
     else:
       sys.exit('Provide --build-dir or --compdb')
-    self.src_root = os.path.abspath(args.src_root) if args.src_root else SRC
+    self.src_root = os.path.realpath(args.src_root) if args.src_root else os.path.realpath(SRC)
     self.is_chromium = is_chromium_checkout(self.src_root)
     self.out = os.path.abspath(args.out)
     self.jobs = args.jobs or os.cpu_count()
@@ -298,7 +307,10 @@ class Scan:
       return
     if self.explicit_oxidizer:
       sys.exit(f'{self.oxidizer} does not exist')
-    subprocess.check_call(['cargo', 'build', '--release'], cwd=_REPO_ROOT)
+    env = os.environ.copy()
+    if env.get('CARGO_TARGET_DIR'):
+      env['CARGO_TARGET_DIR'] = os.path.abspath(env['CARGO_TARGET_DIR'])
+    subprocess.check_call(['cargo', 'build', '--release'], cwd=_REPO_ROOT, env=env)
     self.oxidizer = default_oxidizer()
 
   def select(self, db):
@@ -307,7 +319,7 @@ class Scan:
       f_raw = e['file']
       if f_raw.endswith(('.S', '.s', '.mod.c')):
         continue
-      entry_dir = e.get('directory', self.build_dir)
+      entry_dir = e.get('directory') or self.build_dir
       rel = src_relative(entry_dir, f_raw, self.src_root)
       if rel == '..' or rel.startswith('..' + os.sep):
         continue
@@ -316,7 +328,7 @@ class Scan:
       cmd = e.get('arguments') if 'arguments' in e else e['command']
       cand = {
         'path': rel,
-        'abs_path': os.path.normpath(os.path.join(entry_dir, f_raw)),
+        'abs_path': os.path.realpath(os.path.join(entry_dir, f_raw)),
         'directory': entry_dir,
         'output': e.get('output', rel + '.o'),
         'flags': split_command(cmd, f_raw),
@@ -394,9 +406,8 @@ class Scan:
       if os.path.exists(cached + '.json'):
         with open(cached + '.json', encoding='utf-8') as f:
           report = json.load(f)
-        if not os.path.exists(report_path):
-          shutil.copyfile(cached + '.json', report_path)
-        if os.path.exists(cached + '.rs') and not os.path.exists(model_path):
+        shutil.copyfile(cached + '.json', report_path)
+        if os.path.exists(cached + '.rs'):
           shutil.copyfile(cached + '.rs', model_path)
         return report, {'wall_ms': 0}, True
 

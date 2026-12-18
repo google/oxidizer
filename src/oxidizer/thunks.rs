@@ -524,7 +524,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
             return Err(format!("thread_safety:guarded_field_without_lock:{fname}"));
         };
         let lock_key = format!("{base_usr}::{lock}");
-        if self.lock_untracked.contains(&lock) || self.lock_untracked.contains(&lock_key) {
+        if self.is_lock_untracked(&lock) || self.is_lock_untracked(&lock_key) {
             return Err(format!("thread_safety:lock_state_not_tracked:{fname}"));
         }
         let Some(guard) = self.active_lock_guard(&lock_key).map(str::to_string) else {
@@ -537,50 +537,163 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         Ok(())
     }
 
-    /// The `rust::lock` field named in `expr` (a guard or release local's
-    /// initializer, or a constructor call): the bare field name on `this`,
-    /// or `<base_usr>::<field>` on a tracked local or parameter.
-    pub(super) fn lock_field_named_by(&self, expr: Cursor<'tu>) -> Option<String> {
-        expr.walk().into_iter().find_map(|n| {
-            if n.kind() != K::MEMBER_REF_EXPR {
-                return None;
-            }
-            if let Some(f) = analyzer::own_field_ref(n, self.sig.owner)
-                .or_else(|| {
-                    n.referenced()
-                        .filter(|r| r.kind() == K::FIELD_DECL && n.children().is_empty())
-                })
-                .filter(|f| analyzer::type_has_attr(f.ty(), "rust::lock"))
-            {
-                return Some(f.spelling());
-            }
-            let f = n
-                .referenced()
-                .filter(|r| r.kind() == K::FIELD_DECL && analyzer::type_has_attr(r.ty(), "rust::lock"))?;
-            let base_usr = self.tracked_member_base_usr(n)?;
-            Some(format!("{base_usr}::{}", f.spelling()))
-        })
+    fn lock_field_from_member_ref(&self, cur: Cursor<'tu>) -> Option<String> {
+        if cur.kind() != K::MEMBER_REF_EXPR {
+            return None;
+        }
+        if let Some(f) = analyzer::own_field_ref(cur, self.sig.owner)
+            .or_else(|| {
+                cur.referenced()
+                    .filter(|r| r.kind() == K::FIELD_DECL && cur.children().is_empty())
+            })
+            .filter(|f| analyzer::type_has_attr(f.ty(), "rust::lock"))
+        {
+            return Some(f.spelling());
+        }
+        let f = cur.referenced().filter(|r| {
+            r.kind() == K::FIELD_DECL && analyzer::type_has_attr(r.ty(), "rust::lock")
+        })?;
+        let base_usr = self.tracked_member_base_usr(cur)?;
+        Some(format!("{base_usr}::{}", f.spelling()))
     }
 
-    /// A `rust::lock_guard` constructed over a lock the caller says it
-    /// already holds (`AutoLock(lock, AlreadyAcquired)`): a tag type nested
-    /// in the guard class as a second argument. The guard then asserts
-    /// rather than acquires, and the holding is a precondition this
-    /// function does not establish.
-    pub(super) fn is_guard_over_acquired_lock(call: Cursor<'tu>) -> bool {
-        let Some(ctor) = call.referenced() else {
+    fn lock_field_member_ref_named_by(&self, expr: Cursor<'tu>) -> Option<(String, Cursor<'tu>)> {
+        let mut cur = if expr.kind() == K::VAR_DECL {
+            let inits = expr_children(expr);
+            if inits.len() != 1 {
+                return None;
+            }
+            inits[0]
+        } else {
+            expr
+        };
+        for _ in 0..8 {
+            cur = analyzer::strip_implicit(cur);
+            match cur.kind() {
+                K::CALL_EXPR | K::CXX_FUNCTIONAL_CAST_EXPR | K::CXX_TEMPORARY_OBJECT_EXPR => {
+                    let is_guard_ctor = cur.referenced().is_some_and(|r| {
+                        r.kind() == K::CONSTRUCTOR
+                            && analyzer::owning_class(r).is_some_and(|cls| {
+                                analyzer::decl_has_attr(Some(cls), "rust::lock_guard")
+                                    || analyzer::decl_has_attr(Some(cls), "rust::lock_release")
+                            })
+                    });
+                    if !is_guard_ctor {
+                        return None;
+                    }
+                    let args = analyzer::call_args(cur);
+                    cur = *args.first()?;
+                }
+                K::INIT_LIST_EXPR => {
+                    if !(analyzer::type_has_attr(cur.ty(), "rust::lock_guard")
+                        || analyzer::type_has_attr(cur.ty(), "rust::lock_release"))
+                    {
+                        return None;
+                    }
+                    let elems = expr_children(cur);
+                    cur = *elems.first()?;
+                }
+                K::UNARY_OPERATOR
+                    if matches!(cur.unary_operator_spelling().as_str(), "&" | "*") =>
+                {
+                    let ch = expr_children(cur);
+                    if ch.len() != 1 {
+                        return None;
+                    }
+                    cur = ch[0];
+                }
+                K::CXX_STATIC_CAST_EXPR | K::CXX_CONST_CAST_EXPR | K::CSTYLE_CAST_EXPR => {
+                    let ch = expr_children(cur);
+                    if ch.len() != 1 {
+                        return None;
+                    }
+                    cur = ch[0];
+                }
+                K::MEMBER_REF_EXPR => {
+                    return self.lock_field_from_member_ref(cur).map(|k| (k, cur));
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// The `rust::lock` field unconditionally passed as the first argument of a
+    /// guard/release constructor (or its `VAR_DECL` initializer). Does not
+    /// descend into ternary/comma expressions or later constructor arguments
+    /// (such as `absl::Condition`).
+    pub(super) fn lock_field_named_by(&self, expr: Cursor<'tu>) -> Option<String> {
+        self.lock_field_member_ref_named_by(expr).map(|(k, _)| k)
+    }
+
+    /// Whether the object owning the `rust::lock` field locked by `expr`
+    /// cannot be reset, moved, or reassigned during the guard's lifetime.
+    pub(super) fn lock_guard_base_is_stable(&self, expr: Cursor<'tu>) -> bool {
+        let Some((lock, mref)) = self.lock_field_member_ref_named_by(expr) else {
             return false;
         };
-        let cls = analyzer::owning_class(ctor);
-        if ctor.kind() != K::CONSTRUCTOR || !analyzer::decl_has_attr(cls, "rust::lock_guard") {
-            return false;
+        if !lock.contains("::") {
+            return true;
         }
-        analyzer::call_args(call).into_iter().skip(1).any(|a| {
-            analyzer::type_decl(analyzer::strip_ref(a.ty()).canonical())
-                .and_then(|d| d.semantic_parent())
-                .zip(cls)
-                .is_some_and(|(p, c)| p.usr() == c.usr())
-        })
+        let mut cur = match mref.children().first() {
+            Some(&c) => c,
+            None => return false,
+        };
+        let mut saw_smart_ptr_deref = false;
+        for _ in 0..8 {
+            cur = analyzer::strip_implicit(cur);
+            match cur.kind() {
+                K::DECL_REF_EXPR => {
+                    return cur.referenced().is_some_and(|base| {
+                        !(saw_smart_ptr_deref && base.ty().canonical().kind() == TK::POINTER)
+                            && !base.is_thread_local()
+                            && !analyzer::var_is_reassigned(base)
+                            && (base.kind() == K::PARM_DECL
+                                || (base.kind() == K::VAR_DECL
+                                    && base.storage_class() != StorageClass::STATIC
+                                    && !analyzer::is_non_owning_type(base.ty())))
+                    });
+                }
+                K::UNARY_OPERATOR
+                    if matches!(cur.unary_operator_spelling().as_str(), "*" | "&") =>
+                {
+                    if saw_smart_ptr_deref {
+                        return false;
+                    }
+                    let ch = expr_children(cur);
+                    if ch.len() != 1 {
+                        return false;
+                    }
+                    cur = ch[0];
+                }
+                K::CALL_EXPR => {
+                    let Some(callee) = cur.referenced() else { return false };
+                    if !matches!(callee.spelling().as_str(), "operator->" | "operator*" | "get") {
+                        return false;
+                    }
+                    let Some(recv) = analyzer::call_parts(cur).receiver else { return false };
+                    saw_smart_ptr_deref = true;
+                    cur = recv;
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// Every `rust::lock` field referenced anywhere inside `expr`, used to fail
+    /// closed (`lock_untracked`) when a `rust::lock_release` local names a lock
+    /// conditionally.
+    pub(super) fn lock_fields_referenced_by(&self, expr: Cursor<'tu>) -> Vec<String> {
+        let mut out = Vec::new();
+        for n in expr.walk() {
+            if let Some(lock) = self.lock_field_from_member_ref(n) {
+                if !out.contains(&lock) {
+                    out.push(lock);
+                }
+            }
+        }
+        out
     }
 
     /// `call` yields access that lasts only to the end of the full
@@ -1184,7 +1297,92 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
             if n.kind() == K::STMT_EXPR {
                 self.check_thunk_stmt_expr_temps(n);
             }
-            if n.kind() == K::CXX_CONST_CAST_EXPR {
+            if n.kind() == K::LAMBDA_EXPR {
+                if let Some(entries) = analyzer::lambda_introducer(n) {
+                    let mut init_toks: Vec<String> = Vec::new();
+                    for entry in entries {
+                        if let IntroducerEntry::Named { init_tokens, .. } = entry {
+                            init_toks.extend(init_tokens);
+                        }
+                    }
+                    if !init_toks.is_empty() {
+                        if let Some(owner) = self.sig.owner {
+                            if !matches!(self.fn_cursor.kind(), K::CONSTRUCTOR | K::DESTRUCTOR) {
+                                for tok in &init_toks {
+                                    if let Some(lock) =
+                                        analyzer::class_guarded_field_lock(owner, tok)
+                                    {
+                                        if self.is_lock_untracked(&lock) {
+                                            return Err(format!(
+                                                "thread_safety:lock_state_not_tracked:{tok}"
+                                            ));
+                                        }
+                                        if self.active_lock_guard(&lock).is_none() {
+                                            return Err(format!(
+                                                "thread_safety:guarded_field_without_lock:{tok}"
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        // Check guarded fields on tracked parameters/locals too
+                        // (e.g. `[x = box.v_]()` in a free function or method).
+                        let decls: Vec<Cursor<'tu>> = self
+                            .sig
+                            .param_infos
+                            .iter()
+                            .map(|(p, _)| *p)
+                            .chain(self.fn_cursor.walk().into_iter().filter(|c| {
+                                c.kind() == K::VAR_DECL && self.env.contains_key(&c.usr())
+                            }))
+                            .collect();
+                        for decl in decls {
+                            let dname = decl.spelling();
+                            if !init_toks.iter().any(|t| t == &dname) {
+                                continue;
+                            }
+                            let mut ct = analyzer::strip_ref(decl.ty()).canonical();
+                            if ct.kind() == TK::POINTER {
+                                ct = ct.pointee().canonical();
+                            } else if analyzer::type_has_attr(ct, "rust::box")
+                                || analyzer::type_has_attr(ct, "rust::rc")
+                                || analyzer::type_has_attr(ct, "rust::weak")
+                            {
+                                if let Some(inner) = ct.template_argument_type(0) {
+                                    ct = inner.canonical();
+                                }
+                            }
+                            let Some(cls) = analyzer::type_decl(ct) else {
+                                continue;
+                            };
+                            let base_usr = decl.usr();
+                            for tok in &init_toks {
+                                if let Some(lock) = analyzer::class_guarded_field_lock(cls, tok) {
+                                    let lock_key = format!("{base_usr}::{lock}");
+                                    if self.is_lock_untracked(&lock)
+                                        || self.is_lock_untracked(&lock_key)
+                                    {
+                                        return Err(format!(
+                                            "thread_safety:lock_state_not_tracked:{tok}"
+                                        ));
+                                    }
+                                    if self.active_lock_guard(&lock_key).is_none() {
+                                        return Err(format!(
+                                            "thread_safety:guarded_field_without_lock:{tok}"
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if n.kind() == K::CXX_CONST_CAST_EXPR
+                || (!crate::kernel::is_c_mode()
+                    && matches!(n.kind(), K::CSTYLE_CAST_EXPR | K::CXX_FUNCTIONAL_CAST_EXPR)
+                    && analyzer::cstyle_cast_strips_const(n))
+            {
                 match self.check_scott_meyers_const_cast(n)? {
                     None => {}
                     Some(true) => {
@@ -1318,7 +1516,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                     if !self.lambda_runs_synchronously_on_caller(lam) {
                         return Err(format!("thread_safety:guarded_field_without_lock:{fname}"));
                     }
-                    if self.lock_untracked.contains(&lock) {
+                    if self.is_lock_untracked(&lock) {
                         return Err(format!("thread_safety:lock_state_not_tracked:{fname}"));
                     }
                     let Some(guard) = self.active_lock_guard(&lock).map(str::to_string) else {
@@ -1334,7 +1532,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                 analyzer::note_assumption("lock_exclusive:ctor_dtor");
                 state.lock_held_fields.insert(fname.clone());
             } else {
-                if self.lock_untracked.contains(&lock) {
+                if self.is_lock_untracked(&lock) {
                     return Err(format!("thread_safety:lock_state_not_tracked:{fname}"));
                 }
                 let Some(guard) = self.active_lock_guard(&lock).map(str::to_string) else {
@@ -2469,15 +2667,27 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         } else {
             self.eval_ctx
         };
-        let mut params =
-            self.with_eval_ctx(next_ctx, |this| this.build_thunk_components(init_node))?;
+        let (params_res, saw_guard_temporary, lock_guards_for_result) =
+            self.with_eval_ctx(next_ctx, |this| {
+                this.with_thunk_capture(is_non_owning_record, |this| {
+                    this.build_thunk_components(init_node)
+                })
+            });
+        let mut params = params_res?;
+        if is_non_owning_record {
+            self.push_borrowed_result_guard_params(
+                &mut params,
+                lock_guards_for_result,
+                saw_guard_temporary,
+            );
+        }
         // A `rust::lock_release` local suspends its guard's section for its
         // own scope: it holds the guard's `CppLockHeld` exclusively, and
         // nothing else of the frame.
-        let mut release_param_idx = None;
-        if let Some(guard) = self.releasing_lock_guard.take() {
+        let mut release_param_indices: Vec<usize> = Vec::new();
+        for guard in std::mem::take(&mut self.releasing_lock_guards) {
             let idx = params.len();
-            release_param_idx = Some(idx);
+            release_param_indices.push(idx);
             params.push(ThunkParam {
                 extern_rust_ty: RustType::usize_ty(),
                 wrapper_rust_ty: RustType::cpp_mut(Lifetime::Param(idx), "CppLockHeld"),
@@ -2505,10 +2715,19 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
             mut lts,
             used_unified_lt: has_borrow_lt,
         } = self.assemble_thunk_params(&params, thunk_idx, Lifetime::BORROW, |i| {
-            (is_non_owning_record && i < slot_idx) || release_param_idx == Some(i)
+            (is_non_owning_record && i < slot_idx) || release_param_indices.contains(&i)
         });
         push_bound_capture_lt(&mut lts, &params);
         let scoped_rec_lt = if has_borrow_lt {
+            Lifetime::BORROW
+        } else {
+            Lifetime::Param(slot_idx)
+        };
+        let drop_guard_lt = if is_non_owning_record
+            && has_borrow_lt
+            && (self.eval_ctx.lock_guard_init
+                || analyzer::local_init_dtor_may_access_borrows(init_node))
+        {
             Lifetime::BORROW
         } else {
             Lifetime::Param(slot_idx)
@@ -2530,7 +2749,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
             params: wrapper_p,
             ret: Some(RustType::Tuple {
                 elems: vec![
-                    RustType::cpp_slot_drop_guard(Lifetime::Param(slot_idx), rec_nom.clone()),
+                    RustType::cpp_slot_drop_guard(drop_guard_lt, rec_nom.clone()),
                     RustType::cpp_scoped_record(scoped_rec_lt, rec_nom),
                 ],
                 trailing_comma: false,

@@ -756,8 +756,14 @@ struct OwnedView {
   int read() const { return val; }
 };
 
+struct TrivialView {
+  int val = 0;
+  int read() const { return val; }
+};
+
 struct ViewOwner {
   OwnedView borrow() const [[clang::lifetimebound]];
+  TrivialView borrow_trivial() const [[clang::lifetimebound]];
   void clear();
 };
 
@@ -775,8 +781,31 @@ int lifetimebound_param_uaf_bad(ViewOwner& o) {
   return v.read();
 }
 
-int lifetimebound_ok(ViewOwner& o) {
+int lifetimebound_dtor_order_uaf_bad(ViewOwner& o) {
   OwnedView v = o.borrow();
+  int x = v.read();
+  o.clear();
+  return x;
+}
+
+int lifetimebound_scoped_dtor_ok(ViewOwner& o) {
+  int x = 0;
+  {
+    OwnedView v = o.borrow();
+    x = v.read();
+  }
+  o.clear();
+  return x;
+}
+
+int lifetimebound_trivial_uaf_bad(ViewOwner& o) {
+  TrivialView v = o.borrow_trivial();
+  o.clear();
+  return v.read();
+}
+
+int lifetimebound_trivial_dtor_ok(ViewOwner& o) {
+  TrivialView v = o.borrow_trivial();
   int x = v.read();
   o.clear();
   return x;
@@ -790,7 +819,10 @@ int lifetimebound_ok(ViewOwner& o) {
     assert_eq!(map["mutate_through_const_view_bad"].verdict, "non_oxidizable");
     assert_eq!(map["lifetimebound_uaf_bad"].verdict, "non_oxidizable");
     assert_eq!(map["lifetimebound_param_uaf_bad"].verdict, "non_oxidizable");
-    assert_eq!(map["lifetimebound_ok"].verdict, "oxidizable");
+    assert_eq!(map["lifetimebound_dtor_order_uaf_bad"].verdict, "non_oxidizable");
+    assert_eq!(map["lifetimebound_scoped_dtor_ok"].verdict, "oxidizable");
+    assert_eq!(map["lifetimebound_trivial_uaf_bad"].verdict, "non_oxidizable");
+    assert_eq!(map["lifetimebound_trivial_dtor_ok"].verdict, "oxidizable");
 }
 
 #[test]
@@ -1261,8 +1293,17 @@ void timer_start_weak_ok(base::OneShotTimer& timer, base::WeakPtr<int> wp) {
               base::BindOnce([](base::WeakPtr<int>) {}, wp));
 }
 
-void mojo_proxy_ping_weak_ok(demo::mojom::ServiceProxy* proxy, base::WeakPtr<int> wp) {
-  proxy->Ping(base::BindOnce([](base::WeakPtr<int>) {}, wp));
+namespace mojo {
+template <typename Interface>
+class Remote {
+ public:
+  demo::mojom::ServiceProxy* get() const;
+  demo::mojom::ServiceProxy* operator->() const;
+};
+}  // namespace mojo
+
+void mojo_proxy_ping_weak_ok(mojo::Remote<demo::mojom::Service>& remote, base::WeakPtr<int> wp) {
+  remote->Ping(base::BindOnce([](base::WeakPtr<int>) {}, wp));
 }
 
 void thread_pool_weak_bad(base::WeakPtr<int> wp) {
@@ -2209,8 +2250,11 @@ struct LockCallee {
 fn abseil_contracts_work_under_cpp_profile() {
     let src = r#"
 #include <cstdint>
+#include <functional>
 #include <memory>
+#include <optional>
 #include <utility>
+#include <vector>
 
 #define ABSL_GUARDED_BY(x) __attribute__((guarded_by(x)))
 #define ABSL_EXCLUSIVE_LOCKS_REQUIRED(...) \
@@ -2224,21 +2268,31 @@ class Mutex {
   void Lock();
   void Unlock();
   void AssertHeld() const;
+  void AssertNotHeld() const;
+};
+
+class Condition {
+ public:
+  explicit Condition(const bool* b) {}
 };
 
 class MutexLock {
  public:
-  explicit MutexLock(Mutex& mu) : mu_(mu) {}
-  explicit MutexLock(Mutex* mu) : mu_(*mu) {}
-  ~MutexLock() {}
+  explicit MutexLock(Mutex& mu);
+  explicit MutexLock(Mutex* mu);
+  explicit MutexLock(Mutex& mu, const Condition&);
+  explicit MutexLock(Mutex* mu, const Condition&);
+  ~MutexLock();
  private:
   Mutex& mu_;
 };
 
 class WriterMutexLock {
  public:
-  explicit WriterMutexLock(Mutex& mu) : mu_(mu) {}
-  ~WriterMutexLock() {}
+  explicit WriterMutexLock(Mutex& mu);
+  explicit WriterMutexLock(Mutex* mu);
+  explicit WriterMutexLock(Mutex& mu, const Condition&);
+  ~WriterMutexLock();
  private:
   Mutex& mu_;
 };
@@ -2320,12 +2374,22 @@ class FunctionRef {
   void operator()() const;
 };
 
+namespace internal_any_invocable {
 template <typename Sig>
-class AnyInvocable {
+class Impl {
+ public:
+  void operator()();
+  void operator()() const;
+};
+}  // namespace internal_any_invocable
+
+template <typename Sig>
+class AnyInvocable : private internal_any_invocable::Impl<Sig> {
+  using Impl = internal_any_invocable::Impl<Sig>;
  public:
   template <typename F>
   AnyInvocable(F&&) {}
-  void operator()();
+  using Impl::operator();
 };
 
 }  // namespace lts_20250814
@@ -2343,6 +2407,10 @@ struct AbslCounter {
   int read_ref_lock_ok() const {
     absl::MutexLock g(mu_);
     mu_.AssertHeld();
+    return val_;
+  }
+  int read_ptr_lock_ok() const {
+    absl::MutexLock g(&mu_);
     return val_;
   }
   void write_ptr_lock_ok(int x) {
@@ -2374,9 +2442,187 @@ struct AbslCounter {
     mu_.Unlock();
     val_ = x;
   }
+  int read_ternary_lock_bad(bool flag, absl::Mutex& ext_mu) const {
+    absl::MutexLock g(flag ? mu_ : ext_mu);
+    return val_;
+  }
+  int read_writer_ternary_lock_bad(bool flag, absl::Mutex& ext_mu) const {
+    absl::WriterMutexLock g(flag ? mu_ : ext_mu);
+    return val_;
+  }
+  int read_cond_second_arg_lock_bad(absl::Mutex& ext_mu) const {
+    static const bool kReady = true;
+    absl::MutexLock g(ext_mu, (mu_.AssertNotHeld(), absl::Condition(&kReady)));
+    return val_;
+  }
+  static absl::Mutex* pick_mutex(absl::Mutex* p);
+  int read_helper_call_lock_bad() const {
+    absl::MutexLock g(pick_mutex(&mu_));
+    return val_;
+  }
   mutable absl::Mutex mu_;
   int val_ ABSL_GUARDED_BY(mu_) = 0;
 };
+
+struct ReenterViaAbslCallable {
+  int uaf_function_ref_bad(absl::FunctionRef<void()> cb) {
+    const int& r = items_[0];
+    cb();
+    return r;
+  }
+  int uaf_any_invocable_const_bad(const absl::AnyInvocable<void() const>& cb) {
+    const int& r = items_[0];
+    cb();
+    return r;
+  }
+  int uaf_refwrap_any_invocable_bad(const absl::AnyInvocable<void() const>& cb) {
+    auto w = std::cref(cb);
+    const int& r = items_[0];
+    w();
+    return r;
+  }
+  int uaf_refwrap_function_ref_bad(
+      std::reference_wrapper<const absl::FunctionRef<void()>> w) {
+    const int& r = items_[0];
+    w();
+    return r;
+  }
+  std::vector<int> items_;
+};
+
+struct LockWrapperCtor {
+  absl::MutexLock g;
+  explicit LockWrapperCtor(absl::Mutex* m) : g(m) {}
+};
+void lock_wrapper_local_mutex_escape_bad(LockWrapperCtor** out) {
+  absl::Mutex local_mu;
+  *out = new LockWrapperCtor(&local_mu);
+}
+void lock_unique_ptr_reset_uaf_bad() {
+  auto mu = std::make_unique<absl::Mutex>();
+  absl::MutexLock g(mu.get());
+  mu.reset();
+}
+void lock_optional_reset_uaf_bad() {
+  std::optional<absl::Mutex> opt;
+  opt.emplace();
+  absl::MutexLock g(&*opt);
+  opt.reset();
+}
+struct LockedBoxObj {
+  absl::Mutex mu_;
+  int v_ ABSL_GUARDED_BY(mu_) = 0;
+};
+void lock_unique_ptr_field_reset_uaf_bad() {
+  auto box = std::make_unique<LockedBoxObj>();
+  absl::MutexLock g(&box->mu_);
+  box.reset();
+}
+void lock_raw_alias_unique_ptr_reset_uaf_bad() {
+  auto box = std::make_unique<LockedBoxObj>();
+  LockedBoxObj* raw = box.get();
+  absl::MutexLock g(&raw->mu_);
+  box.reset();
+}
+void lock_ref_alias_unique_ptr_reset_uaf_bad() {
+  auto box = std::make_unique<LockedBoxObj>();
+  LockedBoxObj& ref = *box;
+  absl::MutexLock g(ref.mu_);
+  box.reset();
+}
+void lock_vector_elem_alias_clear_uaf_bad() {
+  std::vector<LockedBoxObj> vec(1);
+  LockedBoxObj* raw = &vec[0];
+  absl::MutexLock g(&raw->mu_);
+  vec.clear();
+}
+void lock_delete_param_under_guard_uaf_bad(LockedBoxObj* p) {
+  absl::MutexLock g(&p->mu_);
+  delete p;
+}
+
+class [[clang::annotate("rust::lock_guard")]] MovableRefGuard {
+ public:
+  explicit MovableRefGuard(absl::Mutex& m);
+  MovableRefGuard(MovableRefGuard&&);
+  ~MovableRefGuard();
+ private:
+  absl::Mutex* m_;
+};
+MovableRefGuard return_movable_ref_guard_local_bad() {
+  absl::Mutex local_mu;
+  MovableRefGuard g(local_mu);
+  return g;
+}
+void movable_ref_guard_box_reset_uaf_bad() {
+  auto box = std::make_unique<LockedBoxObj>();
+  MovableRefGuard g(box->mu_);
+  box.reset();
+}
+void movable_ref_guard_out_param_uaf_bad(std::optional<MovableRefGuard>& out) {
+  absl::Mutex local_mu;
+  MovableRefGuard g(local_mu);
+  out.emplace(std::move(g));
+}
+
+struct [[clang::annotate("rust::drop_cancels")]] ContractCallableBase {
+  void operator()() const;
+};
+struct [[clang::annotate("rust::fn_mut")]] DerivedContractCallable : ContractCallableBase {
+  using ContractCallableBase::operator();
+};
+struct ReenterViaDerivedCallable {
+  int reenter_derived_val_bad(const DerivedContractCallable& d) {
+    int& r = items_[0];
+    d();
+    return r;
+  }
+  int reenter_derived_ptr_bad(const DerivedContractCallable* p) {
+    int& r = items_[0];
+    p->operator()();
+    return r;
+  }
+  std::vector<int> items_;
+};
+
+class [[clang::annotate("rust::lock_guard")]] ExtMovableGuard {
+ public:
+  explicit ExtMovableGuard(absl::Mutex* m);
+  ExtMovableGuard(ExtMovableGuard&&);
+  ~ExtMovableGuard();
+ private:
+  absl::Mutex* m_;
+};
+void external_take_guard(ExtMovableGuard g);
+struct MovableGuardHolder {
+  absl::Mutex mu_;
+  ExtMovableGuard return_this_direct_bad() { return ExtMovableGuard(&mu_); }
+  ExtMovableGuard return_this_local_bad() {
+    ExtMovableGuard g(&mu_);
+    return g;
+  }
+  void move_this_local_to_ext_bad() {
+    ExtMovableGuard g(&mu_);
+    external_take_guard(std::move(g));
+  }
+  ExtMovableGuard return_local_mutex_bad() {
+    absl::Mutex m;
+    ExtMovableGuard g(&m);
+    return g;
+  }
+  void move_local_mutex_to_ext_bad() {
+    absl::Mutex m;
+    ExtMovableGuard g(&m);
+    external_take_guard(std::move(g));
+  }
+};
+
+int invoke_local_any_invocable_ok() {
+  int local = 0;
+  absl::AnyInvocable<void()> cb([&local]() { local += 1; });
+  cb();
+  return local;
+}
 
 void post_status_and_time_ok(absl::Status s, absl::Duration d, absl::Time t) {
   post_send([s = std::move(s), d, t]() {});
@@ -2442,6 +2688,7 @@ void read_static_status_ok() {
     );
     let map = by_name(&fns);
     assert_eq!(map["AbslCounter::read_ref_lock_ok"].verdict, "oxidizable", "rs:\n{rs}");
+    assert_eq!(map["AbslCounter::read_ptr_lock_ok"].verdict, "oxidizable", "rs:\n{rs}");
     assert_eq!(map["AbslCounter::write_ptr_lock_ok"].verdict, "oxidizable", "rs:\n{rs}");
     assert_eq!(map["AbslCounter::write_writer_lock_ok"].verdict, "oxidizable", "rs:\n{rs}");
     assert_eq!(map["AbslCounter::call_helper_locked_ok"].verdict, "oxidizable", "rs:\n{rs}");
@@ -2455,6 +2702,61 @@ void read_static_status_ok() {
         map["AbslCounter::write_after_manual_unlock_bad"].verdict, "non_oxidizable",
         "rs:\n{rs}"
     );
+    assert_eq!(
+        map["AbslCounter::read_ternary_lock_bad"].verdict, "non_oxidizable",
+        "rs:\n{rs}"
+    );
+    assert_eq!(
+        map["AbslCounter::read_writer_ternary_lock_bad"].verdict, "non_oxidizable",
+        "rs:\n{rs}"
+    );
+    assert_eq!(
+        map["AbslCounter::read_cond_second_arg_lock_bad"].verdict, "non_oxidizable",
+        "rs:\n{rs}"
+    );
+    assert_eq!(
+        map["AbslCounter::read_helper_call_lock_bad"].verdict, "non_oxidizable",
+        "rs:\n{rs}"
+    );
+    assert_eq!(
+        map["ReenterViaAbslCallable::uaf_function_ref_bad"].verdict, "non_oxidizable",
+        "rs:\n{rs}"
+    );
+    assert_eq!(
+        map["ReenterViaAbslCallable::uaf_any_invocable_const_bad"].verdict, "non_oxidizable",
+        "rs:\n{rs}"
+    );
+    assert_eq!(
+        map["ReenterViaAbslCallable::uaf_refwrap_any_invocable_bad"].verdict, "non_oxidizable",
+        "rs:\n{rs}"
+    );
+    assert_eq!(
+        map["ReenterViaAbslCallable::uaf_refwrap_function_ref_bad"].verdict, "non_oxidizable",
+        "rs:\n{rs}"
+    );
+    for name in [
+        "lock_wrapper_local_mutex_escape_bad",
+        "lock_unique_ptr_reset_uaf_bad",
+        "lock_optional_reset_uaf_bad",
+        "lock_unique_ptr_field_reset_uaf_bad",
+        "lock_raw_alias_unique_ptr_reset_uaf_bad",
+        "lock_ref_alias_unique_ptr_reset_uaf_bad",
+        "lock_vector_elem_alias_clear_uaf_bad",
+        "lock_delete_param_under_guard_uaf_bad",
+        "return_movable_ref_guard_local_bad",
+        "movable_ref_guard_box_reset_uaf_bad",
+        "movable_ref_guard_out_param_uaf_bad",
+        "ReenterViaDerivedCallable::reenter_derived_val_bad",
+        "ReenterViaDerivedCallable::reenter_derived_ptr_bad",
+        "MovableGuardHolder::return_this_direct_bad",
+        "MovableGuardHolder::return_this_local_bad",
+        "MovableGuardHolder::move_this_local_to_ext_bad",
+        "MovableGuardHolder::return_local_mutex_bad",
+        "MovableGuardHolder::move_local_mutex_to_ext_bad",
+    ] {
+        assert_eq!(map[name].verdict, "non_oxidizable", "{name}\nrs:\n{rs}");
+    }
+    assert_eq!(map["invoke_local_any_invocable_ok"].verdict, "oxidizable", "rs:\n{rs}");
     assert_eq!(map["post_status_and_time_ok"].verdict, "oxidizable", "rs:\n{rs}");
     assert_eq!(map["post_status_or_int_ok"].verdict, "oxidizable", "rs:\n{rs}");
     assert_eq!(map["post_status_or_ptr_bad"].verdict, "non_oxidizable", "rs:\n{rs}");
@@ -2481,6 +2783,39 @@ void read_static_status_ok() {
     assert_eq!(map_off["post_btree_int_ok"].verdict, "non_oxidizable");
     assert_eq!(map_off["post_notification_ok"].verdict, "non_oxidizable");
     assert_eq!(map_off["bump_guarded_static_unknown"].verdict, "non_oxidizable");
+
+    // A static absl::Notification must not downgrade unrelated unsynchronized
+    // static writes to `unknown` (Notification is not a mutex/once_flag).
+    let notif_src = r#"
+namespace absl {
+inline namespace lts_20250814 {
+class Notification {
+ public:
+  Notification();
+  void Notify();
+};
+}  // namespace lts_20250814
+}  // namespace absl
+
+static absl::Notification g_ready;
+static int g_counter = 0;
+
+void unsync_write_with_notification_bad() {
+  g_counter += 1;
+}
+"#;
+    let (nfns, nrs) = run_oxidizer(
+        "abseil_notification_static",
+        "abseil_notif.cc",
+        notif_src,
+        &["--profile=cpp"],
+        &["-std=c++20"],
+    );
+    let nmap = by_name(&nfns);
+    assert_eq!(
+        nmap["unsync_write_with_notification_bad"].verdict, "non_oxidizable",
+        "rs:\n{nrs}"
+    );
 }
 
 #[test]
@@ -2615,18 +2950,24 @@ void arch04_lazy_lock_static_vector_mutation_bad(int v) {
 
 // Archetype 5: Pointer into GUARDED_BY map escapes lock guard scope.
 struct GuardedMap {
-  const int* arch05_lock_guard_map_ptr_escape_bad(int k) const {
+  const int* arch05_lock_guard_map_ptr_escape_bad(const int& k) const {
     LockGuard g(mu_);
     auto it = m_.find(k);
     return it != m_.end() ? &it->second : nullptr;
   }
-  int arch05_lock_guard_copy_ok(int k) const {
+  int arch05_lock_guard_copy_ok(const int& k) const {
     LockGuard g(mu_);
     auto it = m_.find(k);
     return it != m_.end() ? it->second : 0;
   }
+  std::string_view arch05_lock_guard_string_view_escape_bad() const {
+    LockGuard g(mu_);
+    std::string_view sv = label_;
+    return sv;
+  }
   mutable Mutex mu_;
   std::map<int, int> m_ GUARDED_BY(mu_);
+  std::string label_ GUARDED_BY(mu_);
 };
 
 // Archetype 6: WeakPtr (!Send) crossed to another thread.
@@ -2697,6 +3038,7 @@ void arch_control_owned_send_ok(int x) {
         ("arch03_arc_unguarded_member_mutation_bad", &["E0277", "E0596"]),
         ("arch04_lazy_lock_static_vector_mutation_bad", &["E0133", "E0596"]),
         ("GuardedMap::arch05_lock_guard_map_ptr_escape_bad", &["E0515", "E0521", "E0597"]),
+        ("GuardedMap::arch05_lock_guard_string_view_escape_bad", &["E0515", "E0597"]),
         ("arch06_weak_ptr_cross_thread_bad", &["E0277"]),
         ("arch07_sequence_affine_dtor_cross_thread_bad", &["E0277"]),
         ("arch08_non_atomic_rc_cross_thread_bad", &["E0277"]),
@@ -2735,4 +3077,945 @@ void arch_control_owned_send_ok(int x) {
             entry.verdict, entry.verification
         );
     }
+    assert!(
+        rs.contains("g.lock_held()"),
+        "expected Archetype 5 map iterator to borrow g.lock_held():\n{rs}"
+    );
+}
+
+#[test]
+fn mojo_shared_remote_proxy_still_requires_send_and_ternary_unlock_fails_closed() {
+    let dir = TempDir::new("mojo_shared_remote_proxy");
+    let mojom_h = dir.path.join("demo.mojom.h");
+    fs::write(
+        &mojom_h,
+        r#"
+#pragma once
+namespace base {
+template <typename Sig>
+class OnceCallback {
+ public:
+  void Run();
+};
+template <typename T>
+class WeakPtr {};
+template <typename T>
+class WeakPtrFactory {
+ public:
+  WeakPtr<T> GetWeakPtr();
+};
+template <typename F, typename... Args>
+OnceCallback<void()> BindOnce(F&&, Args&&...);
+}  // namespace base
+
+namespace demo::mojom {
+class Service {
+ public:
+  using FetchCallback = base::OnceCallback<void()>;
+  virtual void Fetch(FetchCallback callback) = 0;
+};
+class ServiceProxy : public Service {
+ public:
+  void Fetch(FetchCallback callback) override;
+};
+}  // namespace demo::mojom
+
+namespace mojo {
+template <typename I>
+class Remote {
+ public:
+  demo::mojom::ServiceProxy* get() const;
+  demo::mojom::ServiceProxy* operator->() const;
+};
+template <typename I>
+class SharedRemote {
+ public:
+  demo::mojom::ServiceProxy* get() const;
+  demo::mojom::ServiceProxy* operator->() const;
+};
+}  // namespace mojo
+
+namespace base {
+class Lock {
+ public:
+  void Acquire();
+  void Release();
+};
+}  // namespace base
+
+struct HeaderLockHolder {
+  void HeaderInlineUnlock() { lock_.Release(); }
+  mutable base::Lock lock_;
+};
+"#,
+    )
+    .unwrap();
+    let src = r#"
+#include "demo.mojom.h"
+
+#define GUARDED_BY(x) __attribute__((guarded_by(x)))
+
+namespace base {
+namespace internal {
+template <typename L>
+class BasicAutoLock {
+ public:
+  struct AlreadyAcquired {};
+  explicit BasicAutoLock(L& l);
+  BasicAutoLock(L& l, AlreadyAcquired);
+  ~BasicAutoLock();
+ private:
+  L& l_;
+};
+template <typename L>
+class BasicAutoUnlock {
+ public:
+  explicit BasicAutoUnlock(L& l);
+  ~BasicAutoUnlock();
+ private:
+  L& l_;
+};
+}  // namespace internal
+}  // namespace base
+
+void swap_proxies(demo::mojom::ServiceProxy*& a, demo::mojom::ServiceProxy*& b);
+demo::mojom::ServiceProxy* get_shared_proxy();
+
+struct ProxyRefBox {
+  demo::mojom::ServiceProxy*& ref;
+};
+
+void OnFreeFetch(base::WeakPtr<int>);
+
+void cached_remote_weak_ok(mojo::Remote<demo::mojom::Service>& remote, base::WeakPtr<int> wp) {
+  auto* p = remote.get();
+  p->Fetch(base::BindOnce(&OnFreeFetch, wp));
+}
+void cached_remote_ternary_reassign_bad(
+    bool flag, mojo::Remote<demo::mojom::Service>& remote, base::WeakPtr<int> wp) {
+  auto* p = remote.get();
+  demo::mojom::ServiceProxy* scratch = nullptr;
+  (flag ? p : scratch) = get_shared_proxy();
+  p->Fetch(base::BindOnce(&OnFreeFetch, wp));
+}
+void cached_remote_comma_reassign_bad(
+    mojo::Remote<demo::mojom::Service>& remote, base::WeakPtr<int> wp) {
+  auto* p = remote.get();
+  (void(0), p) = get_shared_proxy();
+  p->Fetch(base::BindOnce(&OnFreeFetch, wp));
+}
+void cached_remote_ternary_alias_bad(
+    bool flag, mojo::Remote<demo::mojom::Service>& remote, base::WeakPtr<int> wp) {
+  auto* p = remote.get();
+  demo::mojom::ServiceProxy* scratch = nullptr;
+  auto*& alias = flag ? p : scratch;
+  alias = get_shared_proxy();
+  p->Fetch(base::BindOnce(&OnFreeFetch, wp));
+}
+void cached_remote_aggregate_alias_bad(
+    mojo::Remote<demo::mojom::Service>& remote, base::WeakPtr<int> wp) {
+  auto* p = remote.get();
+  ProxyRefBox box{p};
+  box.ref = get_shared_proxy();
+  p->Fetch(base::BindOnce(&OnFreeFetch, wp));
+}
+void cached_remote_swap_ternary_bad(
+    bool flag, mojo::Remote<demo::mojom::Service>& remote, base::WeakPtr<int> wp) {
+  auto* p = remote.get();
+  demo::mojom::ServiceProxy* scratch = nullptr;
+  demo::mojom::ServiceProxy* sp = get_shared_proxy();
+  swap_proxies(flag ? p : scratch, sp);
+  p->Fetch(base::BindOnce(&OnFreeFetch, wp));
+}
+void cached_remote_lambda_init_capture_ref_bad(
+    mojo::Remote<demo::mojom::Service>& remote, base::WeakPtr<int> wp) {
+  auto* p = remote.get();
+  [=, &alias = p]() { alias = get_shared_proxy(); }();
+  p->Fetch(base::BindOnce(&OnFreeFetch, wp));
+}
+void cached_remote_lambda_init_capture_box_bad(
+    mojo::Remote<demo::mojom::Service>& remote, base::WeakPtr<int> wp) {
+  auto* p = remote.get();
+  [=, box = ProxyRefBox{p}]() { box.ref = get_shared_proxy(); }();
+  p->Fetch(base::BindOnce(&OnFreeFetch, wp));
+}
+void cached_remote_lambda_init_capture_addr_bad(
+    mojo::Remote<demo::mojom::Service>& remote, base::WeakPtr<int> wp) {
+  auto* p = remote.get();
+  [=, pp = &p]() { *pp = get_shared_proxy(); }();
+  p->Fetch(base::BindOnce(&OnFreeFetch, wp));
+}
+struct DeepL0 { demo::mojom::ServiceProxy*& ref; };
+struct DeepL1 { DeepL0 x; };
+struct DeepL2 { DeepL1 x; };
+struct DeepL3 { DeepL2 x; };
+struct DeepL4 { DeepL3 x; };
+struct DeepL5 { DeepL4 x; };
+void cached_remote_deep_aggregate_alias_bad(
+    mojo::Remote<demo::mojom::Service>& remote, base::WeakPtr<int> wp) {
+  auto* p = remote.get();
+  {
+    DeepL5 b{p};
+    b.x.x.x.x.x.ref = get_shared_proxy();
+  }
+  p->Fetch(base::BindOnce(&OnFreeFetch, wp));
+}
+void cached_remote_array_aggregate_alias_bad(
+    mojo::Remote<demo::mojom::Service>& remote, base::WeakPtr<int> wp) {
+  auto* p = remote.get();
+  {
+    ProxyRefBox arr[1] = {p};
+    arr[0].ref = get_shared_proxy();
+  }
+  p->Fetch(base::BindOnce(&OnFreeFetch, wp));
+}
+void cached_remote_paren_aggregate_var_bad(
+    mojo::Remote<demo::mojom::Service>& remote, base::WeakPtr<int> wp) {
+  auto* p = remote.get();
+  {
+    ProxyRefBox box(p);
+    box.ref = get_shared_proxy();
+  }
+  p->Fetch(base::BindOnce(&OnFreeFetch, wp));
+}
+void cached_remote_paren_aggregate_temp_bad(
+    mojo::Remote<demo::mojom::Service>& remote, base::WeakPtr<int> wp) {
+  auto* p = remote.get();
+  ProxyRefBox(p).ref = get_shared_proxy();
+  p->Fetch(base::BindOnce(&OnFreeFetch, wp));
+}
+void cached_remote_paren_aggregate_binding_bad(
+    mojo::Remote<demo::mojom::Service>& remote, base::WeakPtr<int> wp) {
+  auto* p = remote.get();
+  {
+    auto [r] = ProxyRefBox(p);
+    r = get_shared_proxy();
+  }
+  p->Fetch(base::BindOnce(&OnFreeFetch, wp));
+}
+template <typename T>
+struct TBox { T r; };
+template <typename T>
+struct TRefBox { T& r; };
+template <typename T>
+struct TBaseRef { T& r; };
+struct TDerivedRefProxy : TBaseRef<demo::mojom::ServiceProxy*> {};
+void cached_remote_template_tbox_bad(
+    mojo::Remote<demo::mojom::Service>& remote, base::WeakPtr<int> wp) {
+  auto* p = remote.get();
+  {
+    TBox<demo::mojom::ServiceProxy*&> b{p};
+    b.r = get_shared_proxy();
+  }
+  p->Fetch(base::BindOnce(&OnFreeFetch, wp));
+}
+void cached_remote_template_trefbox_bad(
+    mojo::Remote<demo::mojom::Service>& remote, base::WeakPtr<int> wp) {
+  auto* p = remote.get();
+  {
+    TRefBox<demo::mojom::ServiceProxy*> b{p};
+    b.r = get_shared_proxy();
+  }
+  p->Fetch(base::BindOnce(&OnFreeFetch, wp));
+}
+void cached_remote_template_derived_bad(
+    mojo::Remote<demo::mojom::Service>& remote, base::WeakPtr<int> wp) {
+  auto* p = remote.get();
+  {
+    TDerivedRefProxy d{{p}};
+    d.r = get_shared_proxy();
+  }
+  p->Fetch(base::BindOnce(&OnFreeFetch, wp));
+}
+int mutate_proxy_helper(demo::mojom::ServiceProxy*& p);
+void cached_remote_lambda_init_capture_helper_bad(
+    mojo::Remote<demo::mojom::Service>& remote, base::WeakPtr<int> wp) {
+  auto* p = remote.get();
+  auto lam = [x = mutate_proxy_helper(p)]() { (void)x; };
+  (void)lam;
+  p->Fetch(base::BindOnce(&OnFreeFetch, wp));
+}
+void cached_remote_cstyle_const_cast_bad(
+    mojo::Remote<demo::mojom::Service>& remote, base::WeakPtr<int> wp) {
+  auto* p = remote.get();
+  auto* const& cr = p;
+  (demo::mojom::ServiceProxy*&)(cr) = get_shared_proxy();
+  p->Fetch(base::BindOnce(&OnFreeFetch, wp));
+}
+
+struct AdoptTag {};
+class [[clang::annotate("rust::lock_guard")]] AdoptableGuard {
+ public:
+  AdoptableGuard(base::Lock& l, AdoptTag);
+  ~AdoptableGuard();
+ private:
+  base::Lock& l_;
+};
+struct UnlockWrap {
+  base::internal::BasicAutoUnlock<base::Lock> u;
+};
+
+void helper_release_lock(base::Lock& l) { l.Release(); }
+void external_unlock_lock(base::Lock& l);
+
+struct MojoClient : HeaderLockHolder {
+  void OnFetch() {}
+  void remote_weak_ok() {
+    remote_->Fetch(base::BindOnce(&MojoClient::OnFetch, weak_.GetWeakPtr()));
+  }
+  void shared_remote_weak_bad() {
+    shared_remote_->Fetch(base::BindOnce(&MojoClient::OnFetch, weak_.GetWeakPtr()));
+  }
+  void raw_proxy_weak_bad(demo::mojom::ServiceProxy* p) {
+    p->Fetch(base::BindOnce(&MojoClient::OnFetch, weak_.GetWeakPtr()));
+  }
+  void ternary_unlock_bad(bool flag, base::Lock& other) {
+    base::internal::BasicAutoLock<base::Lock> g(lock_);
+    base::internal::BasicAutoUnlock<base::Lock> u(flag ? lock_ : other);
+    val_ += 1;
+  }
+  int ternary_unlock_ptr_across_bad(bool flag, base::Lock& other) const {
+    base::internal::BasicAutoLock<base::Lock> g(lock_);
+    const int* p = &val_;
+    {
+      base::internal::BasicAutoUnlock<base::Lock> u(flag ? lock_ : other);
+    }
+    return *p;
+  }
+  static base::Lock& get_any_lock();
+  void indirect_unlock_bad() {
+    base::internal::BasicAutoLock<base::Lock> g(lock_);
+    base::internal::BasicAutoUnlock<base::Lock> u(get_any_lock());
+    val_ += 1;
+  }
+  int indirect_unlock_ptr_across_bad() const {
+    base::internal::BasicAutoLock<base::Lock> g(lock_);
+    const int* p = &val_;
+    {
+      base::internal::BasicAutoUnlock<base::Lock> u(get_any_lock());
+    }
+    return *p;
+  }
+  void already_acquired_indirect_unlock_bad() {
+    base::internal::BasicAutoLock<base::Lock> g0(lock_);
+    {
+      base::internal::BasicAutoLock<base::Lock> g1(
+          get_any_lock(), base::internal::BasicAutoLock<base::Lock>::AlreadyAcquired());
+    }
+    val_ = 42;
+  }
+  void manual_indirect_release_bad() {
+    base::internal::BasicAutoLock<base::Lock> g0(lock_);
+    get_any_lock().Release();
+    val_ = 42;
+  }
+  void lambda_iife_release_bad() {
+    base::internal::BasicAutoLock<base::Lock> g0(lock_);
+    [&]() { lock_.Release(); }();
+    val_ = 42;
+  }
+  void lambda_iife_already_acquired_bad() {
+    base::internal::BasicAutoLock<base::Lock> g0(lock_);
+    [&]() {
+      base::internal::BasicAutoLock<base::Lock> adopted(
+          lock_, base::internal::BasicAutoLock<base::Lock>::AlreadyAcquired());
+    }();
+    val_ = 42;
+  }
+  void unlock_me() { lock_.Release(); }
+  void helper_fn_release_bad() {
+    base::internal::BasicAutoLock<base::Lock> g0(lock_);
+    helper_release_lock(lock_);
+    val_ = 42;
+  }
+  void external_fn_release_bad() {
+    base::internal::BasicAutoLock<base::Lock> g0(lock_);
+    external_unlock_lock(lock_);
+    val_ = 42;
+  }
+  void method_release_bad() {
+    base::internal::BasicAutoLock<base::Lock> g0(lock_);
+    unlock_me();
+    val_ = 42;
+  }
+  void temp_auto_unlock_comma_bad() {
+    base::internal::BasicAutoLock<base::Lock> g0(lock_);
+    (base::internal::BasicAutoUnlock<base::Lock>(lock_), val_ = 42);
+  }
+  void wrapped_auto_unlock_bad() {
+    base::internal::BasicAutoLock<base::Lock> g0(lock_);
+    UnlockWrap w{base::internal::BasicAutoUnlock<base::Lock>(lock_)};
+    val_ = 42;
+  }
+  void init_capture_auto_unlock_bad() {
+    base::internal::BasicAutoLock<base::Lock> g0(lock_);
+    auto lam = [x = (base::internal::BasicAutoUnlock<base::Lock>(lock_), val_ = 42)]() {
+      (void)x;
+    };
+    (void)lam;
+  }
+  void member_fn_ptr_lock_release_bad() {
+    base::internal::BasicAutoLock<base::Lock> g0(lock_);
+    void (base::Lock::*mp)() = &base::Lock::Release;
+    (lock_.*mp)();
+    val_ = 42;
+  }
+  void member_fn_ptr_this_unlock_bad() {
+    base::internal::BasicAutoLock<base::Lock> g0(lock_);
+    void (MojoClient::*mp)() = &MojoClient::unlock_me;
+    (this->*mp)();
+    val_ = 42;
+  }
+  void header_inline_unlock_bad() {
+    base::internal::BasicAutoLock<base::Lock> g0(lock_);
+    HeaderInlineUnlock();
+    val_ = 42;
+  }
+  void external_adopt_tag_bad() {
+    AdoptableGuard g(lock_, AdoptTag{});
+    val_ = 42;
+  }
+  void external_unlock_no_active_guard_ok(base::Lock& ext) {
+    base::internal::BasicAutoUnlock<base::Lock> u(ext);
+  }
+  mojo::Remote<demo::mojom::Service> remote_;
+  mojo::SharedRemote<demo::mojom::Service> shared_remote_;
+  base::WeakPtrFactory<MojoClient> weak_;
+  int val_ GUARDED_BY(lock_) = 0;
+};
+"#;
+    let inc = format!("-I{}", dir.path.display());
+    let (fns, rs) = run_oxidizer(
+        "mojo_shared_remote_proxy_cc",
+        "client.cc",
+        src,
+        &["--profile=chromium"],
+        &["-std=c++20", &inc],
+    );
+    let map = by_name(&fns);
+    assert_eq!(map["MojoClient::remote_weak_ok"].verdict, "oxidizable", "rs:\n{rs}");
+    assert_eq!(map["cached_remote_weak_ok"].verdict, "oxidizable", "rs:\n{rs}");
+    assert_eq!(map["MojoClient::shared_remote_weak_bad"].verdict, "non_oxidizable", "rs:\n{rs}");
+    assert!(
+        map["MojoClient::shared_remote_weak_bad"].diag_codes.iter().any(|c| c == "E0277"),
+        "expected E0277 for SharedRemote WeakPtr reply, got {:?}",
+        map["MojoClient::shared_remote_weak_bad"].diag_codes
+    );
+    assert_eq!(map["MojoClient::raw_proxy_weak_bad"].verdict, "non_oxidizable", "rs:\n{rs}");
+    for name in [
+        "cached_remote_ternary_reassign_bad",
+        "cached_remote_comma_reassign_bad",
+        "cached_remote_ternary_alias_bad",
+        "cached_remote_aggregate_alias_bad",
+        "cached_remote_swap_ternary_bad",
+        "cached_remote_lambda_init_capture_ref_bad",
+        "cached_remote_lambda_init_capture_box_bad",
+        "cached_remote_lambda_init_capture_addr_bad",
+        "cached_remote_deep_aggregate_alias_bad",
+        "cached_remote_array_aggregate_alias_bad",
+        "cached_remote_paren_aggregate_var_bad",
+        "cached_remote_paren_aggregate_temp_bad",
+        "cached_remote_paren_aggregate_binding_bad",
+        "cached_remote_template_tbox_bad",
+        "cached_remote_template_trefbox_bad",
+        "cached_remote_template_derived_bad",
+        "cached_remote_lambda_init_capture_helper_bad",
+    ] {
+        assert_eq!(map[name].verdict, "non_oxidizable", "{name}\nrs:\n{rs}");
+        assert!(
+            map[name].diag_codes.iter().any(|c| c == "E0277"),
+            "expected E0277 for {name}, got {:?}\nrs:\n{rs}",
+            map[name].diag_codes
+        );
+    }
+    assert_ne!(
+        map["cached_remote_cstyle_const_cast_bad"].verdict, "oxidizable",
+        "rs:\n{rs}"
+    );
+    assert_eq!(map["MojoClient::ternary_unlock_bad"].verdict, "non_oxidizable", "rs:\n{rs}");
+    assert_eq!(
+        map["MojoClient::ternary_unlock_ptr_across_bad"].verdict, "non_oxidizable",
+        "rs:\n{rs}"
+    );
+    assert!(
+        map["MojoClient::ternary_unlock_ptr_across_bad"]
+            .diag_codes
+            .iter()
+            .any(|c| c == "E0502"),
+        "expected E0502 on pointer crossing ternary unlock, got {:?}\nrs:\n{rs}",
+        map["MojoClient::ternary_unlock_ptr_across_bad"].diag_codes
+    );
+    assert_eq!(map["MojoClient::indirect_unlock_bad"].verdict, "non_oxidizable", "rs:\n{rs}");
+    assert_eq!(
+        map["MojoClient::indirect_unlock_ptr_across_bad"].verdict, "non_oxidizable",
+        "rs:\n{rs}"
+    );
+    assert!(
+        map["MojoClient::indirect_unlock_ptr_across_bad"]
+            .diag_codes
+            .iter()
+            .any(|c| c == "E0502"),
+        "expected E0502 on pointer crossing indirect unlock, got {:?}\nrs:\n{rs}",
+        map["MojoClient::indirect_unlock_ptr_across_bad"].diag_codes
+    );
+    for name in [
+        "MojoClient::already_acquired_indirect_unlock_bad",
+        "MojoClient::manual_indirect_release_bad",
+        "MojoClient::lambda_iife_release_bad",
+        "MojoClient::lambda_iife_already_acquired_bad",
+        "MojoClient::helper_fn_release_bad",
+        "MojoClient::external_fn_release_bad",
+        "MojoClient::method_release_bad",
+        "MojoClient::temp_auto_unlock_comma_bad",
+        "MojoClient::wrapped_auto_unlock_bad",
+        "MojoClient::init_capture_auto_unlock_bad",
+        "MojoClient::member_fn_ptr_lock_release_bad",
+        "MojoClient::member_fn_ptr_this_unlock_bad",
+        "MojoClient::header_inline_unlock_bad",
+        "MojoClient::external_adopt_tag_bad",
+    ] {
+        assert_eq!(map[name].verdict, "non_oxidizable", "{name}\nrs:\n{rs}");
+    }
+    assert_eq!(
+        map["MojoClient::external_unlock_no_active_guard_ok"].verdict, "oxidizable",
+        "rs:\n{rs}"
+    );
+}
+
+#[test]
+fn guard_dtor_cast_macro_and_lock_init_capture_regressions() {
+    let dir = TempDir::new("guard_cast_lock_regs");
+    fs::write(
+        dir.path.join("demo.mojom.h"),
+        r#"
+namespace base {
+template <typename Sig>
+class OnceCallback;
+template <typename R, typename... Args>
+class OnceCallback<R(Args...)> {};
+}  // namespace base
+
+namespace demo::mojom {
+class Service {
+ public:
+  using CallCallback = base::OnceCallback<void()>;
+  virtual void Call(CallCallback cb) = 0;
+};
+class ServiceProxy : public Service {
+ public:
+  void Call(CallCallback cb) override;
+};
+}  // namespace demo::mojom
+"#,
+    )
+    .expect("write demo.mojom.h");
+
+    fs::write(
+        dir.path.join("check_macro.h"),
+        r#"
+void LogCheckFail();
+#define CHECK_LIKE(cond) \
+  if (cond)              \
+    ;                    \
+  else                   \
+    [&]() { LogCheckFail(); }()
+"#,
+    )
+    .expect("write check_macro.h");
+
+    fs::write(
+        dir.path.join("lock_helpers.h"),
+        r#"
+#include "check_macro.h"
+
+namespace base {
+class Lock {
+ public:
+  void Acquire();
+  void Release();
+};
+namespace internal {
+template <class LockType>
+class BasicAutoLock {
+ public:
+  explicit BasicAutoLock(LockType& lock) : lock_(lock) {}
+  ~BasicAutoLock() {}
+ private:
+  LockType& lock_;
+};
+}  // namespace internal
+}  // namespace base
+
+struct HeaderLockHost {
+  base::Lock lock_;
+  int val_ __attribute__((guarded_by(lock_))) = 0;
+};
+
+struct HeaderMemberInitUnlocker {
+  int dummy;
+  explicit HeaderMemberInitUnlocker(HeaderLockHost& h) : dummy((h.lock_.Release(), 0)) {}
+};
+
+inline void HeaderCheckedTouch(int x) {
+  CHECK_LIKE(x >= 0);
+}
+"#,
+    )
+    .expect("write lock_helpers.h");
+
+    // Part 1: --profile=cpp Abseil guards, non-trivial dtor wrappers, smart-ptr
+    // indirection, by-ref guard return escape, and movable/unlockable guards.
+    let cpp_src = r#"
+#include <memory>
+#include <optional>
+#include <utility>
+
+#define GUARDED_BY(x) __attribute__((guarded_by(x)))
+
+namespace absl {
+inline namespace lts_20250814 {
+class Mutex {
+ public:
+  void Lock();
+  void Unlock();
+};
+class MutexLock {
+ public:
+  explicit MutexLock(Mutex* mu) : mu_(mu) {}
+  explicit MutexLock(Mutex& mu) : mu_(&mu) {}
+  ~MutexLock() {}
+ private:
+  Mutex* mu_;
+};
+class ReaderMutexLock {
+ public:
+  explicit ReaderMutexLock(Mutex* mu) : mu_(mu) {}
+  explicit ReaderMutexLock(Mutex& mu) : mu_(&mu) {}
+  ~ReaderMutexLock() {}
+ private:
+  Mutex* mu_;
+};
+class ReleasableMutexLock {
+ public:
+  explicit ReleasableMutexLock(Mutex* mu) : mu_(mu) {}
+  explicit ReleasableMutexLock(Mutex& mu) : mu_(&mu) {}
+  ~ReleasableMutexLock() {}
+ private:
+  Mutex* mu_;
+};
+template <typename Sig>
+class AnyInvocable;
+template <>
+class AnyInvocable<void()> {
+ public:
+  template <typename F>
+  AnyInvocable(F&&) {}
+  ~AnyInvocable();
+  void operator()();
+};
+}  // namespace lts_20250814
+}  // namespace absl
+
+struct [[clang::annotate("rust::lock_guard")]] MovableConstGuard {
+  explicit MovableConstGuard(const absl::Mutex& m) : m_(&m) {}
+  MovableConstGuard(MovableConstGuard&& o) : m_(o.m_) { o.m_ = nullptr; }
+  ~MovableConstGuard() {}
+  const absl::Mutex* m_;
+};
+
+struct [[clang::annotate("rust::lock_guard")]] UnlockableGuard {
+  explicit UnlockableGuard(absl::Mutex& m) : m_(&m) {}
+  ~UnlockableGuard() {}
+  void unlock() { m_ = nullptr; }
+  absl::Mutex* m_;
+};
+
+struct LockedBoxObj {
+  mutable absl::Mutex mu_;
+  int v_ GUARDED_BY(mu_) = 0;
+
+  MovableConstGuard return_this_ref_guard_bad() const {
+    return MovableConstGuard(mu_);
+  }
+
+  int read_after_moved_guard_bad() const {
+    MovableConstGuard g1(mu_);
+    {
+      MovableConstGuard g2(std::move(g1));
+    }
+    return v_;
+  }
+
+  int read_after_unlock_method_bad() {
+    UnlockableGuard g(mu_);
+    g.unlock();
+    return v_;
+  }
+};
+
+struct RefGuardWrap {
+  absl::MutexLock g;
+};
+
+void reader_lock_ptr_reset_uaf_bad(std::unique_ptr<LockedBoxObj>& box) {
+  absl::ReaderMutexLock g(&box->mu_);
+  box.reset();
+}
+
+void reader_lock_ref_reset_uaf_bad(std::unique_ptr<LockedBoxObj>& box) {
+  absl::ReaderMutexLock g(box->mu_);
+  box.reset();
+}
+
+void releasable_lock_ref_reset_uaf_bad(std::unique_ptr<LockedBoxObj>& box) {
+  absl::ReleasableMutexLock g(box->mu_);
+  box.reset();
+}
+
+void optional_mutex_lock_reset_uaf_bad(std::unique_ptr<LockedBoxObj>& box) {
+  std::optional<absl::MutexLock> opt(std::in_place, box->mu_);
+  box.reset();
+}
+
+void ref_guard_wrap_reset_uaf_bad(std::unique_ptr<LockedBoxObj>& box) {
+  RefGuardWrap w{absl::MutexLock(box->mu_)};
+  box.reset();
+}
+
+void any_invocable_guard_capture_reset_uaf_bad(std::unique_ptr<LockedBoxObj>& box) {
+  absl::AnyInvocable<void()> f = [g = absl::MutexLock(&box->mu_)]() {};
+  box.reset();
+}
+
+int any_invocable_trivial_lambda_ok() {
+  int local = 0;
+  absl::AnyInvocable<void()> f = [&local]() { local = 1; };
+  f();
+  return local;
+}
+
+void unique_ptr_ptr_param_reset_uaf_bad(std::unique_ptr<LockedBoxObj>* box) {
+  absl::MutexLock g(&(*box)->mu_);
+  box->reset();
+}
+
+MovableConstGuard return_param_ref_guard_bad(const LockedBoxObj& box) {
+  return MovableConstGuard(box.mu_);
+}
+"#;
+    let (cfns, crs) = run_oxidizer(
+        "guard_dtor_regs_cpp",
+        "guards.cc",
+        cpp_src,
+        &["--profile=cpp"],
+        &["-std=c++20"],
+    );
+    let cmap = by_name(&cfns);
+    for name in [
+        "reader_lock_ptr_reset_uaf_bad",
+        "reader_lock_ref_reset_uaf_bad",
+        "releasable_lock_ref_reset_uaf_bad",
+        "optional_mutex_lock_reset_uaf_bad",
+        "ref_guard_wrap_reset_uaf_bad",
+        "any_invocable_guard_capture_reset_uaf_bad",
+        "unique_ptr_ptr_param_reset_uaf_bad",
+        "LockedBoxObj::return_this_ref_guard_bad",
+        "return_param_ref_guard_bad",
+        "LockedBoxObj::read_after_moved_guard_bad",
+        "LockedBoxObj::read_after_unlock_method_bad",
+    ] {
+        assert_eq!(cmap[name].verdict, "non_oxidizable", "{name}\nrs:\n{crs}");
+    }
+    assert_eq!(
+        cmap["any_invocable_trivial_lambda_ok"].verdict, "oxidizable",
+        "rs:\n{crs}"
+    );
+
+    // Part 2: --profile=chromium typedef/functional/alias-template const-stripping
+    // casts, macro-expanded lambda ref capture, two-lock else-if bypass,
+    // header ctor member-initializer unlock, IIFE init-capture unlock/guarded
+    // read, and cross-file CHECK-style macro lambdas.
+    let chrome_src = r#"
+#include <cstdint>
+#include <utility>
+#include "demo.mojom.h"
+#include "lock_helpers.h"
+
+#define GUARDED_BY(x) __attribute__((guarded_by(x)))
+#define CAPTURE_REF &alias = p
+
+namespace base {
+template <typename T>
+class WeakPtr {};
+template <typename T>
+class WeakPtrFactory {
+ public:
+  WeakPtr<T> GetWeakPtr();
+};
+template <typename F, typename... Args>
+inline OnceCallback<void()> BindOnce(F&&, Args&&...) {
+  return {};
+}
+}  // namespace base
+
+namespace mojo {
+template <typename T>
+class Remote {
+ public:
+  T* get() const;
+  T* operator->() const;
+};
+}  // namespace mojo
+
+using ServicePtrRef = demo::mojom::Service*&;
+template <typename T>
+using RefAlias = T&;
+
+struct CachedRemoteOwner {
+  mojo::Remote<demo::mojom::Service> remote_;
+  base::WeakPtrFactory<CachedRemoteOwner> weak_;
+};
+
+void cached_remote_typedef_cstyle_cast_bad(
+    CachedRemoteOwner& owner, demo::mojom::Service* ext) {
+  demo::mojom::Service* p = owner.remote_.get();
+  demo::mojom::Service* const& cr = p;
+  (ServicePtrRef)(cr) = ext;
+  p->Call(base::BindOnce([](base::WeakPtr<CachedRemoteOwner>) {},
+                         owner.weak_.GetWeakPtr()));
+}
+
+void cached_remote_typedef_func_cast_bad(
+    CachedRemoteOwner& owner, demo::mojom::Service* ext) {
+  demo::mojom::Service* p = owner.remote_.get();
+  demo::mojom::Service* const& cr = p;
+  (ServicePtrRef(cr)) = ext;
+  p->Call(base::BindOnce([](base::WeakPtr<CachedRemoteOwner>) {},
+                         owner.weak_.GetWeakPtr()));
+}
+
+void cached_remote_alias_template_cast_bad(
+    CachedRemoteOwner& owner, demo::mojom::Service* ext) {
+  demo::mojom::Service* p = owner.remote_.get();
+  demo::mojom::Service* const& cr = p;
+  (RefAlias<demo::mojom::Service*>)(cr) = ext;
+  p->Call(base::BindOnce([](base::WeakPtr<CachedRemoteOwner>) {},
+                         owner.weak_.GetWeakPtr()));
+}
+
+void cached_remote_reinterpret_addr_bad(
+    CachedRemoteOwner& owner, demo::mojom::Service* ext) {
+  demo::mojom::Service* p = owner.remote_.get();
+  auto addr = reinterpret_cast<std::uintptr_t>(&p);
+  *reinterpret_cast<demo::mojom::Service**>(addr) = ext;
+  p->Call(base::BindOnce([](base::WeakPtr<CachedRemoteOwner>) {},
+                         owner.weak_.GetWeakPtr()));
+}
+
+void cached_remote_macro_lambda_capture_bad(
+    CachedRemoteOwner& owner, demo::mojom::Service* ext) {
+  demo::mojom::Service* p = owner.remote_.get();
+  auto f = [CAPTURE_REF, ext]() { alias = ext; };
+  f();
+  p->Call(base::BindOnce([](base::WeakPtr<CachedRemoteOwner>) {},
+                         owner.weak_.GetWeakPtr()));
+}
+
+struct TwoLocks {
+  base::Lock mu1_;
+  base::Lock mu2_;
+  int val2_ GUARDED_BY(mu2_) = 0;
+
+  void sneaky(base::Lock&) { mu2_.Release(); }
+
+  int two_locks_release_other_bad() {
+    base::internal::BasicAutoLock<base::Lock> g1(mu1_);
+    base::internal::BasicAutoLock<base::Lock> g2(mu2_);
+    sneaky(mu1_);
+    return val2_;
+  }
+};
+
+struct HeaderUnlockClient {
+  base::Lock lock_;
+  int val_ GUARDED_BY(lock_) = 0;
+
+  int header_ctor_member_init_unlock_bad(HeaderLockHost& h) {
+    base::internal::BasicAutoLock<base::Lock> g(h.lock_);
+    HeaderMemberInitUnlocker u(h);
+    return h.val_;
+  }
+
+  int header_check_macro_lambda_ok() {
+    base::internal::BasicAutoLock<base::Lock> g(lock_);
+    HeaderCheckedTouch(val_);
+    return val_;
+  }
+};
+
+int sneaky_global_unlock(HeaderLockHost& h) {
+  h.lock_.Release();
+  return 0;
+}
+
+int iife_init_capture_global_unlock_bad(HeaderLockHost& h) {
+  base::internal::BasicAutoLock<base::Lock> g(h.lock_);
+  [x = sneaky_global_unlock(h)]() {}();
+  return h.val_;
+}
+
+int iife_init_capture_other_guarded_read_bad(HeaderLockHost& h) {
+  [x = h.val_]() {}();
+  return 0;
+}
+"#;
+    let inc = format!("-I{}", dir.path.display());
+    let (hfns, hrs) = run_oxidizer(
+        "guard_cast_lock_regs_chrome",
+        "chrome_regs.cc",
+        chrome_src,
+        &["--profile=chromium"],
+        &["-std=c++20", &inc],
+    );
+    let hmap = by_name(&hfns);
+    for name in [
+        "cached_remote_typedef_cstyle_cast_bad",
+        "cached_remote_typedef_func_cast_bad",
+        "cached_remote_alias_template_cast_bad",
+        "cached_remote_reinterpret_addr_bad",
+        "cached_remote_macro_lambda_capture_bad",
+    ] {
+        assert_ne!(hmap[name].verdict, "oxidizable", "{name}\nrs:\n{hrs}");
+    }
+    assert_eq!(
+        hmap["cached_remote_macro_lambda_capture_bad"].verdict, "non_oxidizable",
+        "rs:\n{hrs}"
+    );
+    assert!(
+        hmap["cached_remote_macro_lambda_capture_bad"]
+            .diag_codes
+            .iter()
+            .any(|c| c == "E0277"),
+        "expected E0277, got {:?}",
+        hmap["cached_remote_macro_lambda_capture_bad"].diag_codes
+    );
+    for name in [
+        "TwoLocks::two_locks_release_other_bad",
+        "HeaderUnlockClient::header_ctor_member_init_unlock_bad",
+        "iife_init_capture_global_unlock_bad",
+        "iife_init_capture_other_guarded_read_bad",
+    ] {
+        assert_eq!(hmap[name].verdict, "non_oxidizable", "{name}\nrs:\n{hrs}");
+    }
+    assert!(
+        hmap["HeaderUnlockClient::header_ctor_member_init_unlock_bad"]
+            .verification
+            .contains("lock_state_not_tracked"),
+        "expected lock_state_not_tracked, got {:?}",
+        hmap["HeaderUnlockClient::header_ctor_member_init_unlock_bad"].verification
+    );
+    assert_eq!(
+        hmap["HeaderUnlockClient::header_check_macro_lambda_ok"].verdict, "oxidizable",
+        "rs:\n{hrs}"
+    );
 }

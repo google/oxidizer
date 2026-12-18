@@ -90,6 +90,7 @@ impl CursorKind {
     pub const LAMBDA_EXPR: Self = Self(144);
     pub const OBJC_AVAILABILITY_CHECK_EXPR: Self = Self(148);
     pub const CONCEPT_SPECIALIZATION_EXPR: Self = Self(153);
+    pub const CXX_PAREN_LIST_INIT_EXPR: Self = Self(155);
     pub const UNEXPOSED_STMT: Self = Self(200);
     pub const LABEL_STMT: Self = Self(201);
     pub const COMPOUND_STMT: Self = Self(202);

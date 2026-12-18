@@ -193,17 +193,60 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                 continue;
             }
             if let Some(callee) = n.referenced() {
-                analyzer::check_requires_placement(callee).map_err(|e| format!("contract_error:{e}"))?;
+                analyzer::check_requires_placement(callee)
+                    .map_err(|e| format!("contract_error:{e}"))?;
                 // A `rust::returns` on a callee is checked for its placement
                 // at every call, used or not.
-                analyzer::without_notes(|| analyzer::returns_contract(callee)).map_err(|e| format!("contract_error:{e}"))?;
+                analyzer::without_notes(|| analyzer::returns_contract(callee))
+                    .map_err(|e| format!("contract_error:{e}"))?;
             }
-            if let Some(lock) = analyzer::manual_lock_transition(n, self.sig.owner) {
-                self.lock_untracked.insert(lock);
-            } else if Self::is_guard_over_acquired_lock(n) {
+        }
+        // Walk lambda bodies too so synchronous lambdas (`[&]() { mu_.Release(); }()`)
+        // and lambda init-captures cannot bypass lock-state tracking.
+        for n in body.walk() {
+            if n.kind() == K::LAMBDA_EXPR {
+                if analyzer::lambda_has_nontrivial_init_capture(n) {
+                    self.all_locks_untracked = true;
+                }
+                continue;
+            }
+            if !matches!(
+                n.kind(),
+                K::CALL_EXPR | K::CXX_FUNCTIONAL_CAST_EXPR | K::CXX_TEMPORARY_OBJECT_EXPR
+            ) {
+                continue;
+            }
+            let transitions =
+                analyzer::manual_lock_transitions(n, self.sig.owner, &self.parents);
+            for transition in transitions {
+                match transition {
+                    analyzer::ManualLockTransition::Field(lock) => {
+                        self.lock_untracked.insert(lock);
+                    }
+                    analyzer::ManualLockTransition::Unresolved => {
+                        self.all_locks_untracked = true;
+                    }
+                }
+            }
+            if analyzer::is_guard_over_acquired_lock(n) {
                 if let Some(lock) = self.lock_field_named_by(n) {
                     self.lock_untracked.insert(lock);
+                } else {
+                    self.all_locks_untracked = true;
                 }
+            }
+            if n.referenced().is_some_and(|c| {
+                self.fx.manual_lock_fns.contains(&c.usr())
+                    || (!self.fx.local_fns.contains(&c.usr())
+                        && analyzer::without_notes(|| {
+                            analyzer::callee_body_has_manual_lock_transition(
+                                c,
+                                &mut HashSet::new(),
+                                0,
+                            )
+                        }))
+            }) {
+                self.all_locks_untracked = true;
             }
         }
         analyzer::check_requires_placement(self.fn_cursor).map_err(|e| format!("contract_error:{e}"))?;
@@ -2509,21 +2552,32 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
             let init_borrows_lambda = expr_children(decl).into_iter().any(|e| {
                 e.walk().into_iter().any(|n| {
                     n.kind() == K::LAMBDA_EXPR
-                        && n.ty().fields().into_iter().any(|f| {
-                            matches!(
-                                f.ty().canonical().kind(),
-                                TK::LVALUEREFERENCE | TK::RVALUEREFERENCE | TK::POINTER
-                            )
-                        })
+                        && n.ty()
+                            .fields()
+                            .into_iter()
+                            .any(|f| analyzer::is_non_owning_type(f.ty()))
                 })
             });
             let is_lock_guard = analyzer::type_has_attr(decl.ty(), "rust::lock_guard");
             let is_lock_release = analyzer::type_has_attr(decl.ty(), "rust::lock_release");
+            let resolved_lock = if is_lock_guard || is_lock_release {
+                self.lock_field_named_by(decl)
+            } else {
+                None
+            };
             // A lock guard/release models its critical-section lifetime via
             // `CppLockHeld` (`lock_held()`/`held_section()`/`lock_released()`),
             // not by holding a live borrow of `this` through its reference field.
-            let is_non_owning_record = !is_lock_guard
-                && !is_lock_release
+            // Suppress that borrow only when the guard is strictly scoped to this
+            // frame (never moved/returned) and locks a resolved field whose owner
+            // handle cannot be reset/destroyed while the guard is alive.
+            let guard_used_outside_init = (is_lock_guard || is_lock_release)
+                && analyzer::var_is_referenced_outside_init(self.fn_cursor, decl);
+            let suppress_lock_borrow = (is_lock_guard || is_lock_release)
+                && resolved_lock.is_some()
+                && self.lock_guard_base_is_stable(decl)
+                && !guard_used_outside_init;
+            let is_non_owning_record = !suppress_lock_borrow
                 && (analyzer::is_non_owning_type(decl.ty())
                     || init_is_lifetimebound
                     || init_borrows_lambda);
@@ -2541,27 +2595,56 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                     .with_interior_ref_init(true)
                     .with_guard_local_init(analyzer::is_guard_type(decl.ty()));
             }
+            let active_locks_to_suspend: Vec<(String, String)> = if is_lock_release {
+                if let Some(ref lock) = resolved_lock {
+                    self.active_lock_guard(lock)
+                        .map(|g| vec![(lock.clone(), g.to_string())])
+                        .unwrap_or_default()
+                } else {
+                    // Fail closed: an unresolved release (e.g. ternary or
+                    // indirect mutex pointer) could release any held lock.
+                    let mut seen = HashSet::new();
+                    let mut out = Vec::new();
+                    for (lock, _) in self.lock_guards.iter().rev() {
+                        if seen.insert(lock.clone()) {
+                            if let Some(g) = self.active_lock_guard(lock) {
+                                out.push((lock.clone(), g.to_string()));
+                            }
+                        }
+                    }
+                    out
+                }
+            } else {
+                Vec::new()
+            };
             if is_lock_release {
-                // The section being suspended is the innermost guard of the
-                // lock; a release with no guard in scope has nothing to
-                // suspend and is left to the lock-state check.
-                self.releasing_lock_guard = self
-                    .lock_field_named_by(decl)
-                    .and_then(|lock| self.active_lock_guard(&lock).map(str::to_string));
+                self.releasing_lock_guards =
+                    active_locks_to_suspend.iter().map(|(_, g)| g.clone()).collect();
             }
             next_ctx = next_ctx.with_lock_guard_init(is_lock_guard || is_lock_release);
             let init_res = self.with_eval_ctx(next_ctx, |this| {
                 this.emit_local_record_init_thunk(decl, &v_ti, &slot_name, is_non_owning_record)
             });
-            self.releasing_lock_guard = None;
+            self.releasing_lock_guards.clear();
             let init_call = init_res?;
             if is_lock_guard {
-                if let Some(lock) = self.lock_field_named_by(decl) {
-                    self.lock_guards.push((lock, v_name.clone()));
+                if let Some(lock) = resolved_lock {
+                    if guard_used_outside_init {
+                        self.lock_untracked.insert(lock);
+                    } else {
+                        self.lock_guards.push((lock, v_name.clone()));
+                    }
                 }
             } else if is_lock_release {
-                if let Some(lock) = self.lock_field_named_by(decl) {
+                if let Some(lock) = resolved_lock {
                     self.lock_guards.push((lock, String::new()));
+                } else {
+                    for (lock, _) in active_locks_to_suspend {
+                        self.lock_guards.push((lock, String::new()));
+                    }
+                    for lock in self.lock_fields_referenced_by(decl) {
+                        self.lock_untracked.insert(lock);
+                    }
                 }
             }
             let drop_guard_name = format!("_drop_guard_{v_name}_{slot_idx}");
