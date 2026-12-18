@@ -423,7 +423,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                 }
                 let r_expr = self.emit_value_thunk(ch, &void_ti)?;
                 rust_stmts.push(RustStmt::LineMarker(ch.extent().start_line));
-                rust_stmts.push(RustStmt::Expr(r_expr.to_string()));
+                rust_stmts.push(RustStmt::Expr(r_expr));
             }
         }
         rust_stmts.extend(self.translate_compound(body)?);
@@ -792,7 +792,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                 stmts.push(RustStmt::Let {
                     pattern: LetPattern::mut_ident(format!("__oxid_jmp_{lbl}")),
                     ty: Some(RustType::bool_ty()),
-                    init: Some("false".to_string()),
+                    init: Some(RustExpr::BoolLit(false)),
                 });
                 self.bwd_jump_flags.insert(lbl.clone());
             }
@@ -1186,7 +1186,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                 stmts.push(RustStmt::Let {
                     pattern: LetPattern::mut_ident(format!("_hoisted_dg_{v_name}")),
                     ty: None,
-                    init: Some("None".to_string()),
+                    init: Some(RustExpr::ident("None")),
                 });
                 stmts.push(RustStmt::Let {
                     pattern: LetPattern::mut_ident(v_name.clone()),
@@ -1285,7 +1285,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                 if !blk.is_mixed_outer && !blk.is_bwd && mixed_labels.contains(&blk.label) {
                     let jmp_var = format!("__oxid_jmp_{}", blk.label);
                     stmts.push(RustStmt::InlineIf {
-                        cond: jmp_var.clone(),
+                        cond: RustExpr::ident(jmp_var.clone()),
                         body: vec![
                             InlineStmt::AssignBool { lhs: jmp_var, value: false },
                             InlineStmt::Break { label: Some(format!("__oxid_lbl_{}", blk.label)) },
@@ -1299,8 +1299,8 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                 CompoundItem::None => Vec::new(),
                 CompoundItem::UncondJump(target_label) => self.emit_goto_jump(target_label, 0)?,
                 CompoundItem::IfCondJump { cond, negate, else_stmt, target_label } => {
-                    let cond_rust = self.translate_bool_expr(*cond)?.to_string();
-                    let test_expr = if *negate { format!("!({cond_rust})") } else { cond_rust };
+                    let cond_rust = self.translate_bool_expr(*cond)?;
+                    let test_expr = if *negate { cond_rust.paren().not() } else { cond_rust };
                     let mut then_body = Vec::new();
                     if let Some(el) = else_stmt {
                         then_body.extend(self.translate_scoped_branch(*el)?);
@@ -1467,11 +1467,11 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         if is_check_switch(stmt) {
             if let Ok(cond_node) = extract_check_condition(stmt) {
                 let cond_rust = self.translate_bool_expr(cond_node)?;
-                return Ok(vec![RustStmt::Assert(cond_rust.to_string())]);
+                return Ok(vec![RustStmt::Assert(cond_rust)]);
             }
             let void_ti = TypeInfo::void();
             let r_expr = self.emit_value_thunk(stmt, &void_ti)?;
-            return Ok(vec![RustStmt::Expr(r_expr.to_string())]);
+            return Ok(vec![RustStmt::Expr(r_expr)]);
         }
 
         if k == K::SWITCH_STMT {
@@ -1484,7 +1484,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         ) {
             let void_ti = TypeInfo::void();
             let r_expr = self.emit_value_thunk(stmt, &void_ti)?;
-            return Ok(vec![RustStmt::Expr(r_expr.to_string())]);
+            return Ok(vec![RustStmt::Expr(r_expr)]);
         }
 
         if k == K::PAREN_EXPR
@@ -1550,7 +1550,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         };
         if self.sig.ret_info.category == TypeCategory::Record {
             let call_rust = self.emit_record_out_thunk(expr, "__oxid_out")?;
-            return Ok(vec![RustStmt::Expr(call_rust.to_string()), RustStmt::Return(None)]);
+            return Ok(vec![RustStmt::Expr(call_rust), RustStmt::Return(None)]);
         }
         let e_clean = analyzer::strip_implicit(expr);
         let next_ctx = if matches!(
@@ -1572,21 +1572,23 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                         e_clean.kind(),
                         K::CXX_NULL_PTR_LITERAL_EXPR | K::GNU_NULL_EXPR
                     ) {
-                        Ok(format!("CppMut::<{}>::null()", this.sig.ret_info.nominal_ty))
+                        Ok(RustExpr::null_ptr(true, this.sig.ret_info.nominal_ty.clone()))
                     } else if e_clean.kind() == K::DECL_REF_EXPR
                         && e_clean
                             .referenced()
                             .and_then(|rc| this.env.get(&rc.usr()))
                             .is_some_and(|b| b.type_info.category == TypeCategory::MutRef)
                     {
-                        let r = this.translate_expr(expr)?.to_string();
-                        if r.ends_with(".into_mut()") || r.ends_with(".reborrow()") {
+                        let r = this.translate_expr(expr)?;
+                        if r.ends_with_no_arg_method("into_mut")
+                            || r.ends_with_no_arg_method("reborrow")
+                        {
                             Ok(r)
                         } else {
-                            Ok(format!("{r}.into_mut()"))
+                            Ok(r.method("into_mut"))
                         }
                     } else if this.is_direct_oxidized_call(e_clean) {
-                        let r = this.translate_expr(e_clean)?.to_string();
+                        let r = this.translate_expr(e_clean)?;
                         let tsig_opt = e_clean
                             .referenced()
                             .and_then(|rc| this.sig_by_usr.get(&rc.usr()))
@@ -1594,16 +1596,12 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                         let target_is_mut = tsig_opt
                             .as_ref()
                             .is_some_and(|tsig| tsig.ret_info.category == TypeCategory::MutRef);
-                        let mut out = if target_is_mut {
-                            r
-                        } else {
-                            format!("{r}.reborrow()")
-                        };
+                        let mut out = if target_is_mut { r } else { r.method("reborrow") };
                         if let Some(tsig) = tsig_opt {
                             let ret_nom = &this.sig.ret_info.nominal_ty;
                             if !ret_nom.is_empty()
                                 && tsig.ret_info.nominal_ty != *ret_nom
-                                && !out.ends_with(&format!(".upcast::<{ret_nom}>()"))
+                                && !out.ends_with_upcast(ret_nom)
                                 && (tsig.ret_info.base_nominals.contains(ret_nom)
                                     || (this.sig.ret_info.pointee_ty.is_empty()
                                         && (ret_nom == "CppType_void"
@@ -1614,15 +1612,15 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                             {
                                 this.upcasts
                                     .insert((tsig.ret_info.nominal_ty.clone(), ret_nom.clone()));
-                                out = format!("{out}.upcast::<{ret_nom}>()");
+                                out = out.upcast(ret_nom.clone());
                             }
                         }
                         Ok(out)
                     } else {
-                        this.emit_value_thunk(expr, &this.sig.ret_info).map(|e| e.to_string())
+                        this.emit_value_thunk(expr, &this.sig.ret_info)
                     }
                 } else {
-                    this.emit_value_thunk(expr, &this.sig.ret_info).map(|e| e.to_string())
+                    this.emit_value_thunk(expr, &this.sig.ret_info)
                 }
             } else {
                 // A const method's `T*` result (`const_view_result`) is
@@ -1634,16 +1632,16 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                     && !matches!(e_clean.kind(), K::DECL_REF_EXPR | K::CXX_NULL_PTR_LITERAL_EXPR)
                     && classify_type(expr.ty()).is_ok_and(|t| t.category == TypeCategory::MutRef);
                 let mut r = if view_thunk {
-                    this.emit_value_thunk(expr, &this.sig.ret_info)?.to_string()
+                    this.emit_value_thunk(expr, &this.sig.ret_info)?
                 } else if this.sig.ret_info.category == TypeCategory::Ptr
                     && e_clean.kind() == K::CXX_NULL_PTR_LITERAL_EXPR
                 {
-                    format!("CppPtr::<{}>::null()", this.sig.ret_info.nominal_ty)
+                    RustExpr::null_ptr(false, this.sig.ret_info.nominal_ty.clone())
                 } else {
-                    this.translate_expr(expr)?.to_string()
+                    this.translate_expr(expr)?
                 };
                 if this.sig.ret_info.category == TypeCategory::Ptr {
-                    if !r.contains(".into_ptr()") && !r.contains(".as_ptr()") {
+                    if !r.contains_no_arg_method("into_ptr") && !r.contains_no_arg_method("as_ptr") {
                         if this.is_direct_oxidized_call(e_clean) {
                             if let Some(tsig) = e_clean
                                 .referenced()
@@ -1651,12 +1649,12 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                                 .cloned()
                             {
                                 if tsig.ret_info.category == TypeCategory::MutRef {
-                                    r = format!("{r}.into_ptr()");
+                                    r = r.method("into_ptr");
                                 }
                                 let ret_nom = &this.sig.ret_info.nominal_ty;
                                 if !ret_nom.is_empty()
                                     && tsig.ret_info.nominal_ty != *ret_nom
-                                    && !r.ends_with(&format!(".upcast::<{ret_nom}>()"))
+                                    && !r.ends_with_upcast(ret_nom)
                                     && (tsig.ret_info.base_nominals.contains(ret_nom)
                                         || (this.sig.ret_info.pointee_ty.is_empty()
                                             && (ret_nom == "CppType_void"
@@ -1666,7 +1664,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                                 {
                                     this.upcasts
                                         .insert((tsig.ret_info.nominal_ty.clone(), ret_nom.clone()));
-                                    r = format!("{r}.upcast::<{ret_nom}>()");
+                                    r = r.upcast(ret_nom.clone());
                                 }
                             }
                         } else if e_clean.kind() == K::DECL_REF_EXPR {
@@ -1675,7 +1673,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                                 .and_then(|rc| this.env.get(&rc.usr()))
                                 .is_some_and(|b| b.type_info.category == TypeCategory::MutRef)
                             {
-                                r = format!("{r}.into_ptr()");
+                                r = r.method("into_ptr");
                             }
                         }
                     }
@@ -1689,10 +1687,10 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                             && !ret_ti.nominal_ty.is_empty()
                             && !e_ti.nominal_ty.is_empty()
                             && e_ti.nominal_ty != ret_ti.nominal_ty
-                            && !r.ends_with(&format!(".upcast::<{}>()", ret_ti.nominal_ty))
+                            && !r.ends_with_upcast(&ret_ti.nominal_ty)
                         {
                             this.upcasts.insert((e_ti.nominal_ty, ret_ti.nominal_ty.clone()));
-                            r = format!("{r}.upcast::<{}>()", ret_ti.nominal_ty);
+                            r = r.upcast(ret_ti.nominal_ty.clone());
                         } else if matches!(
                             ret_ti.category,
                             TypeCategory::Int
@@ -1708,7 +1706,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                                 | TypeCategory::Enum
                         ) && e_ti.rust_scalar_ty != ret_ti.rust_scalar_ty
                         {
-                            r = format!("({r} as {})", ret_ti.rust_scalar_ty);
+                            r = r.cast(RustType::scalar(&ret_ti.rust_scalar_ty)).paren();
                         }
                     }
                 }
@@ -1759,11 +1757,10 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                         .ok_or_else(|| "Missing condition var in env".to_string())?;
                     let cond = this
                         .cond_var_bool_expr(rest[0], &b)
-                        .or_else(|_| this.translate_bool_expr(rest[1]))?
-                        .to_string();
+                        .or_else(|_| this.translate_bool_expr(rest[1]))?;
                     (cond, &rest[2..])
                 } else {
-                    (this.translate_bool_expr(rest[0])?.to_string(), &rest[1..])
+                    (this.translate_bool_expr(rest[0])?, &rest[1..])
                 };
                 let then_body = this.translate_scoped_branch(branches[0])?;
                 let else_body = if branches.len() >= 2 {
@@ -1775,7 +1772,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                 Ok(vec![RustStmt::Block(block)])
             });
         }
-        let cond_rust = self.translate_bool_expr(ch[0])?.to_string();
+        let cond_rust = self.translate_bool_expr(ch[0])?;
         let then_body = self.translate_scoped_branch(ch[1])?;
         let else_body = if ch.len() >= 3 {
             Some(self.translate_scoped_branch(ch[2])?)
@@ -1815,7 +1812,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                         .cond_var_bool_expr(ch[0], &b)
                         .or_else(|_| this.translate_bool_expr(ch[1]))?;
                     body.push(RustStmt::InlineIf {
-                        cond: format!("!({cond_rust})"),
+                        cond: cond_rust.paren().not(),
                         body: vec![InlineStmt::Break { label: None }],
                     });
                     body.extend(this.translate_scoped_branch(ch[2])?);
@@ -1823,7 +1820,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                 })
             });
         }
-        let cond_rust = self.translate_bool_expr(ch[0])?.to_string();
+        let cond_rust = self.translate_bool_expr(ch[0])?;
         let body = self.with_loop_target(
             LoopTarget {
                 break_lbl: lp_lbl.clone(),
@@ -1860,7 +1857,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
             None => inner_body,
         };
         body.push(RustStmt::InlineIf {
-            cond: format!("!({cond_rust})"),
+            cond: cond_rust.paren().not(),
             body: vec![InlineStmt::Break { label: None }],
         });
         Ok(vec![RustStmt::Loop { label: lp_lbl, body }])
@@ -1978,7 +1975,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                         cond.map_or(Err("no cond".to_string()), |c| this.translate_bool_expr(c))
                     })?;
                 cond_decl_stmts.push(RustStmt::InlineIf {
-                    cond: format!("!({cond_rust})"),
+                    cond: cond_rust.paren().not(),
                     body: vec![InlineStmt::Break { label: None }],
                 });
             }
@@ -1988,7 +1985,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                 None
             } else {
                 match cond {
-                    Some(c) => Some(this.translate_bool_expr(c)?.to_string()),
+                    Some(c) => Some(this.translate_bool_expr(c)?),
                     None => None,
                 }
             };
@@ -2137,9 +2134,9 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                     .get(&rest[0].usr())
                     .cloned()
                     .ok_or_else(|| "Missing switch condition var in env".to_string())?;
-                (b.rust_name, rest[2])
+                (RustExpr::ident(b.rust_name), rest[2])
             } else {
-                (this.translate_expr(rest[0])?.to_string(), rest[1])
+                (this.translate_expr(rest[0])?, rest[1])
             };
             let mut pre_arm_decls: Vec<Cursor<'tu>> = Vec::new();
             let mut arms: Vec<Vec<Cursor<'tu>>> = Vec::new();
@@ -2185,7 +2182,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                     sw_body.push(RustStmt::Let {
                         pattern: LetPattern::mut_ident("__oxid_sw"),
                         ty: None,
-                        init: Some(format!("({cond_rust}) as i64")),
+                        init: Some(cond_rust.paren().cast(RustType::scalar("i64"))),
                     });
                     for (arm_idx, arm_stmts) in arms.iter().enumerate() {
                         let mut arm_body = Vec::new();
@@ -2199,10 +2196,11 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                         arm_body.push(RustStmt::assign(
                             "__oxid_sw",
                             "=",
-                            format!("{}i64", arm_idx + 1),
+                            RustExpr::literal(format!("{}i64", arm_idx + 1)),
                         ));
                         sw_body.push(RustStmt::If {
-                            cond: format!("__oxid_sw == {arm_idx}i64"),
+                            cond: RustExpr::ident("__oxid_sw")
+                                .binary("==", RustExpr::literal(format!("{arm_idx}i64"))),
                             then_body: arm_body,
                             else_body: None,
                         });
@@ -2258,15 +2256,19 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
             return Ok(None);
         }
         if b.type_info.category == TypeCategory::Bool && op != "=" {
-            let r_bool = self.translate_bool_expr(rhs)?.to_string();
+            let r_bool = self.translate_bool_expr(rhs)?;
             if matches!(op.as_str(), "|=" | "&=" | "^=") {
                 return Ok(Some(vec![RustStmt::assign(b.rust_name, op, r_bool)]));
             }
             let bin_op = &op[..op.len() - 1];
+            let lhs_i64 = RustExpr::ident(b.rust_name.clone())
+                .cast(RustType::scalar("i64"))
+                .paren();
+            let rhs_i64 = r_bool.cast(RustType::scalar("i64")).paren();
             return Ok(Some(vec![RustStmt::assign(
-                b.rust_name.clone(),
+                b.rust_name,
                 "=",
-                format!("(({} as i64) {bin_op} ({r_bool} as i64)) != 0", b.rust_name),
+                lhs_i64.binary(bin_op, rhs_i64).paren().binary("!=", RustExpr::literal("0")),
             )]));
         }
         let next_ctx = if is_ptr_var && self.expr_borrows_this_or_local(rhs) {
@@ -2274,9 +2276,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         } else {
             self.eval_ctx
         };
-        let mut r_rhs = self
-            .with_eval_ctx(next_ctx, |this| this.translate_expr(rhs))?
-            .to_string();
+        let mut r_rhs = self.with_eval_ctx(next_ctx, |this| this.translate_expr(rhs))?;
         if b.type_info.category == TypeCategory::MutRef {
             let rhs_clean = analyzer::strip_implicit(rhs);
             if rhs_clean.kind() == K::DECL_REF_EXPR
@@ -2284,10 +2284,10 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                     .referenced()
                     .and_then(|rc| self.env.get(&rc.usr()))
                     .is_some_and(|rb| rb.type_info.category == TypeCategory::MutRef)
-                && !r_rhs.ends_with(".reborrow()")
-                && !r_rhs.ends_with(".into_mut()")
+                && !r_rhs.ends_with_no_arg_method("reborrow")
+                && !r_rhs.ends_with_no_arg_method("into_mut")
             {
-                r_rhs = format!("{r_rhs}.reborrow()");
+                r_rhs = r_rhs.method("reborrow");
             }
         }
         if op != "=" {
@@ -2301,35 +2301,42 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
             ) {
                 let bin_op = &op[..op.len() - 1];
                 if rhs_cat == TypeCategory::Float && matches!(bin_op, "+" | "-" | "*" | "/" | "%") {
+                    let lhs_f64 = RustExpr::ident(b.rust_name.clone())
+                        .cast(RustType::scalar("f64"))
+                        .paren();
+                    let rhs_f64 = r_rhs.cast(RustType::scalar("f64")).paren();
                     return Ok(Some(vec![RustStmt::assign(
-                        b.rust_name.clone(),
+                        b.rust_name,
                         "=",
-                        format!("(({} as f64) {bin_op} ({r_rhs} as f64)) as {lhs_ty}", b.rust_name),
+                        lhs_f64
+                            .binary(bin_op, rhs_f64)
+                            .paren()
+                            .cast(RustType::scalar(lhs_ty)),
                     )]));
                 }
                 if matches!(op.as_str(), "<<=" | ">>=") {
                     return Ok(Some(vec![RustStmt::assign(
                         b.rust_name,
                         op,
-                        format!("({r_rhs}) as u32"),
+                        r_rhs.paren().cast(RustType::scalar("u32")),
                     )]));
                 }
                 return Ok(Some(vec![RustStmt::assign(
                     b.rust_name,
                     op,
-                    format!("({r_rhs}) as {lhs_ty}"),
+                    r_rhs.paren().cast(RustType::scalar(lhs_ty)),
                 )]));
             }
             if b.type_info.category == TypeCategory::Float {
                 let cast_src = if rhs_cat == TypeCategory::Bool {
-                    format!("({r_rhs} as u8)")
+                    r_rhs.cast(RustType::scalar("u8")).paren()
                 } else {
-                    format!("({r_rhs})")
+                    r_rhs.paren()
                 };
                 return Ok(Some(vec![RustStmt::assign(
                     b.rust_name,
                     op,
-                    format!("{cast_src} as {lhs_ty}"),
+                    cast_src.cast(RustType::scalar(lhs_ty)),
                 )]));
             }
         }
@@ -2340,11 +2347,11 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                     && !b.type_info.nominal_ty.is_empty()
                     && !rhs_ti.nominal_ty.is_empty()
                     && rhs_ti.nominal_ty != b.type_info.nominal_ty
-                    && !r_rhs.ends_with(&format!(".upcast::<{}>()", b.type_info.nominal_ty))
+                    && !r_rhs.ends_with_upcast(&b.type_info.nominal_ty)
                 {
                     self.upcasts
                         .insert((rhs_ti.nominal_ty, b.type_info.nominal_ty.clone()));
-                    r_rhs = format!("{r_rhs}.upcast::<{}>()", b.type_info.nominal_ty);
+                    r_rhs = r_rhs.upcast(b.type_info.nominal_ty.clone());
                 } else if matches!(
                     b.type_info.category,
                     TypeCategory::Int
@@ -2360,7 +2367,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                         | TypeCategory::Enum
                 ) && rhs_ti.rust_scalar_ty != b.type_info.rust_scalar_ty
                 {
-                    r_rhs = format!("({r_rhs} as {})", b.type_info.rust_scalar_ty);
+                    r_rhs = r_rhs.cast(RustType::scalar(&b.type_info.rust_scalar_ty)).paren();
                 }
             }
         }
@@ -2406,10 +2413,10 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         {
             let void_ti = TypeInfo::void();
             let r_expr = self.emit_value_thunk(stmt, &void_ti)?;
-            return Ok(vec![RustStmt::Expr(r_expr.to_string())]);
+            return Ok(vec![RustStmt::Expr(r_expr)]);
         }
         let r_expr = self.translate_expr(stmt)?;
-        Ok(vec![RustStmt::Expr(r_expr.to_string())])
+        Ok(vec![RustStmt::Expr(r_expr)])
     }
 
     pub(super) fn translate_var_decl(
@@ -2427,7 +2434,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
             if mentions_local {
                 let void_ti = TypeInfo::void();
                 let init_call = self.emit_value_thunk(decl, &void_ti)?;
-                out.push(RustStmt::Expr(init_call.to_string()));
+                out.push(RustStmt::Expr(init_call));
             }
             return Ok(out);
         }
@@ -2448,7 +2455,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
             if mentions_local {
                 let void_ti = TypeInfo::void();
                 let init_call = self.emit_value_thunk(decl, &void_ti)?;
-                out.push(RustStmt::Expr(init_call.to_string()));
+                out.push(RustStmt::Expr(init_call));
             }
             if !analyzer::is_safe_static_var(decl) {
                 let has_ref = self.fn_cursor.walk().into_iter().any(|n| {
@@ -2467,7 +2474,11 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                     match analyzer::decide_lazy_lock_sync(inner_ty, mentions_local, false) {
                         analyzer::StaticSyncCheck::Sync => {}
                         analyzer::StaticSyncCheck::NotSync => {
-                            out.push(RustStmt::Expr("require_sync_value::<*mut ()>()".to_string()));
+                            out.push(RustStmt::Expr(RustExpr::call_turbofish(
+                                "require_sync_value",
+                                vec!["*mut ()".to_string()],
+                                Vec::new(),
+                            )));
                         }
                         analyzer::StaticSyncCheck::Undecided => {
                             return Err(format!("unverified_sync_static:{}", decl.spelling()));
@@ -2546,7 +2557,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                 this.emit_local_record_init_thunk(decl, &v_ti, &slot_name, is_non_owning_record)
             });
             self.releasing_lock_guard = None;
-            let init_call = init_res?.to_string();
+            let init_call = init_res?;
             if is_lock_guard {
                 if let Some(lock) = self.lock_field_named_by(decl) {
                     self.lock_guards.push((lock, v_name.clone()));
@@ -2574,9 +2585,9 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                 out.push(RustStmt::assign(
                     format!("_hoisted_dg_{v_name}"),
                     "=",
-                    format!("Some({drop_guard_name})"),
+                    RustExpr::call("Some", vec![RustExpr::ident(drop_guard_name)]),
                 ));
-                out.push(RustStmt::assign(v_name.clone(), "=", tmp_name));
+                out.push(RustStmt::assign(v_name.clone(), "=", RustExpr::ident(tmp_name)));
             } else {
                 out.push(RustStmt::Let {
                     pattern: LetPattern::pair((false, drop_guard_name), (true, v_name.clone())),
@@ -2634,14 +2645,14 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                 .collect();
             let r_init = if inits.is_empty() {
                 match v_ti.category {
-                    TypeCategory::Bool => "false".to_string(),
+                    TypeCategory::Bool => RustExpr::BoolLit(false),
                     TypeCategory::Int | TypeCategory::Uint | TypeCategory::Enum => {
-                        format!("0{}", v_ti.rust_scalar_ty)
+                        RustExpr::literal(format!("0{}", v_ti.rust_scalar_ty))
                     }
-                    TypeCategory::Float => format!("0.0{}", v_ti.rust_scalar_ty),
-                    TypeCategory::Ptr => format!("CppPtr::<{}>::null()", v_ti.nominal_ty),
+                    TypeCategory::Float => RustExpr::literal(format!("0.0{}", v_ti.rust_scalar_ty)),
+                    TypeCategory::Ptr => RustExpr::null_ptr(false, v_ti.nominal_ty.clone()),
                     TypeCategory::MutRef if v_ti.pointee_ty.is_empty() => {
-                        format!("CppMut::<{}>::null()", v_ti.nominal_ty)
+                        RustExpr::null_ptr(true, v_ti.nominal_ty.clone())
                     }
                     _ => {
                         return Err(format!(
@@ -2689,13 +2700,13 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                 }
                 self.with_eval_ctx(next_ctx, |this| {
                     if is_ref_local {
-                        this.emit_value_thunk(inits[0], &v_ti).map(|e| e.to_string())
+                        this.emit_value_thunk(inits[0], &v_ti)
                     } else if is_mut_ptr_local {
                         if matches!(
                             init_clean.kind(),
                             K::CXX_NULL_PTR_LITERAL_EXPR | K::GNU_NULL_EXPR
                         ) {
-                            Ok(format!("CppMut::<{}>::null()", v_ti.nominal_ty))
+                            Ok(RustExpr::null_ptr(true, v_ti.nominal_ty.clone()))
                         } else if init_clean.kind() == K::DECL_REF_EXPR
                             && init_clean
                                 .referenced()
@@ -2703,13 +2714,14 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                                 .is_some_and(|b| b.type_info.category == TypeCategory::MutRef)
                         {
                             this.translate_expr(inits[0]).map(|r| {
-                                let r = r.to_string();
-                                if r.ends_with(".into_mut()") || r.ends_with(".reborrow()") {
+                                if r.ends_with_no_arg_method("into_mut")
+                                    || r.ends_with_no_arg_method("reborrow")
+                                {
                                     r
                                 } else if this.eval_ctx.return_expr {
-                                    format!("{r}.into_mut()")
+                                    r.method("into_mut")
                                 } else {
-                                    format!("{r}.reborrow()")
+                                    r.method("reborrow")
                                 }
                             })
                         } else if this.is_direct_oxidized_call(init_clean) {
@@ -2720,16 +2732,12 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                             let target_is_mut = tsig_opt
                                 .as_ref()
                                 .is_some_and(|tsig| tsig.ret_info.category == TypeCategory::MutRef);
-                            let r = this.translate_expr(init_clean)?.to_string();
-                            let mut out = if target_is_mut {
-                                r
-                            } else {
-                                format!("{r}.reborrow()")
-                            };
+                            let r = this.translate_expr(init_clean)?;
+                            let mut out = if target_is_mut { r } else { r.method("reborrow") };
                             if let Some(tsig) = tsig_opt {
                                 if !v_ti.nominal_ty.is_empty()
                                     && tsig.ret_info.nominal_ty != v_ti.nominal_ty
-                                    && !out.ends_with(&format!(".upcast::<{}>()", v_ti.nominal_ty))
+                                    && !out.ends_with_upcast(&v_ti.nominal_ty)
                                     && (tsig.ret_info.base_nominals.contains(&v_ti.nominal_ty)
                                         || (v_ti.pointee_ty.is_empty()
                                             && (v_ti.nominal_ty == "CppType_void"
@@ -2742,18 +2750,18 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                                         tsig.ret_info.nominal_ty.clone(),
                                         v_ti.nominal_ty.clone(),
                                     ));
-                                    out = format!("{out}.upcast::<{}>()", v_ti.nominal_ty);
+                                    out = out.upcast(v_ti.nominal_ty.clone());
                                 }
                             }
                             Ok(out)
                         } else {
-                            this.emit_value_thunk(inits[0], &v_ti).map(|e| e.to_string())
+                            this.emit_value_thunk(inits[0], &v_ti)
                         }
                     } else {
-                        let mut r = this.translate_expr(inits[0])?.to_string();
+                        let mut r = this.translate_expr(inits[0])?;
                         if v_ti.category == TypeCategory::Ptr
-                            && !r.contains(".into_ptr()")
-                            && !r.contains(".as_ptr()")
+                            && !r.contains_no_arg_method("into_ptr")
+                            && !r.contains_no_arg_method("as_ptr")
                         {
                             if this.is_direct_oxidized_call(init_clean) {
                                 if let Some(tsig) = init_clean
@@ -2762,11 +2770,11 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                                     .cloned()
                                 {
                                     if tsig.ret_info.category == TypeCategory::MutRef {
-                                        r = format!("{r}.into_ptr()");
+                                        r = r.method("into_ptr");
                                     }
                                     if !v_ti.nominal_ty.is_empty()
                                         && tsig.ret_info.nominal_ty != v_ti.nominal_ty
-                                        && !r.ends_with(&format!(".upcast::<{}>()", v_ti.nominal_ty))
+                                        && !r.ends_with_upcast(&v_ti.nominal_ty)
                                         && (tsig.ret_info.base_nominals.contains(&v_ti.nominal_ty)
                                             || (v_ti.pointee_ty.is_empty()
                                                 && v_ti.nominal_ty == "CppType_void"
@@ -2777,7 +2785,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                                             tsig.ret_info.nominal_ty.clone(),
                                             v_ti.nominal_ty.clone(),
                                         ));
-                                        r = format!("{r}.upcast::<{}>()", v_ti.nominal_ty);
+                                        r = r.upcast(v_ti.nominal_ty.clone());
                                     }
                                 }
                             } else if init_clean.kind() == K::DECL_REF_EXPR {
@@ -2788,7 +2796,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                                         b.type_info.category == TypeCategory::MutRef
                                     })
                                 {
-                                    r = format!("{r}.as_ptr()");
+                                    r = r.method("as_ptr");
                                 }
                             }
                         }
@@ -2800,10 +2808,10 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                                     && !v_ti.nominal_ty.is_empty()
                                     && !init_ti.nominal_ty.is_empty()
                                     && init_ti.nominal_ty != v_ti.nominal_ty
-                                    && !r.ends_with(&format!(".upcast::<{}>()", v_ti.nominal_ty))
+                                    && !r.ends_with_upcast(&v_ti.nominal_ty)
                                 {
                                     this.upcasts.insert((init_ti.nominal_ty, v_ti.nominal_ty.clone()));
-                                    r = format!("{r}.upcast::<{}>()", v_ti.nominal_ty);
+                                    r = r.upcast(v_ti.nominal_ty.clone());
                                 } else if matches!(
                                     v_ti.category,
                                     TypeCategory::Int
@@ -2819,7 +2827,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                                         | TypeCategory::Enum
                                 ) && init_ti.rust_scalar_ty != v_ti.rust_scalar_ty
                                 {
-                                    r = format!("({r} as {})", v_ti.rust_scalar_ty);
+                                    r = r.cast(RustType::scalar(&v_ti.rust_scalar_ty)).paren();
                                 }
                             }
                         }
@@ -2827,7 +2835,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                     }
                 })?
             } else {
-                self.emit_value_thunk(decl, &v_ti)?.to_string()
+                self.emit_value_thunk(decl, &v_ti)?
             };
             if self.hoisted_vars.contains(&u) {
                 out.push(RustStmt::assign(v_name.clone(), "=", r_init));
@@ -2897,16 +2905,14 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                 } else {
                     self.eval_ctx
                 };
-                let init_call = self
-                    .with_eval_ctx(next_ctx, |this| {
-                        this.emit_record_slot_init_from_expr(
-                            init_node,
-                            &decomp_ti,
-                            &slot_name,
-                            is_non_owning,
-                        )
-                    })?
-                    .to_string();
+                let init_call = self.with_eval_ctx(next_ctx, |this| {
+                    this.emit_record_slot_init_from_expr(
+                        init_node,
+                        &decomp_ti,
+                        &slot_name,
+                        is_non_owning,
+                    )
+                })?;
                 out.push(RustStmt::Let {
                     pattern: LetPattern::pair(
                         (false, format!("_drop_guard_decomp_{slot_idx}")),
@@ -2925,9 +2931,9 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                     init: Some(init_call),
                 });
                 let arg_expr = if is_const {
-                    format!("{decomp_name}.as_ref()")
+                    RustExpr::ident(decomp_name).method("as_ref")
                 } else {
-                    format!("{decomp_name}.as_mut()")
+                    RustExpr::ident(decomp_name).method("as_mut")
                 };
                 (arg_expr, decomp_ti.nominal_ty.clone(), is_const, false)
             }
@@ -2938,17 +2944,16 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                     .with_local_ref_init(true)
                     .with_interior_ref_init(true);
                 let r_init = self
-                    .with_eval_ctx(next_ctx, |this| this.emit_value_thunk(init_node, &decomp_ti))?
-                    .to_string();
+                    .with_eval_ctx(next_ctx, |this| this.emit_value_thunk(init_node, &decomp_ti))?;
                 out.push(RustStmt::Let {
                     pattern: LetPattern::mut_ident(decomp_name.clone()),
                     ty: Some(decomp_ti.rust_type(Lifetime::Elided)),
                     init: Some(r_init),
                 });
                 let arg_expr = if is_const {
-                    decomp_name.clone()
+                    RustExpr::ident(decomp_name)
                 } else {
-                    format!("{decomp_name}.reborrow()")
+                    RustExpr::ident(decomp_name).method("reborrow")
                 };
                 (arg_expr, decomp_ti.nominal_ty.clone(), is_const, true)
             }
@@ -2960,7 +2965,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         };
 
         let proj_stmt = self.emit_decomposition_projection(
-            &proj_arg_expr,
+            proj_arg_expr,
             &decomp_nominal,
             decomp_is_const,
             decomp_by_ref,
@@ -2972,7 +2977,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
 
     pub(super) fn emit_decomposition_projection(
         &mut self,
-        proj_arg_expr: &str,
+        proj_arg_expr: RustExpr,
         decomp_nominal: &str,
         decomp_is_const: bool,
         decomp_by_ref: bool,
@@ -3102,7 +3107,10 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         Ok(RustStmt::Let {
             pattern: LetPattern::Tuple { elems: pat_elems, trailing_comma: true },
             ty: Some(RustType::Tuple { elems: let_tys, trailing_comma: true }),
-            init: Some(format!("super::{}_ffi::call_{proj_name}({proj_arg_expr})", self.module_name)),
+            init: Some(RustExpr::call(
+                format!("super::{}_ffi::call_{proj_name}", self.module_name),
+                vec![proj_arg_expr],
+            )),
         })
     }
 
@@ -3231,8 +3239,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                     self.eval_ctx
                 };
                 let r_range = self
-                    .with_eval_ctx(next_ctx, |this| this.emit_value_thunk(range_expr, &ref_ti))?
-                    .to_string();
+                    .with_eval_ctx(next_ctx, |this| this.emit_value_thunk(range_expr, &ref_ti))?;
                 pre_loop_stmts.push(RustStmt::Let {
                     pattern: LetPattern::ident("__oxid_range_borrow"),
                     ty: Some(RustType::cpp_ref(Lifetime::Elided, range_nom.clone())),
@@ -3253,17 +3260,16 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                         self.eval_ctx
                     };
                     let r_range = self
-                        .with_eval_ctx(next_ctx, |this| this.emit_value_thunk(range_expr, &range_ti))?
-                        .to_string();
-                    let as_const_op = if range_ti.category == TypeCategory::MutRef {
-                        ".into_const()"
+                        .with_eval_ctx(next_ctx, |this| this.emit_value_thunk(range_expr, &range_ti))?;
+                    let as_const_method = if range_ti.category == TypeCategory::MutRef {
+                        "into_const"
                     } else {
-                        ".as_const()"
+                        "as_const"
                     };
                     pre_loop_stmts.push(RustStmt::Let {
                         pattern: LetPattern::ident("__oxid_range_borrow"),
                         ty: Some(RustType::cpp_ref(Lifetime::Elided, ptr_nom.clone())),
-                        init: Some(format!("({r_range}){as_const_op}")),
+                        init: Some(r_range.paren().method(as_const_method)),
                     });
                     Some(ptr_nom)
                 } else {
@@ -3282,16 +3288,14 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                     } else {
                         self.eval_ctx
                     };
-                    let init_call = self
-                        .with_eval_ctx(next_ctx, |this| {
-                            this.emit_record_slot_init_from_expr(
-                                range_expr,
-                                &range_ti,
-                                &r_slot_name,
-                                is_non_owning_range && !is_snapshot_iter,
-                            )
-                        })?
-                        .to_string();
+                    let init_call = self.with_eval_ctx(next_ctx, |this| {
+                        this.emit_record_slot_init_from_expr(
+                            range_expr,
+                            &range_ti,
+                            &r_slot_name,
+                            is_non_owning_range && !is_snapshot_iter,
+                        )
+                    })?;
                     pre_loop_stmts.push(RustStmt::Let {
                         pattern: LetPattern::pair(
                             (false, format!("_drop_guard_range_{r_slot_idx}")),
@@ -3309,7 +3313,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                     pre_loop_stmts.push(RustStmt::Let {
                         pattern: LetPattern::ident("__oxid_range_borrow"),
                         ty: Some(RustType::cpp_ref(Lifetime::Elided, range_nom.clone())),
-                        init: Some("__oxid_range_rec.as_ref()".to_string()),
+                        init: Some(RustExpr::ident("__oxid_range_rec").method("as_ref")),
                     });
                     Some(range_nom)
                 }
@@ -3366,17 +3370,17 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                     let proj_arg = match var_ti.category {
                         TypeCategory::ScopedRecord => {
                             if lv_is_const {
-                                format!("{var_name}.as_ref()")
+                                RustExpr::ident(var_name.clone()).method("as_ref")
                             } else {
-                                format!("{var_name}.as_mut()")
+                                RustExpr::ident(var_name.clone()).method("as_mut")
                             }
                         }
-                        TypeCategory::ConstRef => var_name.clone(),
-                        TypeCategory::MutRef => format!("{var_name}.reborrow()"),
-                        _ => var_name.clone(),
+                        TypeCategory::ConstRef => RustExpr::ident(var_name.clone()),
+                        TypeCategory::MutRef => RustExpr::ident(var_name.clone()).method("reborrow"),
+                        _ => RustExpr::ident(var_name.clone()),
                     };
                     decomp_proj_stmt = Some(this.emit_decomposition_projection(
-                        &proj_arg,
+                        proj_arg,
                         &var_ti.nominal_ty,
                         lv_is_const,
                         lv_by_ref,
@@ -3405,7 +3409,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         block.push(RustStmt::Let {
             pattern: LetPattern::mut_ident("__oxid_iter_idx"),
             ty: Some(RustType::usize_ty()),
-            init: Some("0".to_string()),
+            init: Some(RustExpr::literal("0")),
         });
         let mut loop_body = Vec::new();
         if let Some((_, _, slot_idx)) = elem_slot_info {
@@ -3433,7 +3437,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         if let Some(proj) = decomp_proj_stmt {
             loop_body.push(proj);
         }
-        loop_body.push(RustStmt::assign("__oxid_iter_idx", "+=", "1"));
+        loop_body.push(RustStmt::assign("__oxid_iter_idx", "+=", RustExpr::literal("1")));
         loop_body.extend(body_stmts);
         block.push(RustStmt::While {
             label: lp_lbl,
@@ -3441,7 +3445,10 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
             body: loop_body,
         });
         if has_range_borrow {
-            block.push(RustStmt::Expr("keep_alive(__oxid_range_borrow)".to_string()));
+            block.push(RustStmt::Expr(RustExpr::call(
+                "keep_alive",
+                vec![RustExpr::ident("__oxid_range_borrow")],
+            )));
         }
         Ok(vec![RustStmt::Block(block)])
     }
@@ -3453,7 +3460,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         elem_ti: &TypeInfo,
         elem_slot: Option<(&str, bool)>,
         hold_loop_borrow: bool,
-    ) -> Result<(String, String, Option<RustStmt>), String> {
+    ) -> Result<(RustExpr, RustExpr, Option<RustStmt>), String> {
         let has_idx = self.next_thunk_idx();
         let has_name = format!("__oxid_thunk_{}_{has_idx}_has", self.mod_prefix);
         let get_name = format!("__oxid_thunk_{}_{has_idx}_get", self.mod_prefix);
@@ -3479,7 +3486,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                                 Lifetime::Elided,
                                 self.sig.this_nominal.clone(),
                             )),
-                            init: Some("__oxid_this.borrow_const()".to_string()),
+                            init: Some(RustExpr::ident("__oxid_this").method("borrow_const")),
                         });
                     }
                     first.wrapper_rust_ty =
@@ -3507,7 +3514,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                             range_borrow_init = Some(RustStmt::Let {
                                 pattern: LetPattern::ident("__oxid_range_borrow"),
                                 ty: Some(RustType::cpp_ref(Lifetime::Elided, nom.clone())),
-                                init: Some(format!("{base_var}.borrow_const()")),
+                                init: Some(RustExpr::ident(base_var).method("borrow_const")),
                             });
                             first.wrapper_rust_ty = RustType::cpp_ref(Lifetime::Param(0), nom);
                             first.wrapper_to_raw = "p0.raw()".to_string();
@@ -3692,12 +3699,13 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
             });
         }
 
-        let has_call =
-            format!("super::{}_ffi::call_{has_name}({})", self.module_name, caller_p.join(", "));
-        let get_call = format!(
-            "super::{}_ffi::call_{get_name}({})",
-            self.module_name,
-            get_caller_p.join(", ")
+        let has_call = RustExpr::call(
+            format!("super::{}_ffi::call_{has_name}", self.module_name),
+            caller_p.into_iter().map(RustExpr::Raw).collect(),
+        );
+        let get_call = RustExpr::call(
+            format!("super::{}_ffi::call_{get_name}", self.module_name),
+            get_caller_p.into_iter().map(RustExpr::Raw).collect(),
         );
         Ok((has_call, get_call, range_borrow_init))
     }

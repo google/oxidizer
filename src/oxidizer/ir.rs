@@ -740,6 +740,40 @@ impl RustExpr {
         }
     }
 
+    pub(super) fn contains_no_arg_method(&self, target: &str) -> bool {
+        match self {
+            Self::MethodCall { receiver, method, turbofish, args } => {
+                (method == target && turbofish.is_empty() && args.is_empty())
+                    || receiver.contains_no_arg_method(target)
+                    || args.iter().any(|a| a.contains_no_arg_method(target))
+            }
+            Self::Call { args, .. } => args.iter().any(|a| a.contains_no_arg_method(target)),
+            Self::Paren(e)
+            | Self::Unary { expr: e, .. }
+            | Self::Cast { expr: e, .. }
+            | Self::Ref { expr: e, .. } => e.contains_no_arg_method(target),
+            Self::Binary { lhs, rhs, .. } => {
+                lhs.contains_no_arg_method(target) || rhs.contains_no_arg_method(target)
+            }
+            Self::IfExpr { cond, then_expr, else_expr } => {
+                cond.contains_no_arg_method(target)
+                    || then_expr.contains_no_arg_method(target)
+                    || else_expr.contains_no_arg_method(target)
+            }
+            Self::InlineBlock { stmts, tail } => {
+                let needle = format!(".{target}()");
+                stmts.iter().any(|s| s.contains(&needle)) || tail.contains_no_arg_method(target)
+            }
+            Self::BlockExpr { prefix, tail, .. } => {
+                let needle = format!(".{target}()");
+                render_stmts(prefix, 0).iter().any(|l| l.contains(&needle))
+                    || tail.as_deref().is_some_and(|t| t.contains_no_arg_method(target))
+            }
+            Self::Raw(s) => s.contains(&format!(".{target}()")),
+            Self::Ident(_) | Self::BoolLit(_) | Self::Literal(_) | Self::NullPtr { .. } => false,
+        }
+    }
+
     pub(super) fn contains_thunk_call(&self) -> bool {
         match self {
             Self::Call { callee, args, .. } => {
@@ -909,17 +943,17 @@ pub(super) enum RustStmt {
     },
     InlineBlock(Vec<InlineStmt>),
     If {
-        cond: String,
+        cond: RustExpr,
         then_body: Vec<RustStmt>,
         else_body: Option<Vec<RustStmt>>,
     },
     InlineIf {
-        cond: String,
+        cond: RustExpr,
         body: Vec<InlineStmt>,
     },
     While {
         label: Option<String>,
-        cond: String,
+        cond: RustExpr,
         body: Vec<RustStmt>,
     },
     Loop {
@@ -929,22 +963,22 @@ pub(super) enum RustStmt {
     Let {
         pattern: LetPattern,
         ty: Option<RustType>,
-        init: Option<String>,
+        init: Option<RustExpr>,
     },
     Assign {
         lhs: String,
         op: String,
-        rhs: String,
+        rhs: RustExpr,
     },
-    Return(Option<String>),
+    Return(Option<RustExpr>),
     Break {
         label: Option<String>,
     },
     Continue {
         label: Option<String>,
     },
-    Assert(String),
-    Expr(String),
+    Assert(RustExpr),
+    Expr(RustExpr),
     Unreachable,
 }
 
@@ -952,9 +986,9 @@ impl RustStmt {
     pub(super) fn assign(
         lhs: impl Into<String>,
         op: impl Into<String>,
-        rhs: impl Into<String>,
+        rhs: RustExpr,
     ) -> Self {
-        Self::Assign { lhs: lhs.into(), op: op.into(), rhs: rhs.into() }
+        Self::Assign { lhs: lhs.into(), op: op.into(), rhs }
     }
 
     pub(super) fn render_into(&self, indent: usize, out: &mut Vec<String>) {
@@ -1212,15 +1246,18 @@ mod tests {
                         label: "__oxid_lbl_done".to_string(),
                         body: vec![
                             RustStmt::InlineIf {
-                                cond: "!(x != 0)".to_string(),
+                                cond: RustExpr::ident("x")
+                                    .binary("!=", RustExpr::literal("0"))
+                                    .paren()
+                                    .not(),
                                 body: vec![InlineStmt::Break {
                                     label: Some("__oxid_lbl_done".to_string()),
                                 }],
                             },
-                            RustStmt::assign("x", "+=", "1i32"),
+                            RustStmt::assign("x", "+=", RustExpr::literal("1i32")),
                         ],
                     },
-                    RustStmt::Return(Some("x".to_string())),
+                    RustStmt::Return(Some(RustExpr::ident("x"))),
                 ],
             }],
         };
@@ -1270,6 +1307,8 @@ mod tests {
             vec![RustExpr::ident("x").method("as_ptr")],
         );
         assert!(thunk.contains_thunk_call());
+        assert!(thunk.contains_no_arg_method("as_ptr"));
+        assert!(!thunk.contains_no_arg_method("into_ptr"));
         assert_eq!(
             thunk.to_string(),
             "super::m_ffi::call___oxid_thunk_m_0_0::<'s>(x.as_ptr())"
