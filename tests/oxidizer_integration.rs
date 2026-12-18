@@ -1498,6 +1498,10 @@ fn unified_chrome_contracts_cover_inline_namespaces_and_audit_mode() {
 struct _JNIEnv {};
 
 namespace base {
+struct Feature {
+  const char* const name;
+  void* const tagged_state;
+};
 namespace internal {
 class CheckedLock {};
 template <class LockType>
@@ -1550,6 +1554,13 @@ class Vector {};
 }  // namespace blink
 
 void ext_use_jni(_JNIEnv* env);
+bool observe_feature(const base::Feature& f);
+
+static const base::Feature kDemoFeature{"Demo", nullptr};
+
+bool read_base_feature_ok() {
+  return observe_feature(kDemoFeature);
+}
 
 void pass_jni_env_ok(_JNIEnv* env) {
   ext_use_jni(env);
@@ -1609,6 +1620,7 @@ void post_blink_sv_bad(blink::StringView sv) {
         &["-std=c++20"],
     );
     let map = by_name(&fns);
+    assert_eq!(map["read_base_feature_ok"].verdict, "oxidizable");
     assert_eq!(map["pass_jni_env_ok"].verdict, "oxidizable");
     assert_eq!(map["CheckedLockHolder::read_locked_ok"].verdict, "oxidizable");
     assert_eq!(map["CheckedLockHolder::read_unlocked_bad"].verdict, "non_oxidizable");
@@ -1642,6 +1654,7 @@ void post_blink_sv_bad(blink::StringView sv) {
         String::from_utf8_lossy(&out.stderr)
     );
     let audit = fs::read_to_string(&audit_path).unwrap();
+    assert!(audit.contains("\"type:base::Feature\""), "audit:\n{audit}");
     assert!(audit.contains("\"type:absl::InlinedVector\""), "audit:\n{audit}");
     assert!(audit.contains("\"type:base::flat_tree_internal::flat_tree\""), "audit:\n{audit}");
     assert!(audit.contains("\"type:base::internal::CheckedLock\""), "audit:\n{audit}");

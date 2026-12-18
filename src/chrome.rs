@@ -249,6 +249,8 @@ const TYPE_CONTRACTS: &[(&str, &[&str])] = &[
     ("_jobject", &["rust::runtime_owned"]),
     ("base::raw_ptr", &["gsl::Pointer", "rust::raw_ptr"]),
     ("base::raw_ref", &["gsl::Pointer", "rust::raw_ptr"]),
+    ("base::Feature", &["rust::send", "rust::sync"]),
+    ("base::FeatureWithCountryRestriction", &["rust::send", "rust::sync"]),
     ("base::android::FeatureMap", &["rust::send", "rust::sync"]),
     ("base::Location", &["rust::send", "rust::sync"]),
     ("base::TaskRunner", &["rust::send", "rust::sync"]),
