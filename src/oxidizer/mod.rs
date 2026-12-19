@@ -815,7 +815,7 @@ fn oxidize_file_per_function_inner(
     // TU: a function taken out of the module later keeps contributing what
     // its body says (its parameters' escapes and callback requirements),
     // which does not depend on its translation succeeding.
-    let fx = analyzer::compute_tu_effects(&all_funcs);
+    let fx = analyzer::compute_tu_effects(tu.cursor(), &all_funcs);
     let qname_of: HashMap<String, String> =
         all_funcs.iter().map(|f| (f.cursor.usr(), f.qname.clone())).collect();
     // usr -> verification of a function taken out of the module.

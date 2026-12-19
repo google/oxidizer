@@ -37,6 +37,7 @@ struct ThunkAnalysis {
     has_external_call: bool,
     has_self_mut_call: bool,
     has_scott_meyers_mut: bool,
+    has_manual_dealloc: bool,
     accessed_fields: BTreeMap<String, (bool, bool, bool)>,
     accessed_ptr_fields: HashSet<String>,
     scalar_fields: HashSet<String>,
@@ -81,6 +82,29 @@ fn enclosing_lambda_within<'tu>(
         if a.key() == limit.key() {
             break;
         }
+        anc = analyzer::parent_of(parents, a);
+    }
+    None
+}
+
+/// Like `enclosing_lambda_within`, but matches only nodes inside a lambda's
+/// `COMPOUND_STMT` body (not capture initializers, which execute eagerly in
+/// the enclosing scope and are not translated into the companion lambda fn).
+fn enclosing_lambda_body_within<'tu>(
+    parents: &analyzer::Parents<'tu>,
+    node: Cursor<'tu>,
+    limit: Cursor<'tu>,
+) -> Option<Cursor<'tu>> {
+    let mut prev = node;
+    let mut anc = analyzer::parent_of(parents, node);
+    while let Some(a) = anc {
+        if a.kind() == K::LAMBDA_EXPR && prev.kind() == K::COMPOUND_STMT {
+            return Some(a);
+        }
+        if a.key() == limit.key() {
+            break;
+        }
+        prev = a;
         anc = analyzer::parent_of(parents, a);
     }
     None
@@ -512,7 +536,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         let Some(lock) = analyzer::guarded_by_lock(f) else {
             return Ok(());
         };
-        let enclosing_lam = enclosing_lambda_within(&self.parents, n, expr);
+        let enclosing_lam = enclosing_lambda_body_within(&self.parents, n, expr);
         if enclosing_lam.is_some_and(|lam| self.translated_lambdas.contains(&lam.key())) {
             return Ok(());
         }
@@ -635,50 +659,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         if !lock.contains("::") {
             return true;
         }
-        let mut cur = match mref.children().first() {
-            Some(&c) => c,
-            None => return false,
-        };
-        let mut saw_smart_ptr_deref = false;
-        for _ in 0..8 {
-            cur = analyzer::strip_implicit(cur);
-            match cur.kind() {
-                K::DECL_REF_EXPR => {
-                    return cur.referenced().is_some_and(|base| {
-                        !(saw_smart_ptr_deref && base.ty().canonical().kind() == TK::POINTER)
-                            && !base.is_thread_local()
-                            && !analyzer::var_is_reassigned(base)
-                            && (base.kind() == K::PARM_DECL
-                                || (base.kind() == K::VAR_DECL
-                                    && base.storage_class() != StorageClass::STATIC
-                                    && !analyzer::is_non_owning_type(base.ty())))
-                    });
-                }
-                K::UNARY_OPERATOR
-                    if matches!(cur.unary_operator_spelling().as_str(), "*" | "&") =>
-                {
-                    if saw_smart_ptr_deref {
-                        return false;
-                    }
-                    let ch = expr_children(cur);
-                    if ch.len() != 1 {
-                        return false;
-                    }
-                    cur = ch[0];
-                }
-                K::CALL_EXPR => {
-                    let Some(callee) = cur.referenced() else { return false };
-                    if !matches!(callee.spelling().as_str(), "operator->" | "operator*" | "get") {
-                        return false;
-                    }
-                    let Some(recv) = analyzer::call_parts(cur).receiver else { return false };
-                    saw_smart_ptr_deref = true;
-                    cur = recv;
-                }
-                _ => return false,
-            }
-        }
-        false
+        analyzer::member_base_is_stable(self.fn_cursor, mref)
     }
 
     /// Every `rust::lock` field referenced anywhere inside `expr`, used to fail
@@ -756,6 +737,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                 return false;
             };
             let library_or_implicit = r.is_in_system_header()
+                || crate::abseil::is_trusted_library_decl(r)
                 || (r.is_defaulted_method() && analyzer::special_members_are_inert(m.ty(), 0));
             library_or_implicit && analyzer::call_args(m).into_iter().all(analyzer::posted_arg_is_inert)
         };
@@ -798,7 +780,27 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                 continue;
             }
             match n.kind() {
-                K::LAMBDA_EXPR => continue,
+                K::LAMBDA_EXPR => return false,
+                K::INIT_LIST_EXPR | K::CXX_PAREN_LIST_INIT_EXPR => {
+                    let has_mut_ref_or_ptr_field = |ct: Type<'tu>| {
+                        ct.fields().into_iter().any(|f| {
+                            let fc = f.ty().canonical();
+                            matches!(
+                                fc.kind(),
+                                TK::LVALUEREFERENCE | TK::RVALUEREFERENCE | TK::POINTER
+                            ) && !analyzer::is_const_type(fc.pointee())
+                        })
+                    };
+                    let ct = n.ty().canonical();
+                    if has_mut_ref_or_ptr_field(ct)
+                        || ct
+                            .base_classes()
+                            .into_iter()
+                            .any(|b| has_mut_ref_or_ptr_field(b.ty().canonical()))
+                    {
+                        return false;
+                    }
+                }
                 K::CXX_DELETE_EXPR => return false,
                 K::BINARY_OPERATOR | K::COMPOUND_ASSIGN_OPERATOR => {
                     let op = n.binary_operator_spelling();
@@ -835,7 +837,10 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
     pub(super) fn is_pure_read_projection_callee(callee: Cursor<'tu>) -> bool {
         let cls = analyzer::owning_class(callee);
         let name = callee.spelling();
-        if matches!(name.as_str(), "operator()" | "Run" | "Notify")
+        if matches!(name.as_str(), "Run" | "Notify")
+            || (name == "operator()"
+                && !(analyzer::is_readonly_std_ranges_cpo(callee, cls)
+                    && !analyzer::system_callee_runs_foreign_code(callee, cls)))
             || analyzer::decl_has_attr(cls, "rust::fn_mut")
             || analyzer::decl_has_attr(cls, "rust::snapshot_iter")
             || analyzer::decl_has_attr(cls, "rust::reentrant")
@@ -844,15 +849,24 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
             return false;
         }
         if callee.kind() == K::CONSTRUCTOR {
-            return analyzer::decl_has_attr(cls, "gsl::Pointer")
+            if analyzer::decl_has_attr(cls, "rust::weak") {
+                return true;
+            }
+            if analyzer::decl_has_attr(cls, "gsl::Pointer")
                 || analyzer::decl_has_attr(cls, "rust::raw_ptr")
-                || analyzer::decl_has_attr(cls, "rust::weak");
+            {
+                return cls.is_some_and(|c| analyzer::view_type_is_const_only(c.ty()));
+            }
+            return false;
         }
         if matches!(callee.kind(), K::CXX_METHOD | K::CONVERSION_FUNCTION)
             && !callee.is_static_method()
         {
             let trusted_container = callee.is_in_system_header()
-                || cls.is_some_and(|c| c.is_in_system_header())
+                || crate::abseil::is_trusted_library_decl(callee)
+                || cls.is_some_and(|c| {
+                    c.is_in_system_header() || crate::abseil::is_trusted_library_decl(c)
+                })
                 || analyzer::decl_has_attr(cls, "rust::container")
                 || analyzer::decl_has_attr(cls, "rust::box")
                 || analyzer::decl_has_attr(cls, "rust::rc")
@@ -880,7 +894,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
             if name == "operator[]" {
                 let is_map = cls.is_some_and(|c| {
                     let cn = c.spelling();
-                    cn.ends_with("map") || cn.ends_with("Map")
+                    cn.ends_with("map") || cn.ends_with("Map") || cn.contains("_map_")
                 });
                 return !is_map;
             }
@@ -938,6 +952,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
             has_external_call: false,
             has_self_mut_call: false,
             has_scott_meyers_mut: false,
+            has_manual_dealloc: false,
             accessed_fields: BTreeMap::new(),
             accessed_ptr_fields: HashSet::new(),
             scalar_fields: HashSet::new(),
@@ -952,6 +967,11 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
             self.update_local_ref_alias_tracking(expr, &mut state);
         let hazards =
             self.compute_this_thunk_hazards(expr, &lifted_keys, had_aliased_local_ref, &state);
+        if state.has_manual_dealloc && !(self.sig.has_this && hazards.has_delete_this) {
+            state
+                .result_checks
+                .push("require_owned_dealloc::<()>(CppMut::<()>::null());".to_string());
+        }
 
         if self.sig.has_this
             && (state.needs_this
@@ -1262,7 +1282,9 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                     self.saw_guard_temporary = true;
                 }
                 if let Some((kind, _)) = analyzer::classify_call(n, self.sig.owner, self.fx) {
-                    state.has_external_call = true;
+                    if !analyzer::lambda_call_op_touches_only_mut_ref_captures(n, self.fx) {
+                        state.has_external_call = true;
+                    }
                     if kind == "self_mut" {
                         state.has_self_mut_call = true;
                     }
@@ -1298,85 +1320,330 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                 self.check_thunk_stmt_expr_temps(n);
             }
             if n.kind() == K::LAMBDA_EXPR {
-                if let Some(entries) = analyzer::lambda_introducer(n) {
-                    let mut init_toks: Vec<String> = Vec::new();
-                    for entry in entries {
-                        if let IntroducerEntry::Named { init_tokens, .. } = entry {
-                            init_toks.extend(init_tokens);
-                        }
-                    }
-                    if !init_toks.is_empty() {
-                        if let Some(owner) = self.sig.owner {
-                            if !matches!(self.fn_cursor.kind(), K::CONSTRUCTOR | K::DESTRUCTOR) {
-                                for tok in &init_toks {
-                                    if let Some(lock) =
-                                        analyzer::class_guarded_field_lock(owner, tok)
-                                    {
-                                        if self.is_lock_untracked(&lock) {
-                                            return Err(format!(
-                                                "thread_safety:lock_state_not_tracked:{tok}"
-                                            ));
-                                        }
-                                        if self.active_lock_guard(&lock).is_none() {
-                                            return Err(format!(
-                                                "thread_safety:guarded_field_without_lock:{tok}"
-                                            ));
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        // Check guarded fields on tracked parameters/locals too
-                        // (e.g. `[x = box.v_]()` in a free function or method).
-                        let decls: Vec<Cursor<'tu>> = self
+                // Libclang emits by-value init-capture expressions as children
+                // of `LAMBDA_EXPR` (checked directly by the normal AST walk
+                // via `enclosing_lambda_body_within`), but drops the top-level
+                // target lvalue for by-reference init-captures (`[&x = v_]`).
+                let lam_off = n.extent().start_offset;
+                let lookup_scoped_local = |id: &str| -> Option<Cursor<'tu>> {
+                    let best_var = self
+                        .fn_cursor
+                        .walk()
+                        .into_iter()
+                        .filter(|d| {
+                            d.kind() == K::VAR_DECL
+                                && d.storage_class() != StorageClass::STATIC
+                                && d.spelling() == id
+                                && self.env.contains_key(&d.usr())
+                                && d.extent().start_offset < lam_off
+                                && analyzer::parent_of(&self.parents, *d)
+                                    .and_then(|p| analyzer::parent_of(&self.parents, p))
+                                    .is_none_or(|sc| {
+                                        analyzer::is_ancestor_of(&self.parents, sc, n)
+                                    })
+                        })
+                        .max_by_key(|d| d.extent().start_offset);
+                    best_var.or_else(|| {
+                        self.sig
+                            .param_infos
+                            .iter()
+                            .find(|(p, _)| p.spelling() == id)
+                            .map(|(p, _)| *p)
+                    })
+                };
+                let body_init_types: HashMap<String, Type<'tu>> = n
+                    .walk()
+                    .into_iter()
+                    .filter(|c| c.kind() == K::DECL_REF_EXPR)
+                    .filter_map(|c| c.referenced())
+                    .filter(|d| d.kind() == K::VAR_DECL && !self.env.contains_key(&d.usr()))
+                    .map(|d| (d.spelling(), d.ty()))
+                    .collect();
+                let cap_fields = n.ty().fields();
+                let has_ref_field = cap_fields.iter().any(|f| {
+                    matches!(
+                        f.ty().canonical().kind(),
+                        TK::LVALUEREFERENCE | TK::RVALUEREFERENCE
+                    )
+                });
+                if has_ref_field {
+                    let context_has_locks = self
+                        .sig
+                        .owner
+                        .is_some_and(|o| analyzer::type_contains_lock_field(o.ty()))
+                        || self
                             .sig
                             .param_infos
                             .iter()
-                            .map(|(p, _)| *p)
-                            .chain(self.fn_cursor.walk().into_iter().filter(|c| {
-                                c.kind() == K::VAR_DECL && self.env.contains_key(&c.usr())
-                            }))
-                            .collect();
-                        for decl in decls {
-                            let dname = decl.spelling();
-                            if !init_toks.iter().any(|t| t == &dname) {
-                                continue;
+                            .any(|(p, _)| analyzer::type_contains_lock_field(p.ty()))
+                        || n.children().into_iter().any(|c| {
+                            c.kind() != K::COMPOUND_STMT
+                                && analyzer::type_contains_lock_field(c.ty())
+                        });
+                    match analyzer::lambda_introducer(n) {
+                        None => {
+                            if analyzer::lambda_has_capture_children(n) && context_has_locks {
+                                return Err(
+                                    "thread_safety:guarded_field_without_lock:lambda_ref_init_capture"
+                                        .to_string(),
+                                );
                             }
-                            let mut ct = analyzer::strip_ref(decl.ty()).canonical();
-                            if ct.kind() == TK::POINTER {
-                                ct = ct.pointee().canonical();
-                            } else if analyzer::type_has_attr(ct, "rust::box")
-                                || analyzer::type_has_attr(ct, "rust::rc")
-                                || analyzer::type_has_attr(ct, "rust::weak")
-                            {
-                                if let Some(inner) = ct.template_argument_type(0) {
-                                    ct = inner.canonical();
-                                }
-                            }
-                            let Some(cls) = analyzer::type_decl(ct) else {
-                                continue;
-                            };
-                            let base_usr = decl.usr();
-                            for tok in &init_toks {
-                                if let Some(lock) = analyzer::class_guarded_field_lock(cls, tok) {
-                                    let lock_key = format!("{base_usr}::{lock}");
-                                    if self.is_lock_untracked(&lock)
-                                        || self.is_lock_untracked(&lock_key)
-                                    {
-                                        return Err(format!(
-                                            "thread_safety:lock_state_not_tracked:{tok}"
-                                        ));
+                        }
+                        Some(entries) => {
+                            let var_refs = analyzer::lambda_var_ref_names(n);
+                            let has_default =
+                                entries.iter().any(|e| matches!(e, IntroducerEntry::Default));
+                            let mut explicit_idx = 0usize;
+                            for entry in &entries {
+                                match entry {
+                                    IntroducerEntry::Default => continue,
+                                    IntroducerEntry::This => {
+                                        explicit_idx += 1;
+                                        continue;
                                     }
-                                    if self.active_lock_guard(&lock_key).is_none() {
-                                        return Err(format!(
-                                            "thread_safety:guarded_field_without_lock:{tok}"
-                                        ));
+                                    IntroducerEntry::Named { by_ref, name, init_tokens } => {
+                                        let field_idx = explicit_idx;
+                                        explicit_idx += 1;
+                                        let is_macro_like = !var_refs.contains(name)
+                                            && !body_init_types.contains_key(name)
+                                            && !(*by_ref
+                                                && init_tokens.first().map(String::as_str)
+                                                    == Some("="));
+                                        if is_macro_like {
+                                            if context_has_locks {
+                                                return Err(
+                                                    "thread_safety:guarded_field_without_lock:lambda_ref_init_capture"
+                                                        .to_string(),
+                                                );
+                                            }
+                                            continue;
+                                        }
+                                        if !*by_ref || init_tokens.is_empty() {
+                                            continue;
+                                        }
+                                        let toks: Vec<&str> =
+                                            init_tokens.iter().map(String::as_str).collect();
+                                        let target = match toks.as_slice() {
+                                            ["=", id] | ["(", id, ")"] | ["{", id, "}"] => {
+                                                Some((false, *id))
+                                            }
+                                            ["=", "this", "->", id]
+                                            | ["(", "this", "->", id, ")"]
+                                            | ["{", "this", "->", id, "}"] => Some((true, *id)),
+                                            _ => None,
+                                        };
+                                        let Some((explicit_this, id)) = target else {
+                                            if context_has_locks {
+                                                return Err(
+                                                    "thread_safety:guarded_field_without_lock:lambda_ref_init_capture"
+                                                        .to_string(),
+                                                );
+                                            }
+                                            continue;
+                                        };
+                                        if !explicit_this && lookup_scoped_local(id).is_some() {
+                                            continue;
+                                        }
+                                        if let Some(f) = self
+                                            .sig
+                                            .owner
+                                            .and_then(|o| analyzer::find_owner_field(o, id))
+                                        {
+                                            let fname = f.spelling();
+                                            let cap_field_ty = body_init_types
+                                                .get(name)
+                                                .copied()
+                                                .or_else(|| {
+                                                    cap_fields
+                                                        .iter()
+                                                        .find(|cf| cf.spelling() == *name)
+                                                        .map(|cf| cf.ty())
+                                                })
+                                                .or_else(|| {
+                                                    (!has_default)
+                                                        .then(|| {
+                                                            cap_fields
+                                                                .get(field_idx)
+                                                                .map(|cf| cf.ty())
+                                                        })
+                                                        .flatten()
+                                                });
+                                            let mutate = cap_field_ty.map_or_else(
+                                                || !analyzer::is_const_type(f.ty()),
+                                                |ft| !analyzer::is_const_type(analyzer::strip_ref(ft)),
+                                            );
+                                            state.needs_this = true;
+                                            if analyzer::non_owning_ptr(f)
+                                                || analyzer::is_unique_ptr_type(f.ty())
+                                            {
+                                                state.accessed_ptr_fields.insert(fname.clone());
+                                            }
+                                            let fk = f.ty().canonical().kind();
+                                            if (2..=23).contains(&fk.0) || fk == TK::ENUM {
+                                                state.scalar_fields.insert(fname.clone());
+                                            }
+                                            let acc = state
+                                                .accessed_fields
+                                                .entry(fname.clone())
+                                                .or_insert((false, false, false));
+                                            acc.0 |= mutate;
+                                            if let Some(lock) = analyzer::guarded_by_lock(f) {
+                                                if !self.lambda_runs_synchronously_while_locked(n) {
+                                                    return Err(format!(
+                                                        "thread_safety:guarded_field_without_lock:{fname}"
+                                                    ));
+                                                }
+                                                if matches!(
+                                                    self.fn_cursor.kind(),
+                                                    K::CONSTRUCTOR | K::DESTRUCTOR
+                                                ) {
+                                                    analyzer::note_assumption(
+                                                        "lock_exclusive:ctor_dtor",
+                                                    );
+                                                    state.lock_held_fields.insert(fname);
+                                                } else {
+                                                    if self.is_lock_untracked(&lock) {
+                                                        return Err(format!(
+                                                            "thread_safety:lock_state_not_tracked:{fname}"
+                                                        ));
+                                                    }
+                                                    let Some(guard) = self
+                                                        .active_lock_guard(&lock)
+                                                        .map(str::to_string)
+                                                    else {
+                                                        return Err(format!(
+                                                            "thread_safety:guarded_field_without_lock:{fname}"
+                                                        ));
+                                                    };
+                                                    analyzer::note_assumption(format!(
+                                                        "lock_held:{lock}"
+                                                    ));
+                                                    state.lock_held_fields.insert(fname);
+                                                    if !self.lock_guards_for_result.contains(&guard)
+                                                    {
+                                                        self.lock_guards_for_result.push(guard);
+                                                    }
+                                                }
+                                            }
+                                        } else if context_has_locks {
+                                            return Err(
+                                                "thread_safety:guarded_field_without_lock:lambda_ref_init_capture"
+                                                    .to_string(),
+                                            );
+                                        }
                                     }
                                 }
                             }
                         }
                     }
                 }
+                // Libclang 21 drops `VAR_DECL` init-capture children under
+                // `LAMBDA_EXPR`, and closure `FieldDecl`s have empty spellings,
+                // so resolve each init-capture's type from body references or
+                // positional closure fields.
+                if !n.children().iter().any(|c| c.kind() == K::VAR_DECL) {
+                    let has_mut_ref_field = cap_fields.iter().any(|f| {
+                        let fc = f.ty().canonical();
+                        matches!(fc.kind(), TK::LVALUEREFERENCE | TK::RVALUEREFERENCE)
+                            && !analyzer::is_const_type(fc.pointee())
+                    });
+                    let field_type_borrows = |ft: Type<'tu>| {
+                        analyzer::is_non_owning_type(ft)
+                            && !analyzer::type_has_attr(ft, "rust::weak")
+                    };
+                    let field_type_mut_borrows = |ft: Type<'tu>| {
+                        let fc = ft.canonical();
+                        if matches!(
+                            fc.kind(),
+                            TK::POINTER | TK::LVALUEREFERENCE | TK::RVALUEREFERENCE
+                        ) {
+                            !analyzer::is_const_type(fc.pointee())
+                        } else {
+                            analyzer::is_non_owning_type(ft)
+                                && !analyzer::type_has_attr(ft, "rust::weak")
+                                && !analyzer::view_type_is_const_only(ft)
+                        }
+                    };
+                    if let Some(entries) = analyzer::lambda_introducer(n) {
+                        let has_default =
+                            entries.iter().any(|e| matches!(e, IntroducerEntry::Default));
+                        let mut explicit_idx = 0usize;
+                        for entry in entries {
+                            match entry {
+                                IntroducerEntry::Default => continue,
+                                IntroducerEntry::This => {
+                                    explicit_idx += 1;
+                                    continue;
+                                }
+                                IntroducerEntry::Named { by_ref, name, init_tokens } => {
+                                    let field_idx = explicit_idx;
+                                    explicit_idx += 1;
+                                    if init_tokens.is_empty() {
+                                        continue;
+                                    }
+                                    let cap_field_ty = body_init_types
+                                        .get(&name)
+                                        .copied()
+                                        .or_else(|| {
+                                            cap_fields
+                                                .iter()
+                                                .find(|f| f.spelling() == name)
+                                                .map(|f| f.ty())
+                                        })
+                                        .or_else(|| {
+                                            (!has_default)
+                                                .then(|| cap_fields.get(field_idx).map(|f| f.ty()))
+                                                .flatten()
+                                        });
+                                    let field_borrows = cap_field_ty.map_or_else(
+                                        || cap_fields.iter().any(|f| field_type_borrows(f.ty())),
+                                        field_type_borrows,
+                                    );
+                                    let field_mut_borrows = cap_field_ty.map_or_else(
+                                        || cap_fields.iter().any(|f| field_type_mut_borrows(f.ty())),
+                                        field_type_mut_borrows,
+                                    );
+                                    let takes_addr = init_tokens.iter().any(|t| t == "&");
+                                    for tok in &init_tokens {
+                                        let is_ident = tok.chars().next().is_some_and(|c| {
+                                            c.is_ascii_alphabetic() || c == '_'
+                                        });
+                                        if !is_ident {
+                                            continue;
+                                        }
+                                        let decl = lookup_scoped_local(tok);
+                                        if let Some(d) = decl {
+                                            let u = d.usr();
+                                            if let Some(b) = self.env.get(&u) {
+                                                if state.seen_usrs.insert(u.clone()) {
+                                                    state
+                                                        .used_bindings
+                                                        .push((b.clone(), b.rust_name.clone()));
+                                                }
+                                                if by_ref || takes_addr || field_borrows {
+                                                    state.borrowed_scalar_usrs.insert(u.clone());
+                                                    let mut_borrow = if cap_field_ty.is_some() {
+                                                        field_mut_borrows
+                                                    } else {
+                                                        ((by_ref || takes_addr || field_mut_borrows)
+                                                            && !analyzer::is_const_type(d.ty()))
+                                                            || (by_ref && has_mut_ref_field)
+                                                    };
+                                                    if mut_borrow {
+                                                        state.mutated_binding_usrs.insert(u);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if analyzer::is_manual_dealloc_expr(n) {
+                state.has_manual_dealloc = true;
             }
             if n.kind() == K::CXX_CONST_CAST_EXPR
                 || (!crate::kernel::is_c_mode()
@@ -1396,6 +1663,13 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                             .push("require_const_cast_mutable::<()>();".to_string());
                     }
                 }
+            } else if !crate::kernel::is_c_mode()
+                && n.kind() == K::CXX_REINTERPRET_CAST_EXPR
+                && analyzer::reinterpret_cast_strips_const(n)
+            {
+                state
+                    .result_checks
+                    .push("require_const_cast_mutable::<()>();".to_string());
             }
             if n.kind() == K::CXX_THIS_EXPR {
                 state.needs_this = true;
@@ -1432,9 +1706,11 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                         let by_ref = analyzer::strip_up(&self.parents, n)
                             .filter(|l| l.kind() == K::LAMBDA_EXPR)
                             .is_some_and(|l| analyzer::lambda_captures_decl_by_ref(l, r));
-                        if by_ref && !analyzer::is_const_type(r.ty()) {
-                            state.mutated_binding_usrs.insert(u.clone());
-                            state.borrowed_scalar_usrs.insert(u);
+                        if by_ref {
+                            state.borrowed_scalar_usrs.insert(u.clone());
+                            if !analyzer::is_const_type(r.ty()) {
+                                state.mutated_binding_usrs.insert(u);
+                            }
                         }
                     }
                 }
@@ -1501,7 +1777,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         state.needs_this = true;
         let fname = f.spelling();
         if let Some(lock) = analyzer::guarded_by_lock(f) {
-            let enclosing_lam = enclosing_lambda_within(&self.parents, n, expr);
+            let enclosing_lam = enclosing_lambda_body_within(&self.parents, n, expr);
             if let Some(lam) = enclosing_lam {
                 if self.translated_lambdas.contains(&lam.key()) {
                     if self.lambda_runs_synchronously_on_caller(lam) {
@@ -1577,10 +1853,10 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                 || ((self.eval_ctx.local_ref_init || self.eval_ctx.return_expr)
                     && analyzer::strip_implicit(expr).key() == n.key());
             let enclosing_lam = enclosing_lambda_within(&self.parents, n, expr);
-            let captured_mut_by_ref = enclosing_lam.is_some_and(|lam| {
-                analyzer::lambda_captures_decl_by_ref(lam, r) && !analyzer::is_const_type(r.ty())
-            });
-            if is_borrowed_scalar_here || captured_mut_by_ref {
+            let captured_by_ref =
+                enclosing_lam.is_some_and(|lam| analyzer::lambda_captures_decl_by_ref(lam, r));
+            let captured_mut_by_ref = captured_by_ref && !analyzer::is_const_type(r.ty());
+            if is_borrowed_scalar_here || captured_by_ref {
                 state.borrowed_scalar_usrs.insert(u.clone());
             }
             let is_scalar_cat = matches!(
@@ -1997,6 +2273,40 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         let is_invalidated_alias =
             state.has_external_call && !b.usr.is_empty() && prev_aliased_usrs.contains(&b.usr);
         let is_escaping = !b.usr.is_empty() && state.escaping.contains(&b.usr);
+        let only_mutable_lock_acquire = matches!(
+            ti.category,
+            TypeCategory::Ptr | TypeCategory::ConstRef
+        ) && self.eval_ctx.lock_guard_init
+            && is_mutated_binding
+            && !state.has_external_call
+            && !self.eval_ctx.mut_ret_thunk
+            && !b.usr.is_empty()
+            && self
+                .lock_field_named_by(expr)
+                .is_some_and(|k| k.starts_with(&format!("{}::", b.usr)))
+            && expr.walk().into_iter().all(|n| {
+                if n.kind() != K::DECL_REF_EXPR
+                    || !n.referenced().is_some_and(|r| r.usr() == b.usr)
+                    || !analyzer::member_or_deref_mutates(n, &self.parents)
+                {
+                    return true;
+                }
+                let mref = analyzer::strip_up(&self.parents, n).and_then(|up| {
+                    if up.kind() == K::MEMBER_REF_EXPR {
+                        Some(up)
+                    } else if up.kind() == K::UNARY_OPERATOR
+                        && up.unary_operator_spelling() == "*"
+                    {
+                        analyzer::strip_up(&self.parents, up)
+                            .filter(|m| m.kind() == K::MEMBER_REF_EXPR)
+                    } else {
+                        None
+                    }
+                });
+                mref.and_then(|m| m.referenced()).is_some_and(|f| {
+                    f.kind() == K::FIELD_DECL && analyzer::type_has_attr(f.ty(), "rust::lock")
+                })
+            });
         let (wrapper_rust_ty, wrapper_to_raw, caller_rust_expr) = match ti.category {
             _ if is_escaping => {
                 self.register_type(ti);
@@ -2026,7 +2336,14 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                 }
             }
             TypeCategory::Ptr => {
-                if is_mutated_binding {
+                if only_mutable_lock_acquire {
+                    analyzer::note_assumption("contract:rust::lock:mutable_in_const_method");
+                    (
+                        RustType::cpp_ref(Lifetime::Param(idx), ti.nominal_ty.clone()),
+                        format!("p{idx}.raw()"),
+                        format!("{r_arg}.borrow_exclusive()"),
+                    )
+                } else if is_mutated_binding {
                     let reborrow_expr = RustExpr::Raw(r_arg).method("reborrow");
                     (
                         RustType::cpp_mut(Lifetime::Param(idx), ti.nominal_ty.clone()),
@@ -2060,7 +2377,14 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                 }
             }
             TypeCategory::ConstRef => {
-                if is_mutated_binding {
+                if only_mutable_lock_acquire {
+                    analyzer::note_assumption("contract:rust::lock:mutable_in_const_method");
+                    (
+                        RustType::cpp_ref(Lifetime::Param(idx), ti.nominal_ty.clone()),
+                        format!("p{idx}.raw()"),
+                        format!("{r_arg}.borrow_exclusive()"),
+                    )
+                } else if is_mutated_binding {
                     let reborrow_expr = RustExpr::Raw(r_arg).method("reborrow");
                     (
                         RustType::cpp_mut(Lifetime::Param(idx), ti.nominal_ty.clone()),
@@ -2174,6 +2498,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                         format!("{r_arg}.into_owned()"),
                     )
                 } else if ti.is_borrowed_view
+                    && !self.eval_ctx.mut_ret_thunk
                     && (!is_mutated_binding
                         || (self.eval_ctx.local_ref_init && is_pure_read_projection)
                         || self.eval_ctx.return_expr)
@@ -2663,7 +2988,15 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         is_non_owning_record: bool,
     ) -> Result<RustExpr, String> {
         let next_ctx = if is_non_owning_record {
-            self.eval_ctx.with_local_ref_init(true)
+            let ctx = self.eval_ctx.with_local_ref_init(true);
+            let is_lock_guard = analyzer::type_has_attr(init_node.ty(), "rust::lock_guard")
+                || analyzer::type_has_attr(init_node.ty(), "rust::lock_release")
+                || analyzer::is_guard_type(init_node.ty());
+            if !is_lock_guard && !analyzer::view_type_is_const_only(init_node.ty()) {
+                ctx.with_mut_ret_thunk(true)
+            } else {
+                ctx
+            }
         } else {
             self.eval_ctx
         };

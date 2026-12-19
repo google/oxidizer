@@ -12,7 +12,7 @@ unless `--no-default-contracts` is passed:
 
 * `src/abseil.rs`: Abseil C++ (`absl::Mutex`, `absl::MutexLock`,
   `absl::WriterMutexLock`, `absl::ReaderMutexLock`, `absl::ReleasableMutexLock`,
-  `absl::Notification`, `absl::Status`,
+  `absl::MutexLockMaybe`, `absl::Cleanup`, `absl::Notification`, `absl::Status`,
   `absl::StatusOr`, `absl::Duration`, `absl::Time`, `absl::InlinedVector`,
   `absl::FixedArray`, hash/btree containers, `absl::Span`, `absl::FunctionRef`,
   `absl::AnyInvocable`), active under both `--profile=cpp` and
@@ -55,7 +55,7 @@ headers to detect upstream signature drift.
 | `[[clang::annotate("rust::atomic")]]` | Class | Atomic primitive (`Send + Sync`, safe in static storage). |
 | `[[clang::annotate("rust::lazy_lock")]]` | Class / template | Thread-safe lazy initialization wrapper (e.g. `base::NoDestructor`); inner type must be `Sync`. |
 | `[[clang::annotate("rust::lock")]]` | Class | Mutex/lock primitive (e.g. `base::Lock`, `base::internal::CheckedLock`, `absl::Mutex`). |
-| `[[clang::annotate("rust::lock_guard")]]` | Class | Scoped exclusive lock acquisition guard (e.g. `base::AutoLock`, `absl::MutexLock`, `absl::WriterMutexLock`). Shared or releasable guards such as `absl::ReaderMutexLock` and `absl::ReleasableMutexLock` are excluded from `rust::lock_guard` and modeled as `rust::guard` instead so they retain their mutex borrow until destruction without authorizing exclusive `GUARDED_BY` writes. |
+| `[[clang::annotate("rust::lock_guard")]]` | Class | Scoped exclusive lock acquisition guard (e.g. `base::AutoLock`, `absl::MutexLock`, `absl::WriterMutexLock`). Shared, releasable, or nullable guards (`absl::ReaderMutexLock`, `absl::ReleasableMutexLock`, `absl::MutexLockMaybe`) are excluded from `rust::lock_guard` and modeled as `rust::guard` instead so they retain their mutex borrow until destruction without authorizing exclusive `GUARDED_BY` writes. |
 | `[[clang::annotate("rust::lock_release")]]` | Class | Scoped lock suspension guard (e.g. `base::AutoUnlock`). |
 | `[[clang::annotate("rust::reentrant")]]` | Class | Reentrant lock (disables non-reentrant aliasing assumptions across external calls). |
 | `GUARDED_BY(mu)` / `ABSL_GUARDED_BY(mu)` / `PT_GUARDED_BY(mu)` | Field | Enforces that `mu` (declared on this class or a base class) is held whenever the field is accessed. |

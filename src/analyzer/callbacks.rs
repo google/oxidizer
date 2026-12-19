@@ -422,18 +422,27 @@ pub enum HandOff<'tu> {
     Stored(String),
 }
 
-/// The indices of a function's by-value `rust::fn_mut` parameters: the
+/// Whether parameter `p` is an owning `rust::fn_mut` callback slot (by value,
+/// `const&`, or `&&`, excluding raw pointers, mutable lvalue references, and
+/// non-owning pointer-like views such as `absl::FunctionRef`).
+pub fn is_callback_slot_param(p: Cursor<'_>) -> bool {
+    let ct = p.ty().canonical();
+    if ct.kind() == TK::POINTER
+        || (ct.kind() == TK::LVALUEREFERENCE && !ct.pointee().is_const_qualified())
+    {
+        return false;
+    }
+    let inner = strip_ref(p.ty());
+    type_has_attr(inner, "rust::fn_mut") && !is_pointer_like(inner)
+}
+
+/// The indices of a function's owning `rust::fn_mut` callback parameters: the
 /// slots of its callback contract (`oxidizer::contract_graph`).
 pub fn callback_slots(f: Cursor<'_>) -> Vec<usize> {
     f.arguments()
         .iter()
         .enumerate()
-        .filter(|(_, p)| {
-            let ct = p.ty().canonical();
-            !matches!(ct.kind(), TK::LVALUEREFERENCE | TK::RVALUEREFERENCE | TK::POINTER)
-                && type_has_attr(p.ty(), "rust::fn_mut")
-                && !is_pointer_like(p.ty())
-        })
+        .filter(|(_, p)| is_callback_slot_param(**p))
         .map(|(i, _)| i)
         .collect()
 }
@@ -716,8 +725,10 @@ pub(super) enum CallbackSink<'tu> {
     /// Reaches code the TU does not define; see `HandOff`.
     Handed(HandOff<'tu>, Option<HandOffSite>),
     /// Stored in a local, a field of `this`, or a parameter of a TU-local
-    /// callee; later uses of that declaration continue the search.
-    Stored(Cursor<'tu>),
+    /// callee; later uses of that declaration continue the search. `reassigned`
+    /// is true when overwriting or inserting into existing storage (which
+    /// cannot extend a local slot's borrow lifetime).
+    Stored { decl: Cursor<'tu>, reassigned: bool },
     /// Consumed in place (run, queried, overwritten) or discarded.
     Dropped,
     /// A consumer whose `rust::requires` contract does not parse or
@@ -730,7 +741,9 @@ pub(super) fn own_storage_decl<'tu>(e: Cursor<'tu>, owner: Option<Cursor<'tu>>) 
     let e = strip_implicit(e);
     let r = e.referenced()?;
     match (e.kind(), r.kind()) {
-        (K::DECL_REF_EXPR, K::VAR_DECL | K::PARM_DECL) if r.storage_class() != StorageClass::STATIC => {
+        (K::DECL_REF_EXPR | K::VARIABLE_REF, K::VAR_DECL | K::PARM_DECL)
+            if r.storage_class() != StorageClass::STATIC =>
+        {
             Some(r)
         }
         (K::MEMBER_REF_EXPR, K::FIELD_DECL) if owner.is_some() => match e.children().first() {
@@ -758,7 +771,7 @@ pub(super) fn callback_sink<'tu>(
     while let Some(up) = parent_of(parents, cur) {
         match up.kind() {
             k if is_cast_kind(k) => {}
-            K::CONDITIONAL_OPERATOR | K::MEMBER_REF_EXPR => {}
+            K::CONDITIONAL_OPERATOR | K::MEMBER_REF_EXPR | K::LAMBDA_EXPR => {}
             K::CALL_EXPR => {
                 let Some(callee) = up.referenced() else {
                     return escapes("<unresolved call>".to_string());
@@ -777,6 +790,16 @@ pub(super) fn callback_sink<'tu>(
                 }
                 match call_position(up, cur, parents) {
                     CallPos::Callee | CallPos::Receiver => {
+                        if callee.spelling() == "swap" {
+                            return match call_parts(up)
+                                .args
+                                .first()
+                                .and_then(|a| own_storage_decl(*a, owner))
+                            {
+                                Some(decl) => Stored { decl, reassigned: true },
+                                None => escapes(qualified_name(callee)),
+                            };
+                        }
                         if !type_has_attr(strip_ref(callee.result_type()), "rust::fn_mut") {
                             return Dropped;
                         }
@@ -784,19 +807,19 @@ pub(super) fn callback_sink<'tu>(
                     CallPos::Arg(i, param) => {
                         if callee.spelling() == "operator=" {
                             return match call_parts(up).receiver.and_then(|r| own_storage_decl(r, owner)) {
-                                Some(d) => Stored(d),
+                                Some(decl) => Stored { decl, reassigned: true },
                                 None => escapes(qualified_name(callee)),
                             };
                         }
                         // Put into a container of callbacks this frame or
                         // object owns: stored there, followed from there.
                         if is_container_insertion(callee) {
-                            if let Some(d) = call_parts(up)
+                            if let Some(decl) = call_parts(up)
                                 .receiver
                                 .and_then(|r| own_storage_decl(r, owner))
                                 .filter(|d| is_callback_container(d.ty()))
                             {
-                                return Stored(d);
+                                return Stored { decl, reassigned: true };
                             }
                         }
                         let site = Some(HandOffSite {
@@ -835,7 +858,7 @@ pub(super) fn callback_sink<'tu>(
                         if fx.local_fns.contains(&callee.usr()) && !callee.is_virtual_method() {
                             let def = callee.definition().unwrap_or(callee);
                             if let Some(&p) = def.arguments().get(i) {
-                                return Stored(p);
+                                return Stored { decl: p, reassigned: false };
                             }
                         }
                         if decl_has_attr(Some(param), "rust::runs_on_caller") {
@@ -889,7 +912,7 @@ pub(super) fn callback_sink<'tu>(
                     return Dropped;
                 }
                 return match lhs.and_then(|l| own_storage_decl(l, owner)) {
-                    Some(d) => Stored(d),
+                    Some(decl) => Stored { decl, reassigned: true },
                     None => escapes("assignment".to_string()),
                 };
             }
@@ -901,7 +924,7 @@ pub(super) fn callback_sink<'tu>(
                         cur = l;
                         continue;
                     }
-                    _ => return Stored(up),
+                    _ => return Stored { decl: up, reassigned: false },
                 }
             }
             K::CONSTRUCTOR => {
@@ -914,7 +937,7 @@ pub(super) fn callback_sink<'tu>(
                     .filter(|c| c.kind() == K::MEMBER_REF)
                     .and_then(|c| c.referenced());
                 return match field {
-                    Some(f) if owner.is_some() => Stored(f),
+                    Some(f) if owner.is_some() => Stored { decl: f, reassigned: false },
                     _ => escapes("member_initializer".to_string()),
                 };
             }
@@ -937,7 +960,9 @@ pub(super) fn callback_sink<'tu>(
                 let ch = up.children();
                 let is_range = ch.iter().skip(1).any(|c| c.key() == cur.key());
                 return match ch.first() {
-                    Some(&var) if is_range && var.kind() == K::VAR_DECL && is_callback_container(cur.ty()) => Stored(var),
+                    Some(&var) if is_range && var.kind() == K::VAR_DECL && is_callback_container(cur.ty()) => {
+                        Stored { decl: var, reassigned: false }
+                    }
                     _ => Dropped,
                 };
             }
@@ -1153,7 +1178,7 @@ pub fn callback_value_is_handed<'tu>(
                     contract_error = Some(e);
                 }
             }
-            CallbackSink::Stored(d) => {
+            CallbackSink::Stored { decl: d, reassigned } => {
                 through_storage = true;
                 let usr = d.usr();
                 match d.kind() {
@@ -1178,7 +1203,7 @@ pub fn callback_value_is_handed<'tu>(
                         if let Some(site) = &site {
                             forwards.push((site.callee_usr.clone(), site.param_index));
                         }
-                        if d.kind() == K::FIELD_DECL {
+                        if d.kind() == K::FIELD_DECL || reassigned {
                             let h = HandOff::Stored(d.spelling());
                             add(Requirement::of(&h));
                             consumers.push((h, None));
@@ -1211,6 +1236,11 @@ pub fn callback_value_is_handed<'tu>(
                         }
                     }
                     _ => {
+                        if reassigned {
+                            let h = HandOff::Stored(d.spelling());
+                            add(Requirement::of(&h));
+                            consumers.push((h, None));
+                        }
                         if !seen_locals.insert(usr.clone()) {
                             continue;
                         }
@@ -1283,6 +1313,14 @@ pub fn value_is_stateless(t: Type<'_>) -> bool {
         if ct.kind() != TK::RECORD || ct.size_of() < 0 {
             return false;
         }
+        if let Some(d) = type_decl(ct) {
+            if is_user_record(d)
+                && (ct.methods().iter().any(|m| m.is_virtual_method())
+                    || !special_members_are_defaulted(ct))
+            {
+                return false;
+            }
+        }
         ct.fields().is_empty() && ct.base_classes().iter().all(|b| walk(b.ty(), depth + 1))
     }
     let ct = t.canonical();
@@ -1335,6 +1373,7 @@ pub fn is_plain_data_type(t: Type<'_>) -> bool {
         || is_sync_primitive_type(t)
         || is_atomic_type(t)
         || type_has_attr_matching(ct, crate::attrs::ContractAttr::is_pointer_wrapper)
+        || is_non_owning_view_decl(d)
     {
         return false;
     }

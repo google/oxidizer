@@ -47,7 +47,7 @@ pub fn __oxidized_containers_views_and_mojo_oxidizable_testdata__RejectPostInlin
     // @cpp:57
     super::containers_views_and_mojo_ffi::call___oxid_thunk_containers_views_and_mojo_3_1(iv.as_mut(), p.reborrow());
     // @cpp:58
-    super::containers_views_and_mojo_ffi::call___oxid_thunk_containers_views_and_mojo_3_3(require_declared_send_static(super::containers_views_and_mojo_ffi::call___oxid_thunk_containers_views_and_mojo_3_2(iv.as_mut())));
+    super::containers_views_and_mojo_ffi::call___oxid_thunk_containers_views_and_mojo_3_3(require_declared_send_static(super::containers_views_and_mojo_ffi::call___oxid_thunk_containers_views_and_mojo_3_2::<'s>(iv.as_mut())));
 }
 
 pub fn __oxidized_containers_views_and_mojo_oxidizable_testdata__RejectReturnDanglingAbslSpan<'s>(mut __oxid_local_slot_0: CppLocalSlot<'s, CppType_std__vector_lt_int_gt_h986fc48a>, mut __oxid_local_slot_1: CppLocalSlot<'s, CppType_absl__Span_lt_const_int_gt_h480970a4>, __oxid_out: CppUninitSlot<'s, CppType_absl__Span_lt_const_int_gt_h480970a4>) {

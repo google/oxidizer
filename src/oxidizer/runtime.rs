@@ -427,6 +427,9 @@ pub fn emit_oxid_runtime_mod() -> String {
     #[inline]
     pub fn require_const_cast_mutable<T: CppMutableThroughConstView>() {}
 
+    #[inline]
+    pub fn require_owned_dealloc<T>(_owned: CppOwned<T>) {}
+
     /// The capture bound a callee declares with `rust::requires(...)`: one
     /// identity function per subset of `Send`, `Sync` and `'static`, so the
     /// generated code names exactly what the declaration said.

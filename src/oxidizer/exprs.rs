@@ -23,36 +23,18 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         if matches!(node.kind(), K::CSTYLE_CAST_EXPR | K::CXX_FUNCTIONAL_CAST_EXPR) {
             return analyzer::cstyle_cast_strips_const(node);
         }
-        let mut s = analyzer::strip_ref(sub.ty());
-        let mut d = analyzer::strip_ref(node.ty());
-        let casts_to_ref = self
-            .tu
-            .tokens(node.extent())
-            .iter()
-            .take_while(|t| t.spelling != ">")
-            .any(|t| t.spelling == "&" || t.spelling == "&&");
-        if (s.canonical().kind() != TK::POINTER || casts_to_ref)
-            && s.is_const_qualified()
-            && !d.is_const_qualified()
+        let s_raw = analyzer::strip_ref(sub.ty());
+        let d = analyzer::strip_ref(node.ty());
+        if s_raw.is_const_qualified() && !d.is_const_qualified() {
+            return true;
+        }
+        let orig = analyzer::strip_implicit(sub);
+        let s = analyzer::strip_ref(orig.ty());
+        if s.canonical().kind() != TK::POINTER && s.is_const_qualified() && !d.is_const_qualified()
         {
             return true;
         }
-        loop {
-            let sc = s.canonical();
-            let dc = d.canonical();
-            if sc.kind() == TK::POINTER && dc.kind() == TK::POINTER {
-                let sp = sc.pointee();
-                let dp = dc.pointee();
-                if sp.is_const_qualified() && !dp.is_const_qualified() {
-                    return true;
-                }
-                s = sp;
-                d = dp;
-            } else {
-                break;
-            }
-        }
-        false
+        analyzer::type_cast_strips_const(s, d)
     }
 
     pub(super) fn is_this_or_const_this_expr(&self, expr: Cursor<'tu>) -> bool {
@@ -89,10 +71,13 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
             return None;
         }
         let ch = expr_children(node);
-        if ch.len() != 1 || !self.const_cast_strips_const(node, ch[0]) {
+        let Some(&sub) = ch.last() else {
+            return None;
+        };
+        if !self.const_cast_strips_const(node, sub) {
             return None;
         }
-        let mut inner = analyzer::strip_implicit(ch[0]);
+        let mut inner = analyzer::strip_implicit(sub);
         while inner.kind() == K::PAREN_EXPR {
             let ich = expr_children(inner);
             if ich.len() != 1 {
@@ -202,6 +187,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                             c2.spelling().as_str(),
                             "get" | "data" | "operator[]" | "at" | "front" | "back" | "operator*" | "operator->"
                         ) && (c2.is_in_system_header()
+                            || crate::abseil::is_trusted_library_decl(c2)
                             || analyzer::decl_has_attr(analyzer::owning_class(c2), "rust::box")
                             || analyzer::decl_has_attr(analyzer::owning_class(c2), "rust::raw_ptr")
                             || analyzer::decl_has_attr(analyzer::owning_class(c2), "gsl::Pointer"))
@@ -227,7 +213,10 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
 
     pub(super) fn check_scott_meyers_const_cast(&self, node: Cursor<'tu>) -> Result<Option<bool>, String> {
         let ch = expr_children(node);
-        if ch.len() != 1 || !self.const_cast_strips_const(node, ch[0]) {
+        let Some(&sub) = ch.last() else {
+            return Ok(None);
+        };
+        if !self.const_cast_strips_const(node, sub) {
             return Ok(None);
         }
         if let Some((_inner_call, callee)) = self.scott_meyers_inner_call(node) {
@@ -246,7 +235,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
             }
             return Err(format!("unverified_scott_meyers_const_cast:{}", callee.spelling()));
         }
-        if self.const_cast_has_immutable_source(ch[0]) {
+        if self.const_cast_has_immutable_source(sub) {
             return Ok(Some(false));
         }
         Err("const_cast violates const immutability contract".to_string())
@@ -337,6 +326,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                             callee.spelling().as_str(),
                             "get" | "Get" | "Pointer" | "operator*" | "operator->"
                         )) || ((callee.is_in_system_header()
+                            || crate::abseil::is_trusted_library_decl(callee)
                             || qn.starts_with("std::"))
                             && matches!(
                                 callee.spelling().as_str(),
@@ -560,7 +550,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
     }
 
     pub(super) fn is_direct_oxidized_call(&self, node: Cursor<'tu>) -> bool {
-        if node.kind() != K::CALL_EXPR {
+        if node.kind() != K::CALL_EXPR || analyzer::is_manual_dealloc_expr(node) {
             return false;
         }
         let Some(r) = node.referenced() else {
@@ -578,6 +568,20 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         let Some(target_sig) = self.sig_by_usr.get(&r.usr()) else {
             return false;
         };
+        if !analyzer::callback_slots(r).is_empty()
+            || self
+                .fx
+                .param_escapes
+                .get(&r.usr())
+                .is_some_and(|flags| flags.iter().any(|&f| f))
+            || self
+                .fx
+                .param_place_escapes
+                .get(&r.usr())
+                .is_some_and(|flags| flags.iter().any(|&f| f))
+        {
+            return false;
+        }
         if self.direct_oxidized_receiver_expr(node, target_sig).is_none() {
             return false;
         }
@@ -686,8 +690,10 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
 
         if k == K::CXX_CONST_CAST_EXPR
             || (!crate::kernel::is_c_mode()
-                && matches!(k, K::CSTYLE_CAST_EXPR | K::CXX_FUNCTIONAL_CAST_EXPR)
-                && analyzer::cstyle_cast_strips_const(node))
+                && ((matches!(k, K::CSTYLE_CAST_EXPR | K::CXX_FUNCTIONAL_CAST_EXPR)
+                    && analyzer::cstyle_cast_strips_const(node))
+                    || (k == K::CXX_REINTERPRET_CAST_EXPR
+                        && analyzer::reinterpret_cast_strips_const(node))))
         {
             return self.emit_value_thunk(node, &e_ti);
         }

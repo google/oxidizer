@@ -18,6 +18,15 @@
 
 use super::*;
 
+/// Whether a capture shadow type is emitted inside a thunk's `'a_ret` lifetime
+/// scope (`FrameBorrow`) or inside a static type/check position (`StaticType`,
+/// where `'a_ret` is not in scope).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ShadowScope {
+    FrameBorrow,
+    StaticType,
+}
+
 /// has been paired with the lambda's capture children.
 pub(super) enum CaptureSource<'tu> {
     This,
@@ -69,12 +78,17 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         })
     }
 
-    /// Whether `decl` is a `rust::fn_mut` parameter of the current function.
-    /// Its captures are the caller's obligation
-    /// (`caller_obligation:callback_capture`), so it is plain data here.
+    /// Whether `decl` is an owning `rust::fn_mut` callback parameter of the
+    /// current function (matching `analyzer::callback_slots`). Its captures are
+    /// the caller's obligation (`caller_obligation:callback_capture`), so it is
+    /// plain data here.
     pub(super) fn is_callback_param(&self, decl: Option<Cursor<'tu>>) -> bool {
-        decl.and_then(|r| self.env.get(&r.usr()))
-            .is_some_and(|b| self.sig.param_infos.iter().any(|(p, _)| p.usr() == b.usr))
+        decl.and_then(|r| self.env.get(&r.usr())).is_some_and(|b| {
+            self.sig
+                .param_infos
+                .iter()
+                .any(|(p, _)| p.usr() == b.usr && analyzer::is_callback_slot_param(*p))
+        })
     }
 
     /// Whether `e` reads `this` or a member of it: the pointee of such a
@@ -103,12 +117,98 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
     /// to the pointee, so handing the capture to another thread shares the
     /// object and needs `Sync`, which `CppRef` demands and `CppMut` would
     /// not.
-    pub(super) fn borrowed_capture_type(&mut self, held: Type<'tu>) -> String {
+    pub(super) fn borrowed_capture_type(&mut self, held: Type<'tu>, by_ref: bool) -> String {
         let t = analyzer::strip_ref(held);
         let ct = t.canonical();
+        fn target_is_unsync_mut(pt: Type<'_>) -> bool {
+            !analyzer::is_const_type(pt)
+                && !analyzer::type_has_attr(pt, "rust::sync")
+                && !analyzer::is_atomic_type(pt)
+        }
+        let is_readonly_string_view = analyzer::type_decl(ct).is_some_and(|d| {
+            let trusted_ns = matches!(
+                analyzer::qualified_namespaces(d).last().map(String::as_str),
+                Some("std" | "absl" | "base" | "blink")
+            );
+            matches!(
+                d.spelling().as_str(),
+                "basic_string_view" | "string_view" | "cstring_view" | "StringPiece"
+            ) && (analyzer::is_std_or_abseil_header(d)
+                || !crate::chrome::builtin_decl_contracts(d).is_empty())
+                && trusted_ns
+        });
+        let record_has_mut_ptr_field = |rec: Type<'tu>| -> bool {
+            fn walk(ty: Type<'_>, depth: u32, seen: &mut HashSet<String>) -> bool {
+                if depth > 8 {
+                    return false;
+                }
+                let c = ty.canonical();
+                if matches!(c.kind(), TK::CONSTANTARRAY | TK::INCOMPLETEARRAY | TK::VARIABLEARRAY) {
+                    return walk(c.array_element_type(), depth + 1, seen);
+                }
+                if matches!(c.kind(), TK::POINTER | TK::LVALUEREFERENCE | TK::RVALUEREFERENCE) {
+                    return target_is_unsync_mut(c.pointee());
+                }
+                if c.kind() != TK::RECORD {
+                    return false;
+                }
+                if analyzer::type_has_attr(c, "rust::owns_args") {
+                    return (0..c.num_template_arguments().max(0)).any(|i| {
+                        c.template_argument_type(i as u32)
+                            .is_some_and(|a| walk(a, depth + 1, seen))
+                    });
+                }
+                if let Some(d) = analyzer::type_decl(c) {
+                    let u = d.definition().unwrap_or(d).usr();
+                    if !u.is_empty() && !seen.insert(u) {
+                        return false;
+                    }
+                }
+                c.fields()
+                    .into_iter()
+                    .any(|f| walk(f.ty(), depth + 1, seen))
+                    || c.base_classes()
+                        .into_iter()
+                        .any(|b| walk(b.ty(), depth + 1, seen))
+            }
+            walk(rec, 0, &mut HashSet::new())
+        };
+        let inner_mut_view = if ct.kind() == TK::POINTER {
+            target_is_unsync_mut(ct.pointee())
+        } else if analyzer::is_std_reference_wrapper(t)
+            || analyzer::type_has_attr(t, "rust::raw_ptr")
+        {
+            ct.template_argument_type(0).is_some_and(target_is_unsync_mut)
+        } else if !analyzer::type_has_attr(t, "rust::sync")
+            && (analyzer::type_has_attr(t, "gsl::Pointer")
+                || (!by_ref && analyzer::is_non_owning_type(t)))
+            && !is_readonly_string_view
+        {
+            let mut_tpl_arg = (0..ct.num_template_arguments().max(0))
+                .any(|i| ct.template_argument_type(i as u32).is_some_and(target_is_unsync_mut));
+            mut_tpl_arg || record_has_mut_ptr_field(ct)
+        } else {
+            false
+        };
+        let outer_mut_ref = (by_ref
+            || matches!(held.canonical().kind(), TK::LVALUEREFERENCE | TK::RVALUEREFERENCE))
+            && target_is_unsync_mut(t);
+        if inner_mut_view || outer_mut_ref {
+            return "CppRef<'a_ret, CppRawPointer>".to_string();
+        }
+        let type_arg_count = (0..ct.num_template_arguments().max(0))
+            .filter(|&i| ct.template_argument_type(i as u32).is_some())
+            .count();
         let pointee = if ct.kind() == TK::POINTER {
             Some(ct.pointee())
-        } else if analyzer::is_pointer_like(t) && ct.num_template_arguments() > 0 {
+        } else if analyzer::is_std_reference_wrapper(t) {
+            ct.template_argument_type(0)
+        } else if analyzer::is_pointer_like(t)
+            && ct.num_template_arguments() > 0
+            && (type_arg_count <= 1
+                || is_readonly_string_view
+                || analyzer::type_has_attr(t, "rust::raw_ptr"))
+        {
             ct.template_argument_type(0)
         } else if analyzer::is_pointer_like(t) {
             None
@@ -260,7 +360,10 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         if analyzer::is_plain_data_type(ty) {
             return "CppPlainData".to_string();
         }
-        if analyzer::is_pointer_like(ty) {
+        if analyzer::is_pointer_like(ty)
+            || analyzer::is_non_owning_type(ty)
+            || analyzer::type_contains_fn_mut(ty)
+        {
             return "CppRawPointer".to_string();
         }
         if ct.kind() == TK::RECORD
@@ -269,7 +372,22 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         {
             return "CppPlainData".to_string();
         }
-        self.capture_type_for_type(ty, false, false, false, false)
+        self.capture_type_for_type(ty, false, false, false, false, ShadowScope::StaticType)
+    }
+
+    fn non_owning_capture_shadow(
+        &mut self,
+        held: Type<'tu>,
+        by_ref: bool,
+        nom: &str,
+        this_rooted: bool,
+        scope: ShadowScope,
+    ) -> String {
+        if scope == ShadowScope::StaticType || this_rooted {
+            self.nominal_types.insert(nom.to_string());
+            return format!("CppUnverifiedCapture<{nom}>");
+        }
+        self.borrowed_capture_type(held, by_ref)
     }
 
     /// A strong reference to the refcounted `pointee`. Whether a second
@@ -301,6 +419,7 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         callback_param: bool,
         this_rooted: bool,
         retained_receiver: bool,
+        scope: ShadowScope,
     ) -> String {
         let t = analyzer::strip_ref(held);
         let nom = nominal_type_name(t);
@@ -318,36 +437,42 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
             }
         }
         if by_ref {
-            if this_rooted {
-                self.nominal_types.insert(nom.clone());
-                return format!("CppUnverifiedCapture<{nom}>");
-            }
-            return self.borrowed_capture_type(held);
+            return self.non_owning_capture_shadow(held, true, &nom, this_rooted, scope);
         }
         if analyzer::type_has_attr(t, "rust::rc") && !analyzer::is_pointer_like(t) {
             let managed = ct
                 .template_argument_type(0)
                 .filter(|_| ct.num_template_arguments() > 0)
                 .unwrap_or(t);
+            if analyzer::is_non_owning_type(managed)
+                || analyzer::type_contains_fn_mut(managed)
+                || analyzer::record_has_raw_ptr_and_custom_dtor(managed)
+            {
+                return self.non_owning_capture_shadow(held, false, &nom, this_rooted, scope);
+            }
             return self.rc_shadow(managed);
         }
         if analyzer::type_has_attr(t, "rust::weak") {
             self.nominal_types.insert(nom.clone());
             return format!("CppWeak<{nom}>");
         }
-        if analyzer::type_has_attr(t, "rust::fn_mut") {
-            if callback_param {
+        if analyzer::type_contains_fn_mut(t) {
+            if callback_param && analyzer::type_has_attr(t, "rust::fn_mut") {
                 return "CppPlainData".to_string();
             }
-            // A callback held in a local or field has no capture type
-            // here: fail closed.
-            self.nominal_types.insert(nom.clone());
-            return format!("CppUnverifiedCapture<{nom}>");
+            return self.non_owning_capture_shadow(held, false, &nom, this_rooted, scope);
         }
         if analyzer::type_has_attr(t, "rust::box") {
             let pointee = ct
                 .template_argument_type(0)
                 .filter(|_| ct.num_template_arguments() > 0);
+            if pointee.is_some_and(|pt| {
+                analyzer::is_non_owning_type(pt)
+                    || analyzer::type_contains_fn_mut(pt)
+                    || analyzer::record_has_raw_ptr_and_custom_dtor(pt)
+            }) {
+                return self.non_owning_capture_shadow(held, false, &nom, this_rooted, scope);
+            }
             let shadow = match pointee {
                 Some(pt) if analyzer::is_plain_data_type(pt) => "CppPlainData".to_string(),
                 Some(pt) => self.note_marked_nominal(pt),
@@ -364,19 +489,24 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                 Some(dt) if analyzer::is_plain_data_type(dt) || analyzer::value_is_stateless(dt) => {
                     "CppPlainData".to_string()
                 }
-                Some(dt) => self.capture_type_for_type(dt, false, false, this_rooted, false),
+                Some(dt) => {
+                    let is_ref = matches!(
+                        dt.canonical().kind(),
+                        TK::LVALUEREFERENCE | TK::RVALUEREFERENCE
+                    );
+                    self.capture_type_for_type(dt, is_ref, false, this_rooted, false, scope)
+                }
             };
             return format!("CppBox<{shadow}, {deleter}>");
         }
         if analyzer::is_plain_data_type(t) {
             return "CppPlainData".to_string();
         }
-        if analyzer::is_pointer_like(t) {
-            if this_rooted {
-                self.nominal_types.insert(nom.clone());
-                return format!("CppUnverifiedCapture<{nom}>");
-            }
-            return self.borrowed_capture_type(held);
+        if analyzer::is_pointer_like(t)
+            || analyzer::is_non_owning_type(t)
+            || analyzer::record_has_raw_ptr_and_custom_dtor(t)
+        {
+            return self.non_owning_capture_shadow(held, false, &nom, this_rooted, scope);
         }
         let nom = self.note_marked_nominal(t);
         format!("CppOwned<{nom}>")
@@ -394,6 +524,31 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         });
         report.contract_error.is_none()
             && !report.through_storage
+            && report.forwards.is_empty()
+            && report
+                .requirement
+                .as_ref()
+                .is_none_or(|r| r.call_bounded && !r.bounds.send && !r.bounds.static_)
+    }
+
+    pub(super) fn lambda_runs_synchronously_while_locked(&self, lambda: Cursor<'tu>) -> bool {
+        let report = analyzer::without_notes(|| {
+            analyzer::callback_value_is_handed(
+                self.fn_cursor,
+                &self.parents,
+                lambda,
+                self.sig.owner,
+                self.fx,
+            )
+        });
+        let local_var_init = self.eval_ctx.local_ref_init
+            && analyzer::strip_up(&self.parents, lambda).is_some_and(|p| {
+                p.kind() == K::VAR_DECL
+                    && p.storage_class() != StorageClass::STATIC
+                    && !p.is_thread_local()
+            });
+        report.contract_error.is_none()
+            && (!report.through_storage || local_var_init)
             && report.forwards.is_empty()
             && report
                 .requirement
@@ -476,6 +631,13 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                 param_infos.push((init_cap, c_ti));
             }
         }
+        let body_local_usrs: HashSet<String> = lam_body
+            .walk()
+            .into_iter()
+            .filter(|c| c.kind() == K::VAR_DECL)
+            .map(|c| c.usr())
+            .filter(|u| !u.is_empty())
+            .collect();
         for n in lam_body.walk() {
             if n.kind() != K::DECL_REF_EXPR {
                 continue;
@@ -488,6 +650,29 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                 continue;
             }
             let Some(outer_b) = self.env.get(&u) else {
+                // libclang 21 does not emit init-capture `VAR_DECL`s as direct
+                // children of `LAMBDA_EXPR`, but `DECL_REF_EXPR`s in the body
+                // still resolve to the init-capture's `VAR_DECL`.
+                if decl.kind() == K::VAR_DECL
+                    && decl.storage_class() != StorageClass::STATIC
+                    && !decl.is_thread_local()
+                    && !body_local_usrs.contains(&u)
+                {
+                    let Ok(mut c_ti) = classify_type(decl.ty()) else {
+                        return Ok(());
+                    };
+                    if !is_mutable_lambda
+                        && decl.ty().canonical().kind() != TK::LVALUEREFERENCE
+                        && c_ti.category == TypeCategory::Record
+                    {
+                        c_ti.category = TypeCategory::ConstRef;
+                        c_ti.rust_scalar_ty = "usize".to_string();
+                        c_ti.is_cpp_const_ref = true;
+                    }
+                    if seen_param_usrs.insert(u) {
+                        param_infos.push((decl, c_ti));
+                    }
+                }
                 continue;
             };
             let by_ref = analyzer::lambda_captures_decl_by_ref(lambda, decl);
@@ -791,7 +976,14 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                 // object-rooted.
                 _ => (false, !by_ref && field_is_owner_ptr),
             };
-            caps.push(self.capture_type_for_type(ft, by_ref, callback_param, this_rooted, false));
+            caps.push(self.capture_type_for_type(
+                ft,
+                by_ref,
+                callback_param,
+                this_rooted,
+                false,
+                ShadowScope::FrameBorrow,
+            ));
         }
         if caps.is_empty() {
             "()".to_string()
@@ -825,11 +1017,15 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         let rt = analyzer::strip_ref(ret);
         let is_ref = matches!(ret.canonical().kind(), TK::LVALUEREFERENCE | TK::RVALUEREFERENCE);
         let owning = analyzer::type_has_attr(rt, "rust::box") || analyzer::type_has_attr(rt, "rust::rc");
-        if is_ref || (analyzer::is_pointer_like(rt) && !owning) {
+        if is_ref
+            || (analyzer::is_pointer_like(rt) && !owning)
+            || analyzer::is_non_owning_type(rt)
+            || analyzer::type_contains_fn_mut(rt)
+        {
             let nom = self.note_marked_nominal(rt);
             return Some(format!("CppUnverifiedCapture<{nom}>"));
         }
-        Some(self.capture_type_for_type(rt, false, false, false, false))
+        Some(self.capture_type_for_type(rt, false, false, false, false, ShadowScope::StaticType))
     }
 
     /// The Rust type standing for one capture of a bind call. `Send` holds
@@ -872,7 +1068,14 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         }
         let callback_param = (e.kind() == K::DECL_REF_EXPR) && self.is_callback_param(e.referenced());
         let this_rooted = self.expr_is_this_rooted(e);
-        Ok(self.capture_type_for_type(e.ty(), false, callback_param, this_rooted, retained_receiver))
+        Ok(self.capture_type_for_type(
+            e.ty(),
+            false,
+            callback_param,
+            this_rooted,
+            retained_receiver,
+            ShadowScope::FrameBorrow,
+        ))
     }
 
     /// The capture shadow of a call to a function that declares what the

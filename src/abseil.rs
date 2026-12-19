@@ -37,8 +37,34 @@ pub fn is_lock_guard(namespaces: &[String], name: &str) -> bool {
         && is_top_level_absl(namespaces)
         && matches!(
             name,
-            "MutexLock" | "ReaderMutexLock" | "WriterMutexLock" | "ReleasableMutexLock"
+            "MutexLock"
+                | "ReaderMutexLock"
+                | "WriterMutexLock"
+                | "ReleasableMutexLock"
+                | "MutexLockMaybe"
         )
+}
+
+pub fn is_trusted_library_decl(decl: Cursor<'_>) -> bool {
+    if !crate::config::cpp_default_contracts_enabled() {
+        return false;
+    }
+    let ns = crate::analyzer::qualified_namespaces(decl);
+    if ns.last().map(String::as_str) != Some("absl") {
+        return false;
+    }
+    let Some(file) = decl.location().file else {
+        return false;
+    };
+    let norm = file.replace('\\', "/");
+    (norm.contains("/absl/") || norm.starts_with("absl/"))
+        && (norm.ends_with(".h") || norm.ends_with(".inc"))
+}
+
+pub fn is_inert_iterator_base(decl: Cursor<'_>) -> bool {
+    is_trusted_library_decl(decl)
+        && crate::analyzer::canonical_qualified_name(decl)
+            == "absl::container_internal::HashSetIteratorBase"
 }
 
 fn trailing_ident(qname: &'static str) -> &'static str {
@@ -47,32 +73,35 @@ fn trailing_ident(qname: &'static str) -> &'static str {
 
 /// Out-of-line contracts for upstream Abseil types.
 ///
-/// `absl::ReaderMutexLock` (shared lock) and `absl::ReleasableMutexLock`
-/// (supports early `.Release()`) are excluded from `rust::lock_guard`
-/// (which authorizes exclusive writes to `GUARDED_BY` members for the full
-/// lexical scope of the guard), and instead carry `rust::guard` so they are
-/// modeled as non-owning RAII borrows of their mutex.
+/// `absl::ReaderMutexLock` (shared lock), `absl::ReleasableMutexLock`
+/// (supports early `.Release()`), and `absl::MutexLockMaybe` (accepts null)
+/// are excluded from `rust::lock_guard` (which authorizes exclusive writes to
+/// `GUARDED_BY` members for the full lexical scope of the guard), and instead
+/// carry `rust::guard` so they are modeled as non-owning RAII borrows of their
+/// mutex.
 const TYPE_CONTRACTS: &[(&str, &[&str])] = &[
     ("absl::Mutex", &["rust::send", "rust::sync", "rust::lock"]),
     ("absl::MutexLock", &["rust::lock_guard"]),
     ("absl::WriterMutexLock", &["rust::lock_guard"]),
     ("absl::ReaderMutexLock", &["rust::guard"]),
     ("absl::ReleasableMutexLock", &["rust::guard"]),
+    ("absl::MutexLockMaybe", &["rust::guard"]),
+    ("absl::Cleanup", &["rust::guard"]),
     ("absl::Notification", &["rust::send", "rust::sync"]),
     ("absl::Duration", &["rust::send", "rust::sync"]),
     ("absl::Time", &["rust::send", "rust::sync"]),
     ("absl::Status", &["rust::send", "rust::sync", "rust::inert_copy"]),
-    ("absl::StatusOr", &["rust::owns_args"]),
-    ("absl::InlinedVector", &["rust::owns_args"]),
-    ("absl::FixedArray", &["rust::owns_args"]),
-    ("absl::flat_hash_map", &["rust::owns_args"]),
-    ("absl::flat_hash_set", &["rust::owns_args"]),
-    ("absl::node_hash_map", &["rust::owns_args"]),
-    ("absl::node_hash_set", &["rust::owns_args"]),
-    ("absl::btree_map", &["rust::owns_args"]),
-    ("absl::btree_set", &["rust::owns_args"]),
-    ("absl::btree_multimap", &["rust::owns_args"]),
-    ("absl::btree_multiset", &["rust::owns_args"]),
+    ("absl::StatusOr", &["rust::owns_args", "rust::container"]),
+    ("absl::InlinedVector", &["rust::owns_args", "rust::container"]),
+    ("absl::FixedArray", &["rust::owns_args", "rust::container"]),
+    ("absl::flat_hash_map", &["rust::owns_args", "rust::container"]),
+    ("absl::flat_hash_set", &["rust::owns_args", "rust::container"]),
+    ("absl::node_hash_map", &["rust::owns_args", "rust::container"]),
+    ("absl::node_hash_set", &["rust::owns_args", "rust::container"]),
+    ("absl::btree_map", &["rust::owns_args", "rust::container"]),
+    ("absl::btree_set", &["rust::owns_args", "rust::container"]),
+    ("absl::btree_multimap", &["rust::owns_args", "rust::container"]),
+    ("absl::btree_multiset", &["rust::owns_args", "rust::container"]),
     ("absl::Span", &["gsl::Pointer"]),
     ("absl::FunctionRef", &["gsl::Pointer", "rust::fn_mut"]),
     ("absl::AnyInvocable", &["rust::fn_mut"]),
@@ -100,6 +129,9 @@ pub fn builtin_decl_contracts(decl: Cursor<'_>) -> &'static [&'static str] {
     if !crate::config::cpp_default_contracts_enabled() {
         return &[];
     }
+    if !(decl.is_in_system_header() || is_trusted_library_decl(decl)) {
+        return &[];
+    }
     match decl.kind() {
         K::CLASS_DECL
         | K::STRUCT_DECL
@@ -116,6 +148,9 @@ pub fn all_static_rule_keys() -> Vec<String> {
 }
 
 pub fn match_audit_rule(cur: Cursor<'_>) -> Option<String> {
+    if !(cur.is_in_system_header() || is_trusted_library_decl(cur)) {
+        return None;
+    }
     if !matches!(
         cur.kind(),
         K::CLASS_DECL
@@ -145,7 +180,11 @@ mod tests {
             let bucket = TYPE_CONTRACTS_INDEX.get(sp).expect("missing spelling bucket");
             assert!(bucket.iter().any(|(q, _)| *q == qname));
         }
-        for name in ["absl::ReaderMutexLock", "absl::ReleasableMutexLock"] {
+        for name in [
+            "absl::ReaderMutexLock",
+            "absl::ReleasableMutexLock",
+            "absl::MutexLockMaybe",
+        ] {
             let contracts = TYPE_CONTRACTS
                 .iter()
                 .find(|&&(q, _)| q == name)
@@ -178,6 +217,7 @@ mod tests {
                 assert!(is_lock_guard(&absl_ns, "MutexLock"));
                 assert!(is_lock_guard(&absl_ns, "ReaderMutexLock"));
                 assert!(is_lock_guard(&absl_ns, "ReleasableMutexLock"));
+                assert!(is_lock_guard(&absl_ns, "MutexLockMaybe"));
                 assert!(!is_lock_guard(&nested_ns, "MutexLock"));
             },
         );

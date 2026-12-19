@@ -203,12 +203,55 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
         }
         // Walk lambda bodies too so synchronous lambdas (`[&]() { mu_.Release(); }()`)
         // and lambda init-captures cannot bypass lock-state tracking.
+        let mut lock_visited = HashSet::new();
         for n in body.walk() {
             if n.kind() == K::LAMBDA_EXPR {
                 if analyzer::lambda_has_nontrivial_init_capture(n) {
                     self.all_locks_untracked = true;
                 }
                 continue;
+            }
+            if matches!(n.kind(), K::INIT_LIST_EXPR | K::CXX_PAREN_LIST_INIT_EXPR) {
+                for transition in analyzer::init_list_passes_non_const_lock(n, self.sig.owner) {
+                    match transition {
+                        analyzer::ManualLockTransition::Field(lock) => {
+                            self.lock_untracked.insert(lock);
+                        }
+                        analyzer::ManualLockTransition::Unresolved => {
+                            self.all_locks_untracked = true;
+                        }
+                    }
+                }
+            }
+            if !self.all_locks_untracked
+                && analyzer::without_notes(|| {
+                    analyzer::node_type_has_manual_lock_transition(
+                        n,
+                        &self.parents,
+                        &self.fx.manual_lock_fns,
+                        &self.fx.clean_lock_keys,
+                        &mut lock_visited,
+                        0,
+                    )
+                })
+            {
+                self.all_locks_untracked = true;
+            }
+            if !self.all_locks_untracked
+                && n.kind() == K::DECL_REF_EXPR
+                && n.referenced().is_some_and(|c| {
+                    analyzer::without_notes(|| {
+                        analyzer::decl_ref_is_manual_lock_fn(
+                            c,
+                            &self.fx.manual_lock_fns,
+                            &self.fx.local_fns,
+                            &self.fx.clean_lock_keys,
+                            &mut lock_visited,
+                        )
+                    })
+                })
+            {
+                self.all_locks_untracked = true;
             }
             if !matches!(
                 n.kind(),
@@ -235,17 +278,19 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                     self.all_locks_untracked = true;
                 }
             }
-            if n.referenced().is_some_and(|c| {
-                self.fx.manual_lock_fns.contains(&c.usr())
-                    || (!self.fx.local_fns.contains(&c.usr())
-                        && analyzer::without_notes(|| {
-                            analyzer::callee_body_has_manual_lock_transition(
-                                c,
-                                &mut HashSet::new(),
-                                0,
-                            )
-                        }))
-            }) {
+            if !self.all_locks_untracked
+                && n.referenced().is_some_and(|c| {
+                    analyzer::without_notes(|| {
+                        analyzer::decl_ref_is_manual_lock_fn(
+                            c,
+                            &self.fx.manual_lock_fns,
+                            &self.fx.local_fns,
+                            &self.fx.clean_lock_keys,
+                            &mut lock_visited,
+                        )
+                    })
+                })
+            {
                 self.all_locks_untracked = true;
             }
         }
@@ -2577,10 +2622,74 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                 && resolved_lock.is_some()
                 && self.lock_guard_base_is_stable(decl)
                 && !guard_used_outside_init;
+            let is_erased_fn_mut = analyzer::type_contains_fn_mut(decl.ty())
+                && !(analyzer::type_has_attr(decl.ty(), "rust::fn_mut")
+                    && expr_children(decl)
+                        .into_iter()
+                        .any(|e| analyzer::is_bind_call(analyzer::strip_implicit(e))));
+            let arg_may_pass_borrow = |arg: Cursor<'tu>, param_is_ref: bool| -> bool {
+                let mut stack = vec![arg];
+                while let Some(cur) = stack.pop() {
+                    let s = analyzer::strip_implicit(cur);
+                    match s.kind() {
+                        K::INTEGER_LITERAL
+                        | K::FLOATING_LITERAL
+                        | K::CXX_BOOL_LITERAL_EXPR
+                        | K::CHARACTER_LITERAL
+                        | K::STRING_LITERAL
+                        | K::CXX_NULL_PTR_LITERAL_EXPR => continue,
+                        K::DECL_REF_EXPR
+                            if s.referenced()
+                                .is_some_and(|r| r.storage_class() == StorageClass::STATIC) =>
+                        {
+                            continue;
+                        }
+                        K::CONDITIONAL_OPERATOR => {
+                            let ch = s.children();
+                            if ch.len() == 3 {
+                                stack.push(ch[1]);
+                                stack.push(ch[2]);
+                            }
+                        }
+                        _ if s.ty().canonical().kind() == TK::POINTER
+                            || analyzer::is_non_owning_type(s.ty()) =>
+                        {
+                            return true;
+                        }
+                        _ if param_is_ref && !analyzer::value_is_stateless(s.ty()) => return true,
+                        _ => {}
+                    }
+                }
+                false
+            };
+            let init_is_ptr_dtor_agg = analyzer::record_has_raw_ptr_and_custom_dtor(decl.ty())
+                && expr_children(decl).into_iter().any(|e| {
+                    e.walk().into_iter().any(|n| {
+                        matches!(n.kind(), K::INIT_LIST_EXPR | K::CXX_PAREN_LIST_INIT_EXPR)
+                            || (n.kind() == K::CALL_EXPR && {
+                                let params =
+                                    n.referenced().map(|c| c.arguments()).unwrap_or_default();
+                                analyzer::call_args(n)
+                                    .into_iter()
+                                    .enumerate()
+                                    .any(|(i, arg)| {
+                                        let param_is_ref = params.get(i).is_none_or(|p| {
+                                            matches!(
+                                                p.ty().canonical().kind(),
+                                                TK::LVALUEREFERENCE | TK::RVALUEREFERENCE
+                                            )
+                                        });
+                                        arg_may_pass_borrow(arg, param_is_ref)
+                                    })
+                            })
+                    })
+                });
             let is_non_owning_record = !suppress_lock_borrow
                 && (analyzer::is_non_owning_type(decl.ty())
+                    || is_erased_fn_mut
                     || init_is_lifetimebound
-                    || init_borrows_lambda);
+                    || init_borrows_lambda
+                    || init_is_ptr_dtor_agg);
             v_ti.category = TypeCategory::ScopedRecord;
             let slot_idx = self.local_record_slots.len();
             let slot_name = format!("__oxid_local_slot_{slot_idx}");
@@ -2637,8 +2746,15 @@ impl<'a, 'tu> FunctionTranslator<'a, 'tu> {
                 }
             } else if is_lock_release {
                 if let Some(lock) = resolved_lock {
-                    self.lock_guards.push((lock, String::new()));
+                    if guard_used_outside_init {
+                        self.lock_untracked.insert(lock);
+                    } else {
+                        self.lock_guards.push((lock, String::new()));
+                    }
                 } else {
+                    if guard_used_outside_init {
+                        self.all_locks_untracked = true;
+                    }
                     for (lock, _) in active_locks_to_suspend {
                         self.lock_guards.push((lock, String::new()));
                     }

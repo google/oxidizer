@@ -29,8 +29,13 @@ pub struct TuEffects {
     /// parameter mutability.
     pub inert_fns: HashSet<String>,
     /// Per-parameter escape flags of TU-local functions: `true` when the
-    /// pointer or reference parameter can be retained past the call.
+    /// pointer value or interior pointers of the parameter can be retained past
+    /// the call.
     pub param_escapes: HashMap<String, Vec<bool>>,
+    /// Per-parameter address escape flags for reference parameters when the
+    /// caller passes a `Flow::Place` that holds no frame pointers of its own:
+    /// `true` only when the callee can retain `&param` itself.
+    pub param_place_escapes: HashMap<String, Vec<bool>>,
     /// What the consumers a `rust::fn_mut` parameter or field of `this`
     /// reaches, in some function of this TU, require of its captures: the
     /// join of every hand-off found (`callback_value_is_handed`), grown
@@ -46,6 +51,9 @@ pub struct TuEffects {
     /// (such as `Lock::Release()` / `Mutex::unlock()`) or construct an
     /// `AlreadyAcquired` guard.
     pub manual_lock_fns: HashSet<String>,
+    /// Record and function keys proven free of transitive manual lock
+    /// transitions against the final `manual_lock_fns` set.
+    pub clean_lock_keys: HashSet<String>,
 }
 
 /// Annotations of wrapper types that hold their template argument by
@@ -102,6 +110,7 @@ pub(super) fn is_scalar_kind(k: TK) -> bool {
 pub fn is_user_record(d: Cursor<'_>) -> bool {
     matches!(d.kind(), K::CLASS_DECL | K::STRUCT_DECL | K::CLASS_TEMPLATE | K::UNION_DECL)
         && !d.is_in_system_header()
+        && !crate::abseil::is_trusted_library_decl(d)
         && !decl_has_attr(Some(d), "rust::container")
 }
 
@@ -251,6 +260,9 @@ pub fn record_layout_carries_code(d: Cursor<'_>, depth: usize, seen: &mut HashSe
     if is_user_record(def) {
         return true;
     }
+    if crate::abseil::is_inert_iterator_base(def) {
+        return false;
+    }
     let ty = def.ty().canonical();
     if ty.size_of() < 0 {
         if trace_layout() {
@@ -347,6 +359,186 @@ pub fn call_receiver_is_self(call: Cursor<'_>, callee: Cursor<'_>, owner: Option
     }
 }
 
+fn is_std_default_delete_type(t: Type<'_>) -> bool {
+    let ct = strip_ref(t).canonical();
+    type_decl(ct).is_some_and(|cls| {
+        qualified_namespaces(cls) == ["std"] && cls.spelling() == "default_delete"
+    })
+}
+
+fn is_std_ranges_destroy_type(t: Type<'_>) -> bool {
+    let ct = strip_ref(t).canonical();
+    type_decl(ct).is_some_and(|cls| {
+        let ns = qualified_namespaces(cls);
+        ns.last().is_some_and(|s| s == "std")
+            && ns.iter().any(|s| s == "ranges")
+            && (cls.spelling().contains("destroy") || ns.iter().any(|s| s.contains("destroy")))
+    })
+}
+
+fn callee_is_manual_dealloc_decl(callee: Cursor<'_>) -> bool {
+    if callee.kind() == K::DESTRUCTOR {
+        return true;
+    }
+    let name = callee.spelling();
+    if matches!(name.as_str(), "operator delete" | "operator delete[]") {
+        return true;
+    }
+    if callee.kind() == K::FUNCTION_DECL {
+        let ns = qualified_namespaces(callee);
+        if matches!(
+            name.as_str(),
+            "free"
+                | "free_sized"
+                | "free_aligned_sized"
+                | "cfree"
+                | "realloc"
+                | "reallocarray"
+                | "__builtin_free"
+                | "__builtin_realloc"
+                | "__builtin_operator_delete"
+        ) {
+            return ns.is_empty() || ns == ["std"];
+        }
+        if ns == ["std"]
+            && matches!(
+                name.as_str(),
+                "return_temporary_buffer" | "destroy_at" | "destroy" | "destroy_n"
+            )
+        {
+            return true;
+        }
+    }
+    if callee.kind() == K::CXX_METHOD {
+        if let Some(cls) = owning_class(callee) {
+            let ns = qualified_namespaces(cls);
+            if matches!(name.as_str(), "deallocate" | "destroy")
+                && (ns == ["std"] || ns == ["__gnu_cxx"])
+                && matches!(
+                    cls.spelling().as_str(),
+                    "allocator" | "allocator_traits" | "__new_allocator" | "new_allocator"
+                )
+            {
+                return true;
+            }
+            if ns == ["pmr", "std"]
+                && matches!(
+                    cls.spelling().as_str(),
+                    "memory_resource" | "polymorphic_allocator"
+                )
+                && matches!(
+                    name.as_str(),
+                    "deallocate"
+                        | "deallocate_bytes"
+                        | "deallocate_object"
+                        | "delete_object"
+                        | "destroy"
+                )
+            {
+                return true;
+            }
+            if ns == ["pmr", "std"]
+                && matches!(
+                    cls.spelling().as_str(),
+                    "monotonic_buffer_resource"
+                        | "unsynchronized_pool_resource"
+                        | "synchronized_pool_resource"
+                )
+                && name == "release"
+            {
+                return true;
+            }
+            if name == "operator()"
+                && ((ns == ["std"] && cls.spelling() == "default_delete")
+                    || is_std_ranges_destroy_type(cls.ty()))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn type_is_manual_dealloc_functor(t: Type<'_>) -> bool {
+    let ct = strip_ref(t).canonical();
+    if is_std_default_delete_type(ct) || is_std_ranges_destroy_type(ct) {
+        return true;
+    }
+    if is_std_reference_wrapper(ct) {
+        return ct
+            .template_argument_type(0)
+            .is_some_and(type_is_manual_dealloc_functor);
+    }
+    false
+}
+
+fn arg_refs_manual_dealloc(arg: Cursor<'_>) -> bool {
+    type_is_manual_dealloc_functor(arg.ty())
+        || arg.walk().into_iter().any(|sub| {
+            sub.kind() == K::DECL_REF_EXPR
+                && sub.referenced().is_some_and(callee_is_manual_dealloc_decl)
+        })
+}
+
+/// Whether `node` performs manual raw-pointer deallocation (`delete`,
+/// `delete[]`, `operator delete`, `operator delete[]`, explicit destructor
+/// call, standard C/C++ `free`/`realloc` family, `std::return_temporary_buffer`,
+/// `std::destroy*` / `std::ranges::destroy*`, `std::allocator*::deallocate`,
+/// `std::pmr::*::deallocate*`/`delete_object`, or `std::default_delete`).
+///
+/// Linux kernel deallocators (`kfree`, etc.) are modeled separately by
+/// `crate::kernel` under `--profile=linux-kernel`.
+pub fn is_manual_dealloc_expr(node: Cursor<'_>) -> bool {
+    if node.kind() == K::CXX_DELETE_EXPR {
+        return true;
+    }
+    if node.kind() != K::CALL_EXPR {
+        return false;
+    }
+    let Some(callee) = node.referenced() else {
+        return false;
+    };
+    if callee_is_manual_dealloc_decl(callee) {
+        return true;
+    }
+    let cls = owning_class(callee);
+    if callee.kind() == K::CXX_METHOD
+        && callee.spelling() == "operator()"
+        && cls.is_some_and(|c| is_std_reference_wrapper(c.ty()))
+        && cls.is_some_and(|c| {
+            c.ty()
+                .canonical()
+                .template_argument_type(0)
+                .is_some_and(type_is_manual_dealloc_functor)
+        })
+    {
+        return true;
+    }
+    let is_owning_smart_ptr =
+        decl_has_attr(cls, "rust::box") || decl_has_attr(cls, "rust::rc");
+    if is_owning_smart_ptr || is_std_forwarding_fn(callee) {
+        return false;
+    }
+    let is_std_dispatch = (callee.kind() == K::FUNCTION_DECL
+        && qualified_namespaces(callee).last().is_some_and(|s| s == "std"))
+        || (callee.kind() == K::CXX_METHOD
+            && callee.spelling() == "operator()"
+            && cls.is_some_and(|c| {
+                let ns = qualified_namespaces(c);
+                ns.last().is_some_and(|s| s == "std") && ns.iter().any(|s| s == "ranges")
+            }));
+    if is_std_dispatch && call_args(node).iter().any(|a| arg_refs_manual_dealloc(*a)) {
+        return true;
+    }
+    if matches!(callee.kind(), K::CONSTRUCTOR | K::CXX_METHOD)
+        && decl_has_attr(cls, "rust::fn_mut")
+        && call_args(node).iter().any(|a| arg_refs_manual_dealloc(*a))
+    {
+        return true;
+    }
+    false
+}
+
 /// `std::move` / `std::forward` / `std::as_const` run no code and return
 /// their argument under another type.
 pub fn is_std_forwarding_fn(callee: Cursor<'_>) -> bool {
@@ -386,7 +578,7 @@ pub(super) fn is_container_insertion(callee: Cursor<'_>) -> bool {
 /// (`type_may_carry_code`). Such code can reenter the caller and can store
 /// any pointer argument it receives, so both the call-effect and the
 /// retention rule use this one test.
-pub(super) fn system_callee_runs_foreign_code(callee: Cursor<'_>, cls: Option<Cursor<'_>>) -> bool {
+pub fn system_callee_runs_foreign_code(callee: Cursor<'_>, cls: Option<Cursor<'_>>) -> bool {
     let is_instance_method = matches!(
         callee.kind(),
         K::CXX_METHOD | K::CONVERSION_FUNCTION | K::CONSTRUCTOR | K::DESTRUCTOR
@@ -505,6 +697,9 @@ pub(super) fn classify_call_inner(
     {
         return Some(("callback", qualified));
     }
+    if is_manual_dealloc_expr(call) {
+        return Some(("dealloc", qualified));
+    }
     if name == "Notify" && decl_has_attr(cls, "rust::snapshot_iter") {
         return Some(("observer", qualified));
     }
@@ -530,7 +725,10 @@ pub(super) fn classify_call_inner(
     if is_std_forwarding_fn(callee) {
         return None;
     }
-    if callee.is_in_system_header() || decl_has_attr(cls, "rust::container") {
+    if callee.is_in_system_header()
+        || crate::abseil::is_trusted_library_decl(callee)
+        || decl_has_attr(cls, "rust::container")
+    {
         if system_callee_runs_foreign_code(callee, cls) {
             return Some((if is_instance_method { "std_code" } else { "std_fn_code" }, qualified));
         }
@@ -574,7 +772,291 @@ pub(super) fn classify_call_inner(
     if callee.is_virtual_method() {
         return Some(("virtual", qualified));
     }
+    if cls.is_some_and(|c| lambda_call_op_is_pure(callee, c, fx)) {
+        return None;
+    }
     Some(("other", qualified))
+}
+
+fn lambda_call_op_is_pure(callee: Cursor<'_>, cls: Cursor<'_>, fx: &TuEffects) -> bool {
+    if callee.kind() != K::CXX_METHOD
+        || !callee.is_const_method()
+        || callee.spelling() != "operator()"
+        || cls.is_in_system_header()
+        || !cls.spelling().is_empty()
+    {
+        return false;
+    }
+    let Some(def) = callee.definition() else {
+        return false;
+    };
+    let Some(body) = def.children().into_iter().find(|c| c.kind() == K::COMPOUND_STMT) else {
+        return false;
+    };
+    let parents = build_parents(def);
+    for n in body.walk() {
+        match n.kind() {
+            K::CXX_DELETE_EXPR
+            | K::CXX_NEW_EXPR
+            | K::CXX_THIS_EXPR
+            | K::LAMBDA_EXPR
+            | K::CXX_CONST_CAST_EXPR
+            | K::CXX_REINTERPRET_CAST_EXPR
+            | K::CSTYLE_CAST_EXPR => {
+                return false;
+            }
+            K::CALL_EXPR => {
+                let is_lambda_call = n.referenced().is_some_and(|r| {
+                    r.usr() == def.usr()
+                        || (r.spelling() == "operator()"
+                            && owning_class(r).is_some_and(|c| {
+                                c.spelling().is_empty() || c.spelling().starts_with("(lambda at ")
+                            }))
+                });
+                if is_lambda_call || classify_call_inner(n, Some(cls), fx).is_some() {
+                    return false;
+                }
+            }
+            K::MEMBER_REF_EXPR | K::DECL_REF_EXPR => {
+                if let Some(r) = n.referenced() {
+                    if is_nonlocal_var_decl(r) && !is_const_type(r.ty()) {
+                        return false;
+                    }
+                }
+                if direct_node_mutation(n, &parents).0
+                    || member_or_deref_mutates(n, &parents)
+                    || passed_to_nonconst_param(n, &parents)
+                {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+fn type_has_shared_or_non_owning_handle(t: Type<'_>) -> bool {
+    fn rec(t: Type<'_>, depth: u32, seen: &mut HashSet<String>) -> bool {
+        if depth > 8 {
+            return true;
+        }
+        let ct = t.canonical();
+        if matches!(ct.kind(), TK::POINTER | TK::LVALUEREFERENCE | TK::RVALUEREFERENCE) {
+            return true;
+        }
+        if matches!(ct.kind(), TK::CONSTANTARRAY | TK::INCOMPLETEARRAY | TK::VARIABLEARRAY) {
+            return rec(ct.array_element_type(), depth + 1, seen);
+        }
+        if type_has_attr(ct, "rust::rc")
+            || type_has_attr(ct, "rust::weak")
+            || type_has_attr(ct, "gsl::Pointer")
+            || type_has_attr(ct, "rust::raw_ptr")
+            || is_non_owning_type(ct)
+        {
+            return true;
+        }
+        if ct.kind() != TK::RECORD {
+            return false;
+        }
+        if let Some(d) = type_decl(ct).map(|d| d.definition().unwrap_or(d)) {
+            let u = d.usr();
+            if !u.is_empty() && !seen.insert(u) {
+                return false;
+            }
+        }
+        if type_has_attr(ct, "rust::owns_args") || type_has_attr(ct, "rust::box") {
+            let n = ct.num_template_arguments();
+            return (0..n.max(0)).any(|i| {
+                ct.template_argument_type(i as u32)
+                    .is_some_and(|a| rec(a, depth + 1, seen))
+            });
+        }
+        ct.fields().into_iter().any(|f| rec(f.ty(), depth + 1, seen))
+            || ct.base_classes().into_iter().any(|b| rec(b.ty(), depth + 1, seen))
+    }
+    without_notes(|| rec(t, 0, &mut HashSet::new()))
+}
+
+/// Whether `call` invokes a local/temporary anonymous lambda whose `operator()`
+/// makes no external calls, touches no globals or `this`, and mutates only its
+/// own locals, parameters, or exclusively mutably borrowed lvalue-ref captures.
+/// Such an invocation cannot reenter `this` through any path outside the
+/// borrows the closure already holds.
+pub fn lambda_call_op_touches_only_mut_ref_captures(call: Cursor<'_>, fx: &TuEffects) -> bool {
+    let Some(callee) = call.referenced() else {
+        return false;
+    };
+    let Some(cls) = owning_class(callee) else {
+        return false;
+    };
+    let is_lambda_cls = cls.spelling().is_empty() || cls.spelling().starts_with("(lambda at ");
+    if callee.kind() != K::CXX_METHOD
+        || !callee.is_const_method()
+        || callee.spelling() != "operator()"
+        || cls.is_in_system_header()
+        || !is_lambda_cls
+    {
+        return false;
+    }
+    let parts = call_parts(call);
+    let Some(recv) = parts.receiver.or_else(|| parts.args.first().copied()) else {
+        return false;
+    };
+    let rs = strip_implicit(recv);
+    if !type_decl(strip_ref(rs.ty()).canonical()).is_some_and(|d| d.usr() == cls.usr()) {
+        return false;
+    }
+    let recv_is_local_lambda = rs.kind() == K::LAMBDA_EXPR
+        || (rs.kind() == K::DECL_REF_EXPR
+            && rs.referenced().is_some_and(|r| {
+                r.kind() == K::VAR_DECL
+                    && r.storage_class() != StorageClass::STATIC
+                    && !r.is_thread_local()
+                    && !matches!(
+                        r.ty().canonical().kind(),
+                        TK::POINTER | TK::LVALUEREFERENCE | TK::RVALUEREFERENCE
+                    )
+            }));
+    if !recv_is_local_lambda {
+        return false;
+    }
+    let def = callee.definition().unwrap_or(callee);
+    fn find_body<'tu>(c: Cursor<'tu>) -> Option<Cursor<'tu>> {
+        c.children().into_iter().find(|ch| ch.kind() == K::COMPOUND_STMT)
+    }
+    let body = find_body(def).or_else(|| {
+        if rs.kind() == K::LAMBDA_EXPR {
+            find_body(rs)
+        } else if rs.kind() == K::DECL_REF_EXPR {
+            rs.referenced().and_then(|r| {
+                r.children()
+                    .into_iter()
+                    .filter(|c| {
+                        !matches!(c.kind(), K::TYPE_REF | K::TEMPLATE_REF | K::NAMESPACE_REF)
+                            && !c.kind().is_attribute()
+                    })
+                    .last()
+                    .map(strip_implicit)
+                    .filter(|init| init.kind() == K::LAMBDA_EXPR)
+                    .and_then(find_body)
+            })
+        } else {
+            None
+        }
+    });
+    let Some(body) = body else {
+        return false;
+    };
+    let parents = build_parents(body);
+    let cls_fields = cls.ty().fields();
+    let is_closure_init_cap = |r: Cursor<'_>| {
+        r.kind() == K::VAR_DECL
+            && r.storage_class() != StorageClass::STATIC
+            && !r.is_thread_local()
+            && r.semantic_parent().is_some_and(|p| p == cls)
+    };
+    let decl_is_owned_mut_target = |r: Cursor<'_>| -> bool {
+        if r.semantic_parent().is_some_and(|p| p == def) {
+            return matches!(r.kind(), K::VAR_DECL | K::PARM_DECL)
+                && !type_has_shared_or_non_owning_handle(strip_ref(r.ty()));
+        }
+        if !is_closure_init_cap(r) && is_nonlocal_var_decl(r) {
+            return false;
+        }
+        let rc = r.ty().canonical();
+        if r.kind() == K::VAR_DECL && rc.kind() == TK::LVALUEREFERENCE {
+            let pt = rc.pointee();
+            return !is_const_type(pt) && !type_has_shared_or_non_owning_handle(pt);
+        }
+        if !matches!(r.kind(), K::VAR_DECL | K::PARM_DECL) {
+            return false;
+        }
+        let rt = strip_ref(r.ty());
+        if is_const_type(rt) || type_has_shared_or_non_owning_handle(rt) {
+            return false;
+        }
+        let want = crate::symbols::nominal_type_name(rt);
+        let mut saw_match = false;
+        for f in &cls_fields {
+            if crate::symbols::nominal_type_name(strip_ref(f.ty())) == want {
+                saw_match = true;
+                let fc = f.ty().canonical();
+                if fc.kind() != TK::LVALUEREFERENCE || is_const_type(fc.pointee()) {
+                    return false;
+                }
+            }
+        }
+        saw_match
+    };
+    for n in body.walk() {
+        match n.kind() {
+            K::CXX_DELETE_EXPR
+            | K::CXX_NEW_EXPR
+            | K::CXX_THIS_EXPR
+            | K::LAMBDA_EXPR
+            | K::CXX_CONST_CAST_EXPR
+            | K::CXX_REINTERPRET_CAST_EXPR
+            | K::CSTYLE_CAST_EXPR => {
+                return false;
+            }
+            K::CALL_EXPR => {
+                let is_lambda_call = n.referenced().is_some_and(|r| {
+                    r.usr() == def.usr()
+                        || (r.spelling() == "operator()"
+                            && owning_class(r).is_some_and(|c| {
+                                c.spelling().is_empty() || c.spelling().starts_with("(lambda at ")
+                            }))
+                });
+                if is_lambda_call || classify_call_inner(n, Some(cls), fx).is_some() {
+                    return false;
+                }
+            }
+            K::DECL_REF_EXPR => {
+                if let Some(r) = n.referenced() {
+                    if !is_closure_init_cap(r) && is_nonlocal_var_decl(r) && !is_const_type(r.ty()) {
+                        return false;
+                    }
+                }
+                if direct_node_mutation(n, &parents).0
+                    || member_or_deref_mutates(n, &parents)
+                    || passed_to_nonconst_param(n, &parents)
+                {
+                    if !n.referenced().is_some_and(decl_is_owned_mut_target) {
+                        return false;
+                    }
+                }
+            }
+            K::MEMBER_REF_EXPR => {
+                if direct_node_mutation(n, &parents).0
+                    || member_or_deref_mutates(n, &parents)
+                    || passed_to_nonconst_param(n, &parents)
+                {
+                    let mut cur = n;
+                    let mut ok = false;
+                    for _ in 0..8 {
+                        let Some(&base) = cur.children().first() else {
+                            break;
+                        };
+                        let bs = strip_implicit(base);
+                        match bs.kind() {
+                            K::DECL_REF_EXPR => {
+                                ok = bs.referenced().is_some_and(decl_is_owned_mut_target);
+                                break;
+                            }
+                            K::MEMBER_REF_EXPR => cur = bs,
+                            _ => break,
+                        }
+                    }
+                    if !ok {
+                        return false;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    true
 }
 
 /// Whether handing `arg` to a posting runs no user code: its type is plain
@@ -672,13 +1154,117 @@ pub(super) fn composes_callback(callee: Cursor<'_>, result: Type<'_>) -> bool {
         && type_has_attr(strip_ref(result), "rust::fn_mut")
 }
 
+fn collect_adl_candidates<'tu>(tu_cursor: Cursor<'tu>) -> Vec<Cursor<'tu>> {
+    let mut out = Vec::new();
+    let mut stack = vec![tu_cursor];
+    while let Some(cur) = stack.pop() {
+        for ch in cur.children() {
+            if ch.is_in_system_header() || crate::abseil::is_trusted_library_decl(ch) {
+                continue;
+            }
+            match ch.kind() {
+                K::NAMESPACE => stack.push(ch),
+                K::FUNCTION_DECL | K::FUNCTION_TEMPLATE
+                    if ch.is_definition() && is_adl_lock_candidate_name(&ch.spelling()) =>
+                {
+                    out.push(ch);
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+fn record_adl_lock_targets(
+    fc: Cursor<'_>,
+    manual_lock_fns: &mut HashSet<String>,
+    changed: &mut bool,
+    manual_lock_changed: &mut bool,
+) {
+    let mut add_rec = |rd: Cursor<'_>| {
+        let def = rd.definition().unwrap_or(rd);
+        let u = def.usr();
+        if !u.is_empty() && manual_lock_fns.insert(format!("adl_rec:{u}")) {
+            *changed = true;
+            *manual_lock_changed = true;
+        }
+    };
+    for arg in fc.arguments() {
+        let mut pt = strip_ref(arg.ty()).canonical();
+        if pt.kind() == TK::POINTER {
+            pt = pt.pointee().canonical();
+        }
+        if let Some(rd) = type_decl(pt) {
+            add_rec(rd);
+        }
+    }
+    let mut has_unconstrained_param = false;
+    if fc.kind() == K::FUNCTION_TEMPLATE {
+        let tmpl_params: HashSet<String> = fc
+            .children()
+            .into_iter()
+            .filter(|c| c.kind() == K::TEMPLATE_TYPE_PARAMETER)
+            .map(|c| c.usr())
+            .filter(|u| !u.is_empty())
+            .collect();
+        let parms: Vec<Cursor<'_>> =
+            fc.children().into_iter().filter(|c| c.kind() == K::PARM_DECL).collect();
+        for p in &parms {
+            let mut param_has_record = false;
+            let mut pt_dep = strip_ref(p.ty()).canonical();
+            if pt_dep.kind() == TK::POINTER {
+                pt_dep = pt_dep.pointee().canonical();
+            }
+            let mut param_is_dependent = matches!(
+                pt_dep.kind(),
+                TK::UNEXPOSED | TK::DEPENDENT
+            ) || matches!(
+                p.ty().canonical().kind(),
+                TK::UNEXPOSED | TK::DEPENDENT
+            );
+            for sub in p.walk() {
+                if matches!(sub.kind(), K::TYPE_REF | K::TEMPLATE_REF) {
+                    if let Some(r) = sub.referenced() {
+                        if r.kind() == K::TEMPLATE_TYPE_PARAMETER
+                            || (!r.usr().is_empty() && tmpl_params.contains(&r.usr()))
+                        {
+                            param_is_dependent = true;
+                        }
+                        if matches!(
+                            r.kind(),
+                            K::STRUCT_DECL | K::CLASS_DECL | K::UNION_DECL | K::CLASS_TEMPLATE
+                        ) {
+                            add_rec(r);
+                            if !is_std_or_abseil_header(r) {
+                                param_has_record = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if !param_has_record && param_is_dependent {
+                has_unconstrained_param = true;
+            }
+        }
+    }
+    if has_unconstrained_param {
+        let ns_key = adl_namespace_key_of_decl(fc);
+        if manual_lock_fns.insert(format!("adl_ns:{ns_key}")) {
+            *changed = true;
+            *manual_lock_changed = true;
+        }
+    }
+}
+
 /// Computes `TuEffects` for the TU-local functions by fixpoint: a function
 /// is inert while no call in its body is external, a parameter escapes
 /// once any flow of it reaches a retaining callee, and a callback parameter
 /// or field is handed once any use of it reaches code outside the TU.
-pub fn compute_tu_effects<'tu>(funcs: &[AnalyzedFunc<'tu>]) -> TuEffects {
+pub fn compute_tu_effects<'tu>(tu_cursor: Cursor<'tu>, funcs: &[AnalyzedFunc<'tu>]) -> TuEffects {
     let mut fx = TuEffects::default();
     let header_inlines = crate::kernel::collect_reachable_header_inlines(funcs);
+    let adl_candidates = collect_adl_candidates(tu_cursor);
     let bodies: Vec<(String, Cursor<'tu>, Option<Cursor<'tu>>, Vec<String>)> = funcs
         .iter()
         .chain(header_inlines.iter())
@@ -692,9 +1278,48 @@ pub fn compute_tu_effects<'tu>(funcs: &[AnalyzedFunc<'tu>]) -> TuEffects {
         fx.local_fns.insert(usr.clone());
         fx.inert_fns.insert(usr.clone());
         fx.param_escapes.insert(usr.clone(), vec![false; params.len()]);
+        fx.param_place_escapes.insert(usr.clone(), vec![false; params.len()]);
     }
+    let mut tu_clean_lock_keys = HashSet::new();
+    let mut manual_lock_changed = false;
     loop {
+        if manual_lock_changed {
+            tu_clean_lock_keys.clear();
+            manual_lock_changed = false;
+        }
         let mut changed = false;
+        for &fc in &adl_candidates {
+            let fusr = fc.usr();
+            if (fx.local_fns.contains(&fusr) && fc.kind() != K::FUNCTION_TEMPLATE)
+                || fx.manual_lock_fns.contains(&fusr)
+            {
+                continue;
+            }
+            let mut adl_visited = HashSet::new();
+            let does_lock = without_notes(|| {
+                callee_body_has_manual_lock_transition(
+                    fc,
+                    &fx.manual_lock_fns,
+                    &tu_clean_lock_keys,
+                    &mut adl_visited,
+                    0,
+                )
+            });
+            if does_lock {
+                if !fusr.is_empty() && fx.manual_lock_fns.insert(fusr) {
+                    changed = true;
+                    manual_lock_changed = true;
+                }
+                record_adl_lock_targets(
+                    fc,
+                    &mut fx.manual_lock_fns,
+                    &mut changed,
+                    &mut manual_lock_changed,
+                );
+            } else {
+                tu_clean_lock_keys.extend(adl_visited);
+            }
+        }
         for (usr, cursor, owner, params) in &bodies {
             begin_function_notes(usr);
             let parents = build_parents(*cursor);
@@ -706,41 +1331,89 @@ pub fn compute_tu_effects<'tu>(funcs: &[AnalyzedFunc<'tu>]) -> TuEffects {
             if !is_inert && fx.inert_fns.remove(usr) {
                 changed = true;
             }
-            let does_manual_lock = without_notes(|| {
-                cursor.walk().into_iter().any(|n| {
-                    if n.kind() == K::LAMBDA_EXPR && lambda_has_nontrivial_init_capture(n) {
-                        return owner.is_some_and(|o| !owner_lock_fields(o).is_empty())
-                            || cursor.walk().into_iter().any(|sub| {
-                                let st = strip_ref(sub.ty()).canonical();
-                                type_has_attr(st, "rust::lock")
-                                    || (is_pointer_like(st)
-                                        && type_has_attr(st.pointee(), "rust::lock"))
-                            });
+            if !fx.manual_lock_fns.contains(usr) {
+                let mut fn_visited = HashSet::new();
+                let does_manual_lock = without_notes(|| {
+                    cursor.walk().into_iter().any(|n| {
+                        if n.kind() == K::LAMBDA_EXPR && lambda_has_nontrivial_init_capture(n) {
+                            return owner.is_some_and(|o| !owner_lock_fields(o).is_empty())
+                                || cursor.walk().into_iter().any(|sub| {
+                                    let st = strip_ref(sub.ty()).canonical();
+                                    type_has_attr(st, "rust::lock")
+                                        || (is_pointer_like(st)
+                                            && type_has_attr(st.pointee(), "rust::lock"))
+                                });
+                        }
+                        if matches!(n.kind(), K::INIT_LIST_EXPR | K::CXX_PAREN_LIST_INIT_EXPR)
+                            && !init_list_passes_non_const_lock(n, *owner).is_empty()
+                        {
+                            return true;
+                        }
+                        if node_type_has_manual_lock_transition(
+                            n,
+                            &parents,
+                            &fx.manual_lock_fns,
+                            &tu_clean_lock_keys,
+                            &mut fn_visited,
+                            0,
+                        ) {
+                            return true;
+                        }
+                        if n.kind() == K::DECL_REF_EXPR
+                            && n.referenced().is_some_and(|c| {
+                                decl_ref_is_manual_lock_fn(
+                                    c,
+                                    &fx.manual_lock_fns,
+                                    &fx.local_fns,
+                                    &tu_clean_lock_keys,
+                                    &mut fn_visited,
+                                )
+                            })
+                        {
+                            return true;
+                        }
+                        matches!(
+                            n.kind(),
+                            K::CALL_EXPR
+                                | K::CXX_FUNCTIONAL_CAST_EXPR
+                                | K::CXX_TEMPORARY_OBJECT_EXPR
+                        ) && (!manual_lock_transitions(n, *owner, &parents).is_empty()
+                            || is_guard_over_acquired_lock(n)
+                            || n.referenced().is_some_and(|c| {
+                                decl_ref_is_manual_lock_fn(
+                                    c,
+                                    &fx.manual_lock_fns,
+                                    &fx.local_fns,
+                                    &tu_clean_lock_keys,
+                                    &mut fn_visited,
+                                )
+                            }))
+                    })
+                });
+                if does_manual_lock {
+                    if fx.manual_lock_fns.insert(usr.clone()) {
+                        changed = true;
+                        manual_lock_changed = true;
                     }
-                    matches!(
-                        n.kind(),
-                        K::CALL_EXPR | K::CXX_FUNCTIONAL_CAST_EXPR | K::CXX_TEMPORARY_OBJECT_EXPR
-                    ) && (!manual_lock_transitions(n, *owner, &parents).is_empty()
-                        || is_guard_over_acquired_lock(n)
-                        || n.referenced().is_some_and(|c| {
-                            fx.manual_lock_fns.contains(&c.usr())
-                                || (!fx.local_fns.contains(&c.usr())
-                                    && callee_body_has_manual_lock_transition(
-                                        c,
-                                        &mut HashSet::new(),
-                                        0,
-                                    ))
-                        }))
-                })
-            });
-            if does_manual_lock && fx.manual_lock_fns.insert(usr.clone()) {
-                changed = true;
+                    if owner.is_none() && is_adl_lock_candidate_name(&cursor.spelling()) {
+                        record_adl_lock_targets(
+                            *cursor,
+                            &mut fx.manual_lock_fns,
+                            &mut changed,
+                            &mut manual_lock_changed,
+                        );
+                    }
+                } else {
+                    tu_clean_lock_keys.extend(fn_visited);
+                }
             }
             let empty_bounded_binds = HashSet::new();
+            // Pass `owner = None` so storing a parameter into a field of `this`
+            // counts as retaining it past the call for callers of this method.
             let escaping = escaping_sources(
                 *cursor,
                 *cursor,
-                *owner,
+                None,
                 &parents,
                 &fx,
                 &empty_bounded_binds,
@@ -754,22 +1427,50 @@ pub fn compute_tu_effects<'tu>(funcs: &[AnalyzedFunc<'tu>]) -> TuEffects {
                     }
                 }
             }
-            for n in cursor.walk() {
-                if !matches!(n.kind(), K::DECL_REF_EXPR | K::MEMBER_REF_EXPR) {
-                    continue;
+            let has_borrowing_ref_param = cursor.arguments().into_iter().any(|a| {
+                matches!(
+                    a.ty().canonical().kind(),
+                    TK::LVALUEREFERENCE | TK::RVALUEREFERENCE
+                ) && {
+                    let pt = strip_ref(a.ty());
+                    is_pointer_like(pt) || is_non_owning_type(pt)
                 }
-                let Some(d) = own_storage_decl(n, *owner) else { continue };
+            });
+            let place_escaping = if has_borrowing_ref_param {
+                escaping_sources_for_place_params(
+                    *cursor,
+                    *cursor,
+                    None,
+                    &parents,
+                    &fx,
+                    &empty_bounded_binds,
+                    &|u| params.iter().any(|p| p == u),
+                )
+            } else {
+                escaping
+            };
+            if let Some(flags) = fx.param_place_escapes.get_mut(usr) {
+                for (i, p) in params.iter().enumerate() {
+                    if place_escaping.contains(p) && !flags[i] {
+                        flags[i] = true;
+                        changed = true;
+                    }
+                }
+            }
+            let mut record_cb_handoff = |d: Cursor<'tu>, start: Cursor<'tu>| {
                 let d_usr = d.usr();
                 let is_param = match d.kind() {
                     K::PARM_DECL if params.contains(&d_usr) => true,
                     K::FIELD_DECL => false,
-                    _ => continue,
+                    _ => return,
                 };
-                if !type_has_attr(strip_ref(d.ty()), "rust::fn_mut") && !is_callback_container(d.ty()) {
-                    continue;
+                if !type_has_attr(strip_ref(d.ty()), "rust::fn_mut")
+                    && !is_callback_container(d.ty())
+                {
+                    return;
                 }
-                let report = callback_value_is_handed(*cursor, &parents, n, *owner, &fx);
-                let Some(found) = report.requirement else { continue };
+                let report = callback_value_is_handed(*cursor, &parents, start, *owner, &fx);
+                let Some(found) = report.requirement else { return };
                 let (reqs, deps) = if is_param {
                     (&mut fx.callback_param_reqs, &mut fx.callback_param_deps)
                 } else {
@@ -790,12 +1491,37 @@ pub fn compute_tu_effects<'tu>(funcs: &[AnalyzedFunc<'tu>]) -> TuEffects {
                         changed = true;
                     }
                 }
+            };
+            for n in cursor.walk() {
+                if n.kind() == K::LAMBDA_EXPR {
+                    for sub in n.walk() {
+                        if matches!(
+                            sub.kind(),
+                            K::DECL_REF_EXPR | K::MEMBER_REF_EXPR | K::VARIABLE_REF
+                        ) {
+                            if let Some(d) = own_storage_decl(sub, *owner) {
+                                record_cb_handoff(d, n);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if !matches!(
+                    n.kind(),
+                    K::DECL_REF_EXPR | K::MEMBER_REF_EXPR | K::VARIABLE_REF
+                ) {
+                    continue;
+                }
+                if let Some(d) = own_storage_decl(n, *owner) {
+                    record_cb_handoff(d, n);
+                }
             }
         }
         if !changed {
             break;
         }
     }
+    fx.clean_lock_keys = tu_clean_lock_keys;
     fx
 }
 
@@ -1115,10 +1841,62 @@ pub(super) fn direct_node_mutation_depth(
                     }
                     if op_suffix == "[]" {
                         if up.referenced().is_some_and(|m| m.is_const_method())
-                            && pointee_chain_is_const(up.ty())
                             && !subobject_lvalue_mutates(up, parents, depth + 1)
                         {
-                            return (false, false);
+                            let read_only_scalar =
+                                is_scalar_kind(strip_ref(up.ty()).canonical().kind())
+                                    && strip_up(parents, up).is_none_or(|p| match p.kind() {
+                                        K::VAR_DECL => !matches!(
+                                            p.ty().canonical().kind(),
+                                            TK::LVALUEREFERENCE | TK::RVALUEREFERENCE
+                                        ),
+                                        K::RETURN_STMT => {
+                                            let mut cur = p;
+                                            while let Some(anc) = parent_of(parents, cur) {
+                                                if is_func_kind(anc.kind()) {
+                                                    return !matches!(
+                                                        anc.result_type().canonical().kind(),
+                                                        TK::LVALUEREFERENCE | TK::RVALUEREFERENCE
+                                                    );
+                                                }
+                                                if anc.kind() == K::LAMBDA_EXPR {
+                                                    return anc
+                                                        .ty()
+                                                        .canonical()
+                                                        .methods()
+                                                        .into_iter()
+                                                        .find(|m| m.spelling() == "operator()")
+                                                        .is_some_and(|op| {
+                                                            !matches!(
+                                                                op.result_type().canonical().kind(),
+                                                                TK::LVALUEREFERENCE
+                                                                    | TK::RVALUEREFERENCE
+                                                            )
+                                                        });
+                                                }
+                                                cur = anc;
+                                            }
+                                            false
+                                        }
+                                        K::CONDITIONAL_OPERATOR => p
+                                            .children()
+                                            .first()
+                                            .is_some_and(|&c| is_ancestor_of(parents, c, up)),
+                                        K::BINARY_OPERATOR => {
+                                            p.binary_operator_spelling() != ","
+                                        }
+                                        K::CONSTRUCTOR => false,
+                                        k if is_cast_kind(k) || k == K::CXX_DYNAMIC_CAST_EXPR => {
+                                            !matches!(
+                                                p.ty().canonical().kind(),
+                                                TK::LVALUEREFERENCE | TK::RVALUEREFERENCE
+                                            )
+                                        }
+                                        _ => true,
+                                    });
+                            if pointee_chain_is_const(up.ty()) || read_only_scalar {
+                                return (false, false);
+                            }
                         }
                         return (true, false);
                     }
@@ -1188,10 +1966,42 @@ pub fn call_arg_param_pairs<'tu>(call: Cursor<'tu>) -> Vec<(Cursor<'tu>, Cursor<
     call_parts(call).args.into_iter().zip(callee.arguments()).collect()
 }
 
+pub(super) fn init_list_binds_ref_field(
+    init_list: Cursor<'_>,
+    node: Cursor<'_>,
+    parents: &Parents<'_>,
+    require_non_const: bool,
+) -> bool {
+    if !matches!(init_list.kind(), K::INIT_LIST_EXPR | K::CXX_PAREN_LIST_INIT_EXPR) {
+        return false;
+    }
+    let ct = init_list.ty().canonical();
+    if ct.kind() != TK::RECORD {
+        return false;
+    }
+    let matches_ref = |ft: Type<'_>| {
+        let fc = ft.canonical();
+        fc.kind() == TK::LVALUEREFERENCE
+            && (!require_non_const || !fc.pointee().is_const_qualified())
+    };
+    let fields = ct.fields();
+    let bases = ct.base_classes();
+    let elems = init_list.children();
+    if bases.is_empty() && elems.len() <= fields.len() {
+        if let Some(idx) = elems.iter().position(|&e| is_ancestor_of(parents, e, node)) {
+            return matches_ref(fields[idx].ty());
+        }
+    }
+    fields.iter().any(|f| matches_ref(f.ty()))
+}
+
 pub(super) fn passed_to_nonconst_param(node: Cursor<'_>, parents: &Parents<'_>) -> bool {
     let Some(up_c) = strip_up(parents, node) else {
         return false;
     };
+    if init_list_binds_ref_field(up_c, node, parents, true) {
+        return true;
+    }
     if up_c.kind() != K::CALL_EXPR {
         return false;
     }
@@ -1213,6 +2023,17 @@ pub fn scalar_decl_ref_is_borrowed(ref_node: Cursor<'_>, parents: &Parents<'_>) 
         return false;
     };
     if up.kind() == K::UNARY_OPERATOR && up.unary_operator_spelling() == "&" {
+        return true;
+    }
+    if up.kind() == K::VAR_DECL
+        && matches!(
+            up.ty().canonical().kind(),
+            TK::LVALUEREFERENCE | TK::RVALUEREFERENCE
+        )
+    {
+        return true;
+    }
+    if init_list_binds_ref_field(up, ref_node, parents, false) {
         return true;
     }
     if up.kind() == K::CALL_EXPR {
@@ -1301,6 +2122,15 @@ pub fn member_or_deref_mutates(ref_node: Cursor<'_>, parents: &Parents<'_>) -> b
                 return true;
             }
         }
+    } else if let Some(up) = strip_up(parents, ref_node) {
+        // A `const` object or `const T&` may still expose a mutable lvalue
+        // through `operator[] const` (e.g. `absl::Span<int>`, `unique_ptr<int[]>`).
+        if (up.kind() == K::ARRAY_SUBSCRIPT_EXPR
+            || (up.kind() == K::CALL_EXPR && up.spelling() == "operator[]"))
+            && direct_node_mutation(ref_node, parents).0
+        {
+            return true;
+        }
     }
     false
 }
@@ -1311,7 +2141,81 @@ pub(super) fn member_ref_mutates(mem_c: Cursor<'_>, parents: &Parents<'_>) -> bo
             m.kind(),
             K::CXX_METHOD | K::CONVERSION_FUNCTION | K::FUNCTION_TEMPLATE
         ) {
-            return !m.is_const_method();
+            if !m.is_const_method() {
+                return true;
+            }
+            if let Some(call_c) = strip_up(parents, mem_c).filter(|p| p.kind() == K::CALL_EXPR) {
+                let m_rt = m.result_type().canonical();
+                let rt = if m_rt.kind() != TK::INVALID {
+                    m_rt
+                } else {
+                    call_c.ty().canonical()
+                };
+                let yields_mut_handle = matches!(
+                    rt.kind(),
+                    TK::LVALUEREFERENCE | TK::RVALUEREFERENCE | TK::POINTER
+                ) && !pointee_chain_is_const(rt.pointee())
+                    && !type_has_attr(rt.pointee(), "rust::runtime_owned");
+                if yields_mut_handle {
+                    if subobject_lvalue_mutates(call_c, parents, 0) {
+                        return true;
+                    }
+                    if let Some(cp) = strip_up(parents, call_c) {
+                        match cp.kind() {
+                            K::VAR_DECL => {
+                                let vc = cp.ty().canonical();
+                                if matches!(
+                                    vc.kind(),
+                                    TK::POINTER | TK::LVALUEREFERENCE | TK::RVALUEREFERENCE
+                                ) && !pointee_chain_is_const(vc.pointee())
+                                {
+                                    return true;
+                                }
+                            }
+                            K::RETURN_STMT => {
+                                let mut cur = cp;
+                                while let Some(anc) = parent_of(parents, cur) {
+                                    if is_func_kind(anc.kind()) {
+                                        let rrt = anc.result_type().canonical();
+                                        if !anc.is_const_method()
+                                            && matches!(
+                                                rrt.kind(),
+                                                TK::POINTER
+                                                    | TK::LVALUEREFERENCE
+                                                    | TK::RVALUEREFERENCE
+                                            )
+                                            && !pointee_chain_is_const(rrt.pointee())
+                                        {
+                                            return true;
+                                        }
+                                        break;
+                                    }
+                                    cur = anc;
+                                }
+                            }
+                            K::BINARY_OPERATOR if cp.binary_operator_spelling() == "=" => {
+                                let ch = cp.children();
+                                if let Some(&lhs) = ch.first() {
+                                    if !is_ancestor_of(parents, lhs, call_c) {
+                                        let lc = lhs.ty().canonical();
+                                        if matches!(
+                                            lc.kind(),
+                                            TK::POINTER
+                                                | TK::LVALUEREFERENCE
+                                                | TK::RVALUEREFERENCE
+                                        ) && !pointee_chain_is_const(lc.pointee())
+                                        {
+                                            return true;
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            return false;
         }
         if m.kind() == K::FIELD_DECL {
             if direct_node_mutation(mem_c, parents).0 || passed_to_nonconst_param(mem_c, parents) {
@@ -1352,11 +2256,14 @@ pub fn field_use(
                     if matches!(
                         m.kind(),
                         K::CXX_METHOD | K::CONVERSION_FUNCTION | K::FUNCTION_TEMPLATE
-                    ) && !m.is_const_method()
-                    {
-                        mutate = true;
-                        if non_owning_ptr(field) || is_unique_ptr_type(field.ty()) {
-                            reassign = true;
+                    ) {
+                        if !m.is_const_method() {
+                            mutate = true;
+                            if non_owning_ptr(field) || is_unique_ptr_type(field.ty()) {
+                                reassign = true;
+                            }
+                        } else if member_ref_mutates(up_c, parents) {
+                            mutate = true;
                         }
                     }
                 }

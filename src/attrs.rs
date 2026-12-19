@@ -256,7 +256,6 @@ fn is_guarded_by_attr_keyword(s: &str) -> bool {
             | "ABSL_GUARDED_BY"
             | "PT_GUARDED_BY"
             | "ABSL_PT_GUARDED_BY"
-            | "GUARDED_BY_CONTEXT"
             | "guarded_by"
             | "pt_guarded_by"
     )

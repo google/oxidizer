@@ -39,7 +39,7 @@ cpp17_control_flow_and_bindings.cc:90 oxidizable_testdata::BindingHolder::Mutate
 cpp17_control_flow_and_bindings.cc:97 oxidizable_testdata::ReadConstArrayAndAtomicStatic oxidizable
 cpp17_control_flow_and_bindings.cc:104 oxidizable_testdata::UnnamedParameters oxidizable
 lambda_and_call_arg_borrows.cc:26 oxidizable_testdata::RejectLambdaInternalInvalidation non_oxidizable (E0499)
-lambda_and_call_arg_borrows.cc:36 oxidizable_testdata::RejectLambdaCaptureBorrowAcrossClear non_oxidizable (E0502)
+lambda_and_call_arg_borrows.cc:36 oxidizable_testdata::RejectLambdaCaptureBorrowAcrossClear non_oxidizable (E0499)
 lambda_and_call_arg_borrows.cc:43 oxidizable_testdata::AcceptLambdaCaptureBorrowBeforeClear oxidizable
 lambda_and_call_arg_borrows.cc:51 oxidizable_testdata::RejectLambdaInitCaptureUseAfterMove non_oxidizable (E0382)
 lambda_and_call_arg_borrows.cc:62 oxidizable_testdata::LockedBox::RejectUnlockedAsyncLambda non_oxidizable (thread_safety)

@@ -24,7 +24,7 @@ pub fn __oxidized_lambda_and_call_arg_borrows_oxidizable_testdata__RejectLambdaI
     // @cpp:27
     let (_drop_guard_v_0, mut v): (CppSlotDropGuard<'_, CppType_std__vector_lt_int_gt_h986fc48a>, CppScopedRecord<'_, CppType_std__vector_lt_int_gt_h986fc48a>) = super::lambda_and_call_arg_borrows_ffi::call___oxid_thunk_lambda_and_call_arg_borrows_0_0(__oxid_local_slot_0.borrow_slot());
     // @cpp:28
-    let (_drop_guard_f_1, mut f): (CppSlotDropGuard<'_, CppType_lambda_at_lambda_and_call_arg_borrows_cc_28_12_h19ce199b>, CppScopedRecord<'_, CppType_lambda_at_lambda_and_call_arg_borrows_cc_28_12_h19ce199b>) = super::lambda_and_call_arg_borrows_ffi::call___oxid_thunk_lambda_and_call_arg_borrows_0_1(v.as_ref(), __oxid_local_slot_1.borrow_slot());
+    let (_drop_guard_f_1, mut f): (CppSlotDropGuard<'_, CppType_lambda_at_lambda_and_call_arg_borrows_cc_28_12_h19ce199b>, CppScopedRecord<'_, CppType_lambda_at_lambda_and_call_arg_borrows_cc_28_12_h19ce199b>) = super::lambda_and_call_arg_borrows_ffi::call___oxid_thunk_lambda_and_call_arg_borrows_0_1(v.as_mut(), __oxid_local_slot_1.borrow_slot());
     // @cpp:33
     return super::lambda_and_call_arg_borrows_ffi::call___oxid_thunk_lambda_and_call_arg_borrows_0_2(f.view_ref());
 }
@@ -42,7 +42,7 @@ pub fn __oxidized_lambda_and_call_arg_borrows_oxidizable_testdata__RejectLambdaC
     // @cpp:37
     let (_drop_guard_v_0, mut v): (CppSlotDropGuard<'_, CppType_std__vector_lt_int_gt_h986fc48a>, CppScopedRecord<'_, CppType_std__vector_lt_int_gt_h986fc48a>) = super::lambda_and_call_arg_borrows_ffi::call___oxid_thunk_lambda_and_call_arg_borrows_1_0(__oxid_local_slot_0.borrow_slot());
     // @cpp:38
-    let (_drop_guard_f_1, mut f): (CppSlotDropGuard<'_, CppType_lambda_at_lambda_and_call_arg_borrows_cc_38_12_h2a3dfe41>, CppScopedRecord<'_, CppType_lambda_at_lambda_and_call_arg_borrows_cc_38_12_h2a3dfe41>) = super::lambda_and_call_arg_borrows_ffi::call___oxid_thunk_lambda_and_call_arg_borrows_1_1(v.as_ref(), __oxid_local_slot_1.borrow_slot());
+    let (_drop_guard_f_1, mut f): (CppSlotDropGuard<'_, CppType_lambda_at_lambda_and_call_arg_borrows_cc_38_12_h2a3dfe41>, CppScopedRecord<'_, CppType_lambda_at_lambda_and_call_arg_borrows_cc_38_12_h2a3dfe41>) = super::lambda_and_call_arg_borrows_ffi::call___oxid_thunk_lambda_and_call_arg_borrows_1_1(v.as_mut(), __oxid_local_slot_1.borrow_slot());
     // @cpp:39
     super::lambda_and_call_arg_borrows_ffi::call___oxid_thunk_lambda_and_call_arg_borrows_1_2(v.as_mut());
     // @cpp:40
@@ -58,7 +58,7 @@ pub fn __oxidized_lambda_and_call_arg_borrows_oxidizable_testdata__AcceptLambdaC
     // @cpp:44
     let (_drop_guard_v_0, mut v): (CppSlotDropGuard<'_, CppType_std__vector_lt_int_gt_h986fc48a>, CppScopedRecord<'_, CppType_std__vector_lt_int_gt_h986fc48a>) = super::lambda_and_call_arg_borrows_ffi::call___oxid_thunk_lambda_and_call_arg_borrows_2_0(__oxid_local_slot_0.borrow_slot());
     // @cpp:45
-    let (_drop_guard_f_1, mut f): (CppSlotDropGuard<'_, CppType_lambda_at_lambda_and_call_arg_borrows_cc_45_12_hec45f038>, CppScopedRecord<'_, CppType_lambda_at_lambda_and_call_arg_borrows_cc_45_12_hec45f038>) = super::lambda_and_call_arg_borrows_ffi::call___oxid_thunk_lambda_and_call_arg_borrows_2_1(v.as_ref(), __oxid_local_slot_1.borrow_slot());
+    let (_drop_guard_f_1, mut f): (CppSlotDropGuard<'_, CppType_lambda_at_lambda_and_call_arg_borrows_cc_45_12_hec45f038>, CppScopedRecord<'_, CppType_lambda_at_lambda_and_call_arg_borrows_cc_45_12_hec45f038>) = super::lambda_and_call_arg_borrows_ffi::call___oxid_thunk_lambda_and_call_arg_borrows_2_1(v.as_mut(), __oxid_local_slot_1.borrow_slot());
     // @cpp:46
     let mut x: i32 = super::lambda_and_call_arg_borrows_ffi::call___oxid_thunk_lambda_and_call_arg_borrows_2_2(f.view_ref());
     // @cpp:47

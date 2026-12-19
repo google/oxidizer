@@ -205,7 +205,8 @@ pub fn is_sync_primitive_type(t: Type<'_>) -> bool {
                     | "condition_variable"
                     | "condition_variable_any"
             ))
-            || crate::abseil::is_sync_primitive(&ns_vec, sp.as_str())
+            || ((d.is_in_system_header() || crate::abseil::is_trusted_library_decl(d))
+                && crate::abseil::is_sync_primitive(&ns_vec, sp.as_str()))
         {
             return true;
         }
@@ -227,7 +228,8 @@ pub(super) fn is_sync_lock_guard_type(t: Type<'_>) -> bool {
                 sp.as_str(),
                 "lock_guard" | "unique_lock" | "shared_lock" | "scoped_lock"
             ))
-            || crate::abseil::is_lock_guard(&ns_vec, sp.as_str());
+            || ((d.is_in_system_header() || crate::abseil::is_trusted_library_decl(d))
+                && crate::abseil::is_lock_guard(&ns_vec, sp.as_str()));
     }
     false
 }

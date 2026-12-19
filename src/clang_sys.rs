@@ -113,6 +113,7 @@ impl CursorKind {
     pub const TRANSLATION_UNIT: Self = Self(350);
     pub const UNEXPOSED_ATTR: Self = Self(400);
     pub const STATIC_ASSERT: Self = Self(602);
+    pub const FRIEND_DECL: Self = Self(603);
     pub const ANNOTATE_ATTR: Self = Self(406);
 
     pub fn is_attribute(self) -> bool {
@@ -125,6 +126,7 @@ pub struct TypeKind(pub i32);
 
 impl TypeKind {
     pub const INVALID: Self = Self(0);
+    pub const UNEXPOSED: Self = Self(1);
     pub const VOID: Self = Self(2);
     pub const BOOL: Self = Self(3);
     pub const CHAR_U: Self = Self(4);
@@ -148,6 +150,7 @@ impl TypeKind {
     pub const DOUBLE: Self = Self(22);
     pub const LONGDOUBLE: Self = Self(23);
     pub const NULLPTR: Self = Self(24);
+    pub const DEPENDENT: Self = Self(26);
     pub const POINTER: Self = Self(101);
     pub const BLOCKPOINTER: Self = Self(102);
     pub const LVALUEREFERENCE: Self = Self(103);
